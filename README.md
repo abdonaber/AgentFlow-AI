@@ -68,21 +68,29 @@ http://localhost:4000. The one-shot `mongo-init` service initialises the
 single-node replica set on first boot (`rs.initiate()`), is a no-op wait on
 restarts against the existing volume, and the API only starts once the
 replica set has a PRIMARY and Redis is healthy. Verify a clean boot plus a
-restart with `bash scripts/compose-smoke.sh`.
+restart with `bash scripts/compose-smoke.sh` (also a mandatory CI job;
+its destructive fresh mode is refused outside an isolated project).
 
 ## Verification
 
 ```bash
 bun run lint        # oxlint
 bun run typecheck   # tsc for shared, ai, api, web
-bun run test        # vitest (33 tests at foundation)
+bun run test        # vitest (47 tests)
 bun run build       # web (vite) + api (esbuild bundle)
 ```
 
 CI (`.github/workflows/ci.yml`) runs audit + lint + typecheck + tests +
-build, plus a mandatory `docker-smoke` job that builds the production
-image and runs it against real MongoDB (replica set) and Redis, verifying
-health, readiness, non-root execution and graceful shutdown.
+build, plus two mandatory Docker jobs gated by `CI Success`:
+`docker-smoke` builds the production image and runs it against real
+MongoDB (replica set) and Redis, verifying health, readiness, static web
+serving, non-root execution and graceful shutdown; `compose-smoke` runs
+the full `docker compose` stack from a clean, isolated project (replica-set
+init + PRIMARY wait, Mongo/Redis readiness, health/readiness, built web
+app + SPA fallback), then restarts it against the existing volume and
+verifies data written before the restart survives. Host ports are
+configurable via `AGENTFLOW_API_PORT` / `AGENTFLOW_MONGO_PORT` /
+`AGENTFLOW_REDIS_PORT` (defaults 4000/27017/6379).
 
 ## Engineering decisions (ADR summary)
 
