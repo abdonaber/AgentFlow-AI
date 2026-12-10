@@ -51,6 +51,22 @@ until curl -fsS "http://localhost:$PORT/readiness" >/tmp/readiness.json 2>/dev/n
 done
 echo "Readiness with MongoDB + Redis: SUCCESS"
 
+# Production static serving: the image must serve the built web app at /
+# and via SPA fallback, while unknown API routes stay JSON 404.
+curl -fsS "http://localhost:$PORT/" >/tmp/root.html 2>/dev/null \
+  || fail "GET / failed (built web app not served)"
+grep -qi '<title>AgentFlow AI</title>' /tmp/root.html \
+  || fail "GET / did not return the AgentFlow web app"
+curl -fsS "http://localhost:$PORT/dashboard/agents" >/tmp/spa.html 2>/dev/null \
+  || fail "SPA fallback GET /dashboard/agents failed"
+grep -qi '<title>AgentFlow AI</title>' /tmp/spa.html \
+  || fail "SPA fallback did not return the web app"
+api_code="$(curl -s -o /tmp/api404.json -w '%{http_code}' "http://localhost:$PORT/api/v1/does-not-exist")"
+[ "$api_code" = "404" ] || fail "unknown API route returned $api_code, expected 404"
+grep -q '"code":"NOT_FOUND"' /tmp/api404.json \
+  || fail "unknown API route did not return JSON NOT_FOUND: $(cat /tmp/api404.json)"
+echo "Static web serving + SPA fallback + API 404: SUCCESS"
+
 uid="$(docker exec "$NAME" id -u)" || fail "could not exec id in container"
 [ "$uid" != "0" ] || fail "container runs as root"
 echo "Non-root verification (uid=$uid): SUCCESS"

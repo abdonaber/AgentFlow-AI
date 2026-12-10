@@ -56,13 +56,19 @@ Prerequisites: [Bun](https://bun.sh) 1.4+, MongoDB and Redis (or Docker).
 ```bash
 bun install
 cp .env.example .env        # fill values; LLM keys are optional
-docker compose up -d mongo redis   # or use your own MongoDB/Redis
+docker compose up -d mongo mongo-init redis   # or use your own MongoDB/Redis
 bun run dev                 # API on http://localhost:4000
 bun run dev:web             # Web on http://localhost:5173 (proxies /api, /health)
 ```
 
-Full stack in Docker: `docker compose up --build` (API serves the built
-web app on port 4000 in production mode).
+Full stack in Docker: `docker compose up --build` — the API runs the
+production image in production mode and serves the built web app (root page
++ SPA fallback) alongside `/api`, `/health` and `/readiness` on
+http://localhost:4000. The one-shot `mongo-init` service initialises the
+single-node replica set on first boot (`rs.initiate()`), is a no-op wait on
+restarts against the existing volume, and the API only starts once the
+replica set has a PRIMARY and Redis is healthy. Verify a clean boot plus a
+restart with `bash scripts/compose-smoke.sh`.
 
 ## Verification
 

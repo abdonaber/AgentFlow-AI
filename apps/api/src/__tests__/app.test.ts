@@ -107,6 +107,21 @@ describe('static web serving + SPA fallback', () => {
     await request(app).get('/health').expect(200, { status: 'ok' });
     await request(app).get('/missing-asset.js').expect(404);
   });
+  it('production mode (as in docker-compose) serves root + SPA, API stays JSON', async () => {
+    const dist = mkdtempSync(path.join(tmpdir(), 'agentflow-web-prod-'));
+    writeFileSync(path.join(dist, 'index.html'), '<!doctype html><title>AgentFlow AI</title>');
+    const { app } = makeApp(testConfig({
+      NODE_ENV: 'production', MONGODB_URI: 'mongodb://x/y', REDIS_URL: 'redis://x', WEB_DIST_DIR: dist,
+    }));
+    const root = await request(app).get('/').expect(200);
+    expect(root.text).toContain('AgentFlow AI');
+    const spa = await request(app).get('/dashboard/agents').expect(200);
+    expect(spa.text).toContain('AgentFlow AI');
+    const api404 = await request(app).get('/api/v1/does-not-exist').expect(404);
+    expect(api404.body.error.code).toBe('NOT_FOUND');
+    await request(app).get('/health').expect(200, { status: 'ok' });
+    await request(app).get('/readiness').expect(200, { status: 'ready' });
+  });
   it('missing web dist does not break the API', async () => {
     const { app } = makeApp(testConfig({ WEB_DIST_DIR: '/nonexistent/agentflow-web-dist' }));
     await request(app).get('/health').expect(200);
