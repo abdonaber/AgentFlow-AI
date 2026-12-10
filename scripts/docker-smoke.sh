@@ -34,13 +34,18 @@ until curl -fsS "http://localhost:$PORT/health" >/tmp/health.json 2>/dev/null; d
   [ "$SECONDS" -lt "$deadline" ] || fail "health endpoint did not respond within 60s"
   sleep 2
 done
-grep -q '"status":"healthy"' /tmp/health.json || fail "health body unexpected: $(cat /tmp/health.json)"
+# Contract (apps/api/src/app.ts, covered by API tests): /health is
+# liveness-only and returns exactly {"status":"ok"}.
+grep -qx '{"status":"ok"}' /tmp/health.json || fail "health body unexpected: $(cat /tmp/health.json)"
 echo "Container startup + health check: SUCCESS"
 
+# Contract: production /readiness leaks no internals; it returns HTTP 200
+# with exactly {"status":"ready"} only when BOTH MongoDB and Redis checks
+# pass, and 503 {"status":"not_ready"} otherwise. curl -f makes any 503
+# retry until the deadline, so a 200 here proves both dependencies.
 deadline=$((SECONDS + 60))
 until curl -fsS "http://localhost:$PORT/readiness" >/tmp/readiness.json 2>/dev/null \
-  && grep -q '"database":"connected"' /tmp/readiness.json \
-  && grep -q '"redis":"connected"' /tmp/readiness.json; do
+  && grep -qx '{"status":"ready"}' /tmp/readiness.json; do
   [ "$SECONDS" -lt "$deadline" ] || fail "readiness did not confirm MongoDB+Redis: $(cat /tmp/readiness.json 2>/dev/null)"
   sleep 2
 done

@@ -16,6 +16,6 @@
     "test": "vitest run src"
   },
   "dependencies": {
-    "zod": "^3.23.8"
+    "zod": "^4.6.7"
   }
 }
