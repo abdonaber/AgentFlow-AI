@@ -1,0 +1,128 @@
+import { execFile } from 'node:child_process';
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+
+/**
+ * Regression tests for the docker-compose stack (Codex P1/P2):
+ *  P1 MongoDB replica set must self-initialise and gate the API on PRIMARY.
+ *  P2 Compose must run the API in production mode so the built web app is
+ *     actually served by `docker compose up --build`.
+ * Docker is not required here: structure is asserted from the compose file
+ * and the init script logic is exercised against a stub `mongosh`.
+ * Real end-to-end proof is scripts/compose-smoke.sh in a Docker environment.
+ */
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
+const compose = readFileSync(path.join(repoRoot, 'docker-compose.yml'), 'utf8');
+const initScript = readFileSync(path.join(repoRoot, 'scripts/mongo-rs-init.sh'), 'utf8');
+const composeSmoke = readFileSync(path.join(repoRoot, 'scripts/compose-smoke.sh'), 'utf8');
+
+describe('docker-compose structure', () => {
+  it('P2: api runs in production mode so the built web app is served', () => {
+    expect(compose).toMatch(/NODE_ENV:\s*production/);
+    expect(compose).not.toMatch(/NODE_ENV:\s*development/);
+  });
+
+  it('P1: mongo-init one-shot gates the api on replica-set PRIMARY', () => {
+    expect(compose).toContain('mongo-init:');
+    expect(compose).toContain('scripts/mongo-rs-init.sh');
+    expect(compose).toMatch(/mongo-init:\s*\{\s*condition:\s*service_completed_successfully\s*\}/);
+    expect(compose).toMatch(/redis:\s*\{\s*condition:\s*service_healthy\s*\}/);
+  });
+
+  it('P1: mongo healthcheck verifies PRIMARY, not a bare ping', () => {
+    expect(compose).toContain('isWritablePrimary');
+    expect(compose).not.toContain("adminCommand('ping')");
+  });
+
+  it('init script initiates only when needed and waits for PRIMARY', () => {
+    expect(initScript).toContain('rs.initiate');
+    expect(initScript).toContain('isWritablePrimary');
+    expect(initScript).toContain('rs.conf()');
+    // Stale member host on an existing volume is renamed, data preserved.
+    expect(initScript).toContain('rs.reconfig');
+  });
+
+  it('compose-smoke covers clean boot and restart with web checks', () => {
+    expect(composeSmoke).toContain('docker compose up --build');
+    expect(composeSmoke).toContain('verify_stack "clean boot"');
+    expect(composeSmoke).toContain('verify_stack "restart"');
+    expect(composeSmoke).toContain('/readiness');
+    expect(composeSmoke).toContain('isWritablePrimary');
+  });
+});
+
+/** Run scripts/mongo-rs-init.sh against a stub mongosh printing `sequence`. */
+function runInitScript(sequence: string[], env: Record<string, string> = {}): Promise<{ code: number; stdout: string; stderr: string }> {
+  const dir = mkdtempSync(path.join(tmpdir(), 'agentflow-mongosh-stub-'));
+  const seqFile = path.join(dir, 'sequence.txt');
+  const countFile = path.join(dir, 'count.txt');
+  writeFileSync(seqFile, `${sequence.join('\n')}\n`);
+  writeFileSync(countFile, '0');
+  const stub = [
+    '#!/usr/bin/env bash',
+    `seq_file="${seqFile}"`,
+    `count_file="${countFile}"`,
+    'n=$(cat "$count_file"); n=$((n + 1)); echo "$n" > "$count_file"',
+    'line=$(sed -n "${n}p" "$seq_file")',
+    '[ -n "$line" ] || line=$(tail -n 1 "$seq_file")',
+    'if [ "$line" = "CONNREFUSED" ]; then exit 1; fi',
+    'echo "$line"',
+    '',
+  ].join('\n');
+  writeFileSync(path.join(dir, 'mongosh'), stub);
+  chmodSync(path.join(dir, 'mongosh'), 0o755);
+  return new Promise((resolve) => {
+    execFile('bash', [path.join(repoRoot, 'scripts/mongo-rs-init.sh')], {
+      env: {
+        ...process.env,
+        PATH: `${dir}:${process.env.PATH ?? ''}`,
+        MONGO_INIT_POLL_SECONDS: '0',
+        MONGO_INIT_TIMEOUT_SECONDS: '30',
+        ...env,
+      },
+      timeout: 20_000,
+    }, (error, stdout, stderr) => {
+      const code = error && typeof (error as { code?: unknown }).code === 'number'
+        ? (error as { code: number }).code : 0;
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+describe('mongo-rs-init logic (stub mongosh)', () => {
+  it('fresh volume: waits for mongod, initiates, then waits for PRIMARY', async () => {
+    const r = await runInitScript(['CONNREFUSED', 'INITIATED {"ok":1}', 'WAITING myState=5', 'PRIMARY']);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain('INITIATED');
+    expect(r.stdout).toContain('PRIMARY');
+  });
+
+  it('restart with existing volume: already PRIMARY succeeds immediately', async () => {
+    const r = await runInitScript(['PRIMARY']);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain('attempt 1');
+  });
+
+  it('restart during election / already-initialized race keeps waiting', async () => {
+    const r = await runInitScript([
+      'WAITING myState=5',
+      'ERROR MongoServerError: already initialized',
+      'RECONFIGURED {"ok":1}',
+      'PRIMARY',
+    ]);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain('RECONFIGURED');
+  });
+
+  it('fails loudly when PRIMARY never arrives within the timeout', async () => {
+    const r = await runInitScript(['WAITING myState=5'], {
+      MONGO_INIT_POLL_SECONDS: '1',
+      MONGO_INIT_TIMEOUT_SECONDS: '2',
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('did not reach PRIMARY');
+  });
+});

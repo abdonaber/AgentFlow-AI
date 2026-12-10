@@ -1,0 +1,107 @@
+import { randomBytes } from 'node:crypto';
+import { DEFAULT_EMBEDDING_MODEL, DEFAULT_MODELS, type LlmProvidersConfig } from '@agentflow/ai';
+import { z } from 'zod';
+
+const emptyToUndefined = (v: unknown) => (typeof v === 'string' && v.trim() === '' ? undefined : v);
+const optionalString = z.preprocess(emptyToUndefined, z.string().trim().min(1).optional());
+
+const envSchema = z.object({
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  PORT: z.coerce.number().int().min(1).max(65535).default(4000),
+  MONGODB_URI: optionalString,
+  REDIS_URL: optionalString,
+  JWT_SECRET: optionalString,
+  JWT_REFRESH_SECRET: optionalString,
+  CORS_ALLOWED_ORIGINS: optionalString,
+  LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
+  JWT_ACCESS_TTL_SECONDS: z.coerce.number().int().min(60).max(3600).default(900),
+  JWT_REFRESH_TTL_SECONDS: z.coerce.number().int().min(3600).max(90 * 24 * 3600).default(30 * 24 * 3600),
+  // Optional LLM keys — absence simply means that provider is not configured.
+  ANTHROPIC_API_KEY: optionalString,
+  OPENAI_API_KEY: optionalString,
+  GOOGLE_API_KEY: optionalString,
+  ANTHROPIC_MODEL: optionalString,
+  OPENAI_MODEL: optionalString,
+  GOOGLE_MODEL: optionalString,
+  OPENAI_EMBEDDING_MODEL: optionalString,
+  /** Optional override for the built web app directory (default: apps/web/dist). */
+  WEB_DIST_DIR: optionalString,
+});
+
+export interface AppConfig {
+  nodeEnv: 'development' | 'test' | 'production';
+  isProduction: boolean;
+  port: number;
+  mongoUri: string;
+  redisUrl: string;
+  jwtSecret: string;
+  jwtRefreshSecret: string;
+  /** True when dev/test secrets were generated ephemerally (never in production). */
+  ephemeralSecrets: boolean;
+  corsAllowedOrigins: string[];
+  logLevel: string;
+  accessTokenTtlSeconds: number;
+  refreshTokenTtlSeconds: number;
+  llm: LlmProvidersConfig;
+  webDistDir?: string;
+}
+
+export class ConfigError extends Error {
+  constructor(message: string) { super(message); this.name = 'ConfigError'; }
+}
+
+/**
+ * Strict, fail-early config. In production: Mongo/Redis URIs and both JWT
+ * secrets (>= 32 chars) are mandatory. Outside production, missing JWT
+ * secrets are generated ephemerally (sessions reset on restart) so local
+ * dev works without committing secrets; a provided-but-weak secret always fails.
+ */
+export function loadConfig(env: Record<string, string | undefined> = process.env): AppConfig {
+  const parsed = envSchema.safeParse(env);
+  if (!parsed.success) {
+    const issues = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
+    throw new ConfigError(`Invalid environment configuration: ${issues}`);
+  }
+  const e = parsed.data;
+  const isProduction = e.NODE_ENV === 'production';
+
+  for (const [name, value] of [['JWT_SECRET', e.JWT_SECRET], ['JWT_REFRESH_SECRET', e.JWT_REFRESH_SECRET]] as const) {
+    if (value !== undefined && value.length < 32) {
+      throw new ConfigError(`${name} must be at least 32 characters`);
+    }
+    if (isProduction && value === undefined) {
+      throw new ConfigError(`${name} is required in production (at least 32 characters)`);
+    }
+  }
+  if (isProduction && !e.MONGODB_URI) throw new ConfigError('MONGODB_URI is required in production');
+  if (isProduction && !e.REDIS_URL) throw new ConfigError('REDIS_URL is required in production');
+  if (e.JWT_SECRET && e.JWT_REFRESH_SECRET && e.JWT_SECRET === e.JWT_REFRESH_SECRET) {
+    throw new ConfigError('JWT_SECRET and JWT_REFRESH_SECRET must be different');
+  }
+
+  const ephemeralSecrets = !e.JWT_SECRET || !e.JWT_REFRESH_SECRET;
+  return {
+    nodeEnv: e.NODE_ENV,
+    isProduction,
+    port: e.PORT,
+    mongoUri: e.MONGODB_URI ?? 'mongodb://127.0.0.1:27017/agentflow',
+    redisUrl: e.REDIS_URL ?? 'redis://127.0.0.1:6379',
+    jwtSecret: e.JWT_SECRET ?? randomBytes(48).toString('hex'),
+    jwtRefreshSecret: e.JWT_REFRESH_SECRET ?? randomBytes(48).toString('hex'),
+    ephemeralSecrets,
+    corsAllowedOrigins: (e.CORS_ALLOWED_ORIGINS ?? 'http://localhost:5173')
+      .split(',').map((s) => s.trim()).filter(Boolean),
+    logLevel: e.LOG_LEVEL,
+    accessTokenTtlSeconds: e.JWT_ACCESS_TTL_SECONDS,
+    refreshTokenTtlSeconds: e.JWT_REFRESH_TTL_SECONDS,
+    llm: {
+      anthropic: { apiKey: e.ANTHROPIC_API_KEY, model: e.ANTHROPIC_MODEL ?? DEFAULT_MODELS.anthropic },
+      openai: {
+        apiKey: e.OPENAI_API_KEY, model: e.OPENAI_MODEL ?? DEFAULT_MODELS.openai,
+        embeddingModel: e.OPENAI_EMBEDDING_MODEL ?? DEFAULT_EMBEDDING_MODEL,
+      },
+      google: { apiKey: e.GOOGLE_API_KEY, model: e.GOOGLE_MODEL ?? DEFAULT_MODELS.google },
+    },
+    webDistDir: e.WEB_DIST_DIR,
+  };
+}

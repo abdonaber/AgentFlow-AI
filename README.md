@@ -1,1 +1,121 @@
-# agentic
+# AgentFlow AI
+
+Multi-tenant SaaS platform to create and manage AI Agents, connect them to LLM
+providers and external tools, with RAG, Memory, Tool Calling and Workflow
+Automation.
+
+> **Phase 1 (this foundation):** production-ready architecture, monorepo,
+> authentication + strict tenant isolation, a provider-agnostic LLM layer,
+> a LangGraph agent skeleton, tests, Docker and CI. Full AI features
+> (RAG ingestion, workflow execution, live tool calling, billing) are the
+> next phases — nothing here pretends they already exist.
+
+## Architecture
+
+```
+apps/
+  web/        React + Vite + TypeScript + Tailwind v4 + shadcn-style UI
+  api/        Node + Express + TypeScript (auth, tenancy, health, providers)
+packages/
+  ai/         Provider-agnostic LLM layer (LangChain) + LangGraph skeleton
+  shared/     Shared types, roles, zod schemas, API error codes
+```
+
+Dependency boundaries (enforced by package structure):
+
+- `apps/web` never imports server code; it talks to the API over HTTP.
+- `packages/ai` depends on neither app; it receives configuration by
+  injection and never reads `process.env` itself.
+- `apps/api` depends on `packages/ai` and `packages/shared`.
+- `packages/shared` depends on nothing internal (zod only).
+
+### Multi-tenancy
+
+Every organization-scoped query requires an explicit `organizationId` and
+verifies the caller's membership first; JWT claims alone are never trusted
+for tenant access. Roles: `owner` > `admin` > `member`, enforced by RBAC
+middleware. Refresh tokens rotate atomically, are stored only as SHA-256
+hashes, and reuse of an old token revokes the whole token family.
+
+### LLM layer
+
+One interface (`LlmProvider`: `chat`, optional `stream`/`embed`) with
+LangChain-backed adapters for Anthropic (Claude), OpenAI and Google
+(Gemini). A provider is enabled only when its API key is present in the
+environment; a missing key raises a clear `MissingProviderKeyError`.
+`GET /api/v1/providers` (authenticated) lists actually-configured
+providers by name only. The LangGraph agent graph (model node + tools node)
+is real and unit-tested with an injected fake model **in tests only**;
+RAG/Memory/Tools exist as documented TypeScript contracts for the next
+phase, not as fake implementations.
+
+## Local development
+
+Prerequisites: [Bun](https://bun.sh) 1.4+, MongoDB and Redis (or Docker).
+
+```bash
+bun install
+cp .env.example .env        # fill values; LLM keys are optional
+docker compose up -d mongo mongo-init redis   # or use your own MongoDB/Redis
+bun run dev                 # API on http://localhost:4000
+bun run dev:web             # Web on http://localhost:5173 (proxies /api, /health)
+```
+
+Full stack in Docker: `docker compose up --build` — the API runs the
+production image in production mode and serves the built web app (root page
++ SPA fallback) alongside `/api`, `/health` and `/readiness` on
+http://localhost:4000. The one-shot `mongo-init` service initialises the
+single-node replica set on first boot (`rs.initiate()`), is a no-op wait on
+restarts against the existing volume, and the API only starts once the
+replica set has a PRIMARY and Redis is healthy. Verify a clean boot plus a
+restart with `bash scripts/compose-smoke.sh`.
+
+## Verification
+
+```bash
+bun run lint        # oxlint
+bun run typecheck   # tsc for shared, ai, api, web
+bun run test        # vitest (33 tests at foundation)
+bun run build       # web (vite) + api (esbuild bundle)
+```
+
+CI (`.github/workflows/ci.yml`) runs audit + lint + typecheck + tests +
+build, plus a mandatory `docker-smoke` job that builds the production
+image and runs it against real MongoDB (replica set) and Redis, verifying
+health, readiness, non-root execution and graceful shutdown.
+
+## Engineering decisions (ADR summary)
+
+1. **Bun workspaces monorepo** — one lockfile, fast installs, proven in
+   our previous product; Node remains the production runtime for the API.
+2. **API serves the built web app** in production (single image, SPA
+   fallback, API routes take precedence); Vite dev server + proxy locally.
+3. **esbuild bundle for the API** — our code and `@agentflow/*` packages
+   are bundled to `dist/server.js`; npm dependencies stay external.
+4. **No router yet** in the web app — section navigation is React state
+   until agent detail pages need real URLs.
+5. **English UI with structural RTL readiness** (logical CSS properties
+   and a working direction toggle); Arabic localization is a later phase.
+6. **Dark console theme** with shadcn-style semantic color tokens; a light
+   theme is a token redefinition, not a refactor.
+7. **scrypt password hashing** from `node:crypto` — no native dependency.
+8. **Fail-fast configuration** — production refuses to boot without strong
+   secrets and data-store URLs; weak secrets fail in every environment.
+
+## What is done vs next
+
+Done (Phase 1): monorepo, config/env, MongoDB/Redis integration with
+timeouts and graceful shutdown, auth + RBAC + tenant isolation, LLM
+provider layer, LangGraph skeleton, logging/error handling/validation/
+security middleware, responsive shell UI with honest empty states and a
+live API-status check, tests, Docker, CI.
+
+Next phases: agent CRUD and runs, live provider calls with streaming,
+RAG ingestion + vector search, memory, real tool calling, workflow
+builder/execution, invitations and billing, Arabic localization.
+
+## Security notes
+
+No real API keys live in this repository. `.env` is git-ignored;
+`.env.example` documents every variable the code reads. In production,
+provide secrets through your hosting platform's secret store.

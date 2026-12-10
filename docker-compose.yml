@@ -1,0 +1,62 @@
+# Local full stack: MongoDB (replica set) + Redis + API serving the built web app.
+# Usage: docker compose up --build   ->  http://localhost:4000
+#
+# The api service runs the production image in production mode, exactly as
+# deployed: NODE_ENV=production makes the API serve apps/web/dist statically
+# (with SPA fallback) alongside /api, /health and /readiness. For hot-reload
+# development use `bun run dev` + `bun run dev:web` instead (see README).
+# The JWT values below are dev-only placeholders, never production secrets.
+services:
+  mongo:
+    image: mongo:7
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+    ports: ["27017:27017"]
+    volumes: ["mongo-data:/data/db"]
+    healthcheck:
+      # Real readiness: only healthy once this node is replica-set PRIMARY.
+      # A bare ping would pass before rs.initiate() and before elections.
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.hello().isWritablePrimary ? quit(0) : quit(1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 10s
+  mongo-init:
+    # One-shot: rs.initiate() on first boot, no-op wait on restarts with an
+    # existing volume; exits 0 only when the replica set has a PRIMARY.
+    image: mongo:7
+    depends_on:
+      mongo: { condition: service_started }
+    environment:
+      MONGO_HOST: mongo
+      MONGO_PORT: "27017"
+      MONGO_REPLICA_SET: rs0
+      MONGO_MEMBER_HOST: mongo:27017
+    volumes:
+      - ./scripts/mongo-rs-init.sh:/scripts/mongo-rs-init.sh:ro
+    entrypoint: ["bash", "/scripts/mongo-rs-init.sh"]
+    restart: "no"
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  api:
+    build: .
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      MONGODB_URI: mongodb://mongo:27017/agentflow?replicaSet=rs0
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: dev-only-secret-change-me-32-chars-minimum
+      JWT_REFRESH_SECRET: dev-only-refresh-secret-32-chars-minimum
+      CORS_ALLOWED_ORIGINS: http://localhost:5173,http://localhost:4000
+    ports: ["4000:4000"]
+    depends_on:
+      # mongo-init completing proves PRIMARY; redis must be healthy.
+      mongo-init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+volumes:
+  mongo-data:
