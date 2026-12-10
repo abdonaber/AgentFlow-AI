@@ -4,11 +4,13 @@ Multi-tenant SaaS platform to create and manage AI Agents, connect them to LLM
 providers and external tools, with RAG, Memory, Tool Calling and Workflow
 Automation.
 
-> **Phase 1 (this foundation):** production-ready architecture, monorepo,
-> authentication + strict tenant isolation, a provider-agnostic LLM layer,
-> a LangGraph agent skeleton, tests, Docker and CI. Full AI features
-> (RAG ingestion, workflow execution, live tool calling, billing) are the
-> next phases — nothing here pretends they already exist.
+> **Phase 1 + 2:** production-ready architecture, monorepo, authentication +
+> strict tenant isolation, a provider-agnostic LLM layer, a LangGraph
+> skeleton, agent CRUD, owner-private conversations, an agent runtime with
+> real SSE streaming and client cancellation, and a working console UI
+> (auth, agents, streaming chat). RAG ingestion, workflow execution, live
+> tool calling and billing are later phases — nothing here pretends they
+> already exist.
 
 ## Architecture
 
@@ -43,11 +45,31 @@ One interface (`LlmProvider`: `chat`, optional `stream`/`embed`) with
 LangChain-backed adapters for Anthropic (Claude), OpenAI and Google
 (Gemini). A provider is enabled only when its API key is present in the
 environment; a missing key raises a clear `MissingProviderKeyError`.
-`GET /api/v1/providers` (authenticated) lists actually-configured
-providers by name only. The LangGraph agent graph (model node + tools node)
+`GET /api/v1/providers` (authenticated, tenant-scoped) lists every
+supported provider with its configured flag, documented model allow-list
+(`SUPPORTED_MODELS` in `packages/ai`) and default model — never keys.
+Provider failures are classified into safe `ProviderError` codes
+(rate_limited/auth/timeout/unavailable/invalid_request) without leaking
+vendor bodies. The LangGraph agent graph (model node + tools node)
 is real and unit-tested with an injected fake model **in tests only**;
 RAG/Memory/Tools exist as documented TypeScript contracts for the next
 phase, not as fake implementations.
+
+### Agents & runtime (Phase 2)
+
+Agent CRUD, owner-private conversations, and a runtime that runs agents
+against the configured provider with bounded context (system instructions
++ last 20 complete messages / 24000 chars), a per-run deadline
+(`LLM_TIMEOUT_MS`), and SSE streaming (`token`/`done`/`error` events,
+heartbeat comments, client disconnect aborts the provider request).
+User messages are persisted before the run; assistant replies are always
+persisted as complete/incomplete/failed. Cross-tenant resources read as
+404; only an agent's owner or an org admin/owner can modify/delete it.
+Full endpoint and authorization details: `apps/api/README.md`. No real
+provider call has been exercised yet (no real keys in this repo); runtime
+and streaming are tested against an injected fake provider marked
+TEST ONLY, while signal/timeout forwarding into LangChain is unit-tested
+against a stub chat model.
 
 ## Local development
 
@@ -76,7 +98,7 @@ its destructive fresh mode is refused outside an isolated project).
 ```bash
 bun run lint        # oxlint
 bun run typecheck   # tsc for shared, ai, api, web
-bun run test        # vitest (47 tests)
+bun run test        # vitest
 bun run build       # web (vite) + api (esbuild bundle)
 ```
 
@@ -118,9 +140,19 @@ provider layer, LangGraph skeleton, logging/error handling/validation/
 security middleware, responsive shell UI with honest empty states and a
 live API-status check, tests, Docker, CI.
 
-Next phases: agent CRUD and runs, live provider calls with streaming,
-RAG ingestion + vector search, memory, real tool calling, workflow
-builder/execution, invitations and billing, Arabic localization.
+Done (Phase 2): agent CRUD with model allow-list, conversations/messages
+persistence with tenant+owner isolation, agent runtime (bounded context,
+timeout, classified safe provider errors), SSE streaming with heartbeat
+and client-cancel propagation, providers catalog endpoint, stricter rate
+limits on creation/runs, and the console UI for all of it (sign-in /
+sign-up, agents list/form/detail, streaming chat with Stop, previous
+conversations, settings). 113 tests pass locally (vitest, 12 files);
+runtime/streaming are tested against an injected fake provider marked
+TEST ONLY — no live provider call has been exercised yet.
+
+Next phases: live provider verification with real keys, RAG ingestion +
+vector search, memory, real tool calling, workflow builder/execution,
+invitations and billing, Arabic localization.
 
 ## Security notes
 

@@ -1,0 +1,157 @@
+/**
+ * API contract types for the AgentFlow console.
+ *
+ * These mirror the server contract exactly (auth shapes verified against
+ * apps/api/src/routes/auth.ts, auth/service.ts and routes/organizations.ts;
+ * agents/conversations/providers per the Phase 2 contract). The web app does
+ * not import server packages — this file is the client-side source of truth.
+ */
+
+export type Role = 'owner' | 'admin' | 'member';
+
+export interface UserSummary {
+  id: string;
+  name: string;
+  email: string;
+  createdAt: string;
+}
+
+export interface OrganizationSummary {
+  id: string;
+  name: string;
+  slug: string;
+  createdAt: string;
+}
+
+export interface AuthTokens {
+  accessToken: string;
+  refreshToken: string;
+  tokenType: 'Bearer';
+  expiresIn: number;
+}
+
+/** POST /api/v1/auth/register and /login response `data`. */
+export interface AuthResult {
+  user: UserSummary;
+  organization: OrganizationSummary;
+  role: Role;
+  tokens: AuthTokens;
+}
+
+/** One entry of GET /api/v1/me `organizations` / GET /api/v1/organizations. */
+export interface OrganizationMembership {
+  organization: OrganizationSummary;
+  role: Role;
+}
+
+export interface MeResult {
+  user: UserSummary;
+  organizations: OrganizationMembership[];
+}
+
+/** What the browser persists between visits (localStorage). */
+export interface Session {
+  accessToken: string;
+  refreshToken: string;
+  user: UserSummary;
+  organization: OrganizationSummary;
+  role: Role;
+  organizations: OrganizationMembership[];
+}
+
+export interface Pagination {
+  page: number;
+  limit: number;
+  total: number;
+  totalPages: number;
+}
+
+export interface Paginated<T> {
+  items: T[];
+  pagination: Pagination;
+}
+
+/* ------------------------------------------------------------------ agents */
+
+export type ProviderName = 'anthropic' | 'openai' | 'google';
+export type AgentStatus = 'active' | 'disabled';
+
+export interface Agent {
+  id: string;
+  organizationId: string;
+  ownerId: string;
+  name: string;
+  description: string;
+  instructions: string;
+  provider: ProviderName;
+  model: string;
+  temperature: number;
+  maxOutputTokens: number;
+  status: AgentStatus;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AgentInput {
+  name: string;
+  description: string;
+  instructions: string;
+  provider: ProviderName;
+  model: string;
+  temperature: number;
+  maxOutputTokens: number;
+  status: AgentStatus;
+}
+
+export interface AgentListParams {
+  search?: string;
+  status?: AgentStatus;
+  provider?: ProviderName;
+  page?: number;
+  limit?: number;
+}
+
+export interface ProviderInfo {
+  name: ProviderName;
+  configured: boolean;
+  models: string[];
+  defaultModel: string;
+}
+
+/* ------------------------------------------------------------ conversations */
+
+export interface Conversation {
+  id: string;
+  organizationId: string;
+  agentId: string;
+  ownerId: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type MessageRole = 'user' | 'assistant';
+export type MessageStatus = 'complete' | 'incomplete' | 'failed';
+
+export interface Message {
+  id: string;
+  conversationId: string;
+  role: MessageRole;
+  content: string;
+  status: MessageStatus;
+  provider?: ProviderName;
+  model?: string;
+  usage?: Record<string, unknown> | null;
+  createdAt: string;
+}
+
+export interface ConversationDetail {
+  conversation: Conversation;
+  messages: Message[];
+}
+
+export interface StreamDone {
+  userMessage: Message;
+  assistantMessage: Message;
+}

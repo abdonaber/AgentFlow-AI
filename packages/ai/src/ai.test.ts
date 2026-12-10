@@ -15,9 +15,9 @@ describe('provider factory', () => {
     expect(() => createLlmProvider('openai', { anthropic: { apiKey: 'a' } })).toThrow(/openai/);
   });
   it('builds adapters when keys exist; embed only where supported', () => {
-    const openai = createLlmProvider('openai', { openai: { apiKey: 'sk-test-not-real', model: 'gpt-test' } });
+    const openai = createLlmProvider('openai', { openai: { apiKey: 'sk-test-not-real', model: 'gpt-5-mini' } });
     expect(openai.name).toBe('openai');
-    expect(openai.model).toBe('gpt-test');
+    expect(openai.model).toBe('gpt-5-mini');
     expect(typeof openai.embed).toBe('function');
     const anthropic = createLlmProvider('anthropic', { anthropic: { apiKey: 'sk-ant-test-not-real' } });
     expect(anthropic.embed).toBeUndefined();
@@ -72,5 +72,123 @@ describe('agent graph', () => {
     expect(result.steps).toBe(2);
     expect(result.messages.some((m) => m.role === 'tool' && m.content === '5')).toBe(true);
     expect(result.messages.at(-1)?.content).toBe('the sum is 5');
+  });
+});
+
+import {
+  classifyProviderError, isSupportedModel, LangChainChatProvider, ProviderError,
+  SUPPORTED_MODELS, UnsupportedModelError,
+} from './index.js';
+import { AIMessage } from '@langchain/core/messages';
+
+describe('supported models', () => {
+  it('allow-list contains defaults and rejects unknown models', () => {
+    for (const provider of ['anthropic', 'openai', 'google'] as const) {
+      expect(SUPPORTED_MODELS[provider].length).toBeGreaterThan(0);
+    }
+    expect(isSupportedModel('openai', 'gpt-5')).toBe(true);
+    expect(isSupportedModel('openai', 'gpt-does-not-exist')).toBe(false);
+    expect(isSupportedModel('anthropic', 'gpt-5')).toBe(false);
+  });
+  it('factory rejects unsupported model instead of calling vendor', () => {
+    expect(() => createLlmProvider('openai', { openai: { apiKey: 'sk-x', model: 'nope-9000' } }))
+      .toThrow(UnsupportedModelError);
+  });
+});
+
+describe('provider error classification (safe, no leaks)', () => {
+  const cases: Array<[unknown, string]> = [
+    [{ status: 429, message: 'slow down sk-secret' }, 'rate_limited'],
+    [{ status: 401, message: 'bad key sk-secret' }, 'auth'],
+    [{ status: 403 }, 'auth'],
+    [{ status: 408 }, 'timeout'],
+    [{ name: 'APITimeoutError' }, 'timeout'],
+    [{ status: 400, message: 'prompt echo' }, 'invalid_request'],
+    [{ status: 404 }, 'invalid_request'],
+    [{ status: 500, body: 'raw vendor body' }, 'unavailable'],
+    [new Error('socket hang up'), 'unavailable'],
+  ];
+  it.each(cases)('maps %o -> %s without leaking raw detail', (err, code) => {
+    const mapped = classifyProviderError('openai', err);
+    expect(mapped).toBeInstanceOf(ProviderError);
+    expect((mapped as ProviderError).code).toBe(code);
+    expect(mapped.message).not.toContain('sk-secret');
+    expect(mapped.message).not.toContain('raw vendor body');
+    expect(mapped.message).not.toContain('prompt echo');
+  });
+  it('caller abort stays AbortError', () => {
+    const e = new Error('x'); e.name = 'AbortError';
+    expect(classifyProviderError('google', e).name).toBe('AbortError');
+  });
+});
+
+describe('LangChain adapter signal + timeout forwarding', () => {
+  function stubModel(behavior: 'hang' | 'ok' | 'stream-hang') {
+    const seen: Array<{ signal?: AbortSignal }> = [];
+    return {
+      seen,
+      async invoke(_messages: unknown, config?: { signal?: AbortSignal }) {
+        seen.push({ signal: config?.signal });
+        if (behavior === 'hang') {
+          await new Promise((_resolve, reject) => {
+            config?.signal?.addEventListener('abort', () => {
+              const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
+            }, { once: true });
+          });
+        }
+        return new AIMessage('stub reply');
+      },
+      async stream(_messages: unknown, config?: { signal?: AbortSignal }) {
+        seen.push({ signal: config?.signal });
+        const signal = config?.signal;
+        return (async function* () {
+          yield new AIMessage('one ');
+          if (behavior === 'stream-hang') {
+            await new Promise((_resolve, reject) => {
+              signal?.addEventListener('abort', () => {
+                const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
+              }, { once: true });
+            });
+          }
+          yield new AIMessage('two');
+        })();
+      },
+    };
+  }
+
+  it('forwards caller AbortSignal to LangChain invoke and stream config', async () => {
+    const stub = stubModel('ok');
+    const provider = new LangChainChatProvider('openai', 'gpt-5', stub as never, 'maxTokens');
+    const controller = new AbortController();
+    const result = await provider.chat([{ role: 'user', content: 'hi' }], { signal: controller.signal });
+    expect(result.content).toBe('stub reply');
+    expect(stub.seen[0]?.signal).toBe(controller.signal);
+    const chunks: string[] = [];
+    for await (const c of provider.stream([{ role: 'user', content: 'hi' }], { signal: controller.signal })) chunks.push(c);
+    expect(chunks.join('')).toBe('one two');
+    expect(stub.seen[1]?.signal).toBe(controller.signal);
+  });
+
+  it('timeoutMs aborts the vendor call and raises ProviderError timeout', async () => {
+    const stub = stubModel('hang');
+    const provider = new LangChainChatProvider('anthropic', 'claude-sonnet-4-5', stub as never, 'maxTokens');
+    await expect(provider.chat([{ role: 'user', content: 'hi' }], { timeoutMs: 30 }))
+      .rejects.toMatchObject({ name: 'ProviderError', code: 'timeout' });
+    expect(stub.seen[0]?.signal?.aborted).toBe(true);
+  });
+
+  it('caller abort during stream rejects with AbortError, not ProviderError', async () => {
+    const stub = stubModel('stream-hang');
+    const provider = new LangChainChatProvider('google', 'gemini-2.5-flash', stub as never, 'maxOutputTokens');
+    const controller = new AbortController();
+    const chunks: string[] = [];
+    const run = (async () => {
+      for await (const c of provider.stream([{ role: 'user', content: 'hi' }], { signal: controller.signal })) {
+        chunks.push(c);
+        controller.abort();
+      }
+    })();
+    await expect(run).rejects.toMatchObject({ name: 'AbortError' });
+    expect(chunks).toEqual(['one ']);
   });
 });
