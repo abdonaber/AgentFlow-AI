@@ -18,6 +18,7 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../
 const compose = readFileSync(path.join(repoRoot, 'docker-compose.yml'), 'utf8');
 const initScript = readFileSync(path.join(repoRoot, 'scripts/mongo-rs-init.sh'), 'utf8');
 const composeSmoke = readFileSync(path.join(repoRoot, 'scripts/compose-smoke.sh'), 'utf8');
+const workflow = readFileSync(path.join(repoRoot, '.github/workflows/ci.yml'), 'utf8');
 
 describe('docker-compose structure', () => {
   it('P2: api runs in production mode so the built web app is served', () => {
@@ -46,11 +47,42 @@ describe('docker-compose structure', () => {
   });
 
   it('compose-smoke covers clean boot and restart with web checks', () => {
-    expect(composeSmoke).toContain('docker compose up --build');
+    expect(composeSmoke).toContain('up --build');
     expect(composeSmoke).toContain('verify_stack "clean boot"');
     expect(composeSmoke).toContain('verify_stack "restart"');
     expect(composeSmoke).toContain('/readiness');
     expect(composeSmoke).toContain('isWritablePrimary');
+    expect(composeSmoke).toContain('redis-cli ping');
+    expect(composeSmoke).toContain('/dashboard/agents');
+  });
+
+  it('compose-smoke proves pre-restart data survives the restart', () => {
+    expect(composeSmoke).toContain('compose_smoke_markers.insertOne');
+    expect(composeSmoke).toContain('compose_smoke_markers.countDocuments');
+    expect(composeSmoke).toContain('pre-restart data survived');
+  });
+
+  it('compose-smoke never deletes volumes unintentionally', () => {
+    // down -v exists exactly once, behind the FRESH opt-in, and FRESH is
+    // refused on the default project without an explicit override.
+    expect(composeSmoke.match(/^\s*"\$\{COMPOSE\[@\]\}" down -v/gm)).toHaveLength(1);
+    expect(composeSmoke).toContain('COMPOSE_SMOKE_ALLOW_VOLUME_DELETE');
+    expect(composeSmoke).toContain('--project-name "$COMPOSE_SMOKE_PROJECT"');
+  });
+
+  it('CI runs compose-smoke as a mandatory, isolated job', () => {
+    expect(workflow).toContain('compose-smoke:');
+    expect(workflow).toContain('bash scripts/compose-smoke.sh');
+    expect(workflow).toContain('COMPOSE_SMOKE_PROJECT: agentflow-compose-${{ github.run_id }}');
+    expect(workflow).toContain('needs: [audit-typecheck-test-build, docker-smoke, compose-smoke]');
+    expect(workflow).toContain('needs.compose-smoke.result');
+  });
+
+  it('CI actions run on the supported Node.js 24 runtime', () => {
+    expect(workflow).toContain('actions/checkout@v7');
+    expect(workflow).toContain('docker/setup-buildx-action@v4');
+    expect(workflow).not.toContain('actions/checkout@v4');
+    expect(workflow).not.toContain('docker/setup-buildx-action@v3');
   });
 });
 
