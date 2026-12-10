@@ -1,0 +1,78 @@
+@import "tailwindcss";
+
+/*
+ * AgentFlow AI design tokens (shadcn-style CSS variables).
+ * Dark theme chosen deliberately: this is a developer/operator console used
+ * for long sessions next to code editors and terminals, where a dark,
+ * low-glare surface with one vivid accent reads best and matches the
+ * surrounding tooling. Tokens are semantic (background/card/muted/primary…)
+ * so a light theme can be added later by redefining variables only.
+ */
+:root {
+  --radius: 0.75rem;
+  --background: oklch(0.16 0.02 265);
+  --foreground: oklch(0.96 0.005 265);
+  --card: oklch(0.2 0.022 265);
+  --card-foreground: oklch(0.96 0.005 265);
+  --popover: oklch(0.2 0.022 265);
+  --popover-foreground: oklch(0.96 0.005 265);
+  --primary: oklch(0.65 0.19 275);
+  --primary-foreground: oklch(0.99 0 0);
+  --secondary: oklch(0.26 0.025 265);
+  --secondary-foreground: oklch(0.94 0.005 265);
+  --muted: oklch(0.24 0.02 265);
+  --muted-foreground: oklch(0.72 0.02 265);
+  --accent: oklch(0.28 0.04 275);
+  --accent-foreground: oklch(0.96 0.005 265);
+  --destructive: oklch(0.62 0.21 25);
+  --destructive-foreground: oklch(0.99 0 0);
+  --success: oklch(0.72 0.17 155);
+  --warning: oklch(0.8 0.15 80);
+  --border: oklch(0.3 0.025 265);
+  --input: oklch(0.3 0.025 265);
+  --ring: oklch(0.65 0.19 275);
+  --sidebar: oklch(0.14 0.02 265);
+  --sidebar-foreground: oklch(0.9 0.01 265);
+  --sidebar-border: oklch(0.26 0.022 265);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --radius-lg: var(--radius);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-sm: calc(var(--radius) - 4px);
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, -apple-system,
+    "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+  }
+}
