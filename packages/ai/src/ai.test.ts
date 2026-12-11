@@ -76,7 +76,8 @@ describe('agent graph', () => {
 });
 
 import {
-  classifyProviderError, isSupportedModel, LangChainChatProvider, ProviderError,
+  classifyProviderError, DEFAULT_MODELS, isSupportedModel, isValidTemperature, LangChainChatProvider,
+  ProviderError, supportsTemperature,
   SUPPORTED_MODELS, UnsupportedModelError,
 } from './index.js';
 import { AIMessage } from '@langchain/core/messages';
@@ -89,6 +90,26 @@ describe('supported models', () => {
     expect(isSupportedModel('openai', 'gpt-5')).toBe(true);
     expect(isSupportedModel('openai', 'gpt-does-not-exist')).toBe(false);
     expect(isSupportedModel('anthropic', 'gpt-5')).toBe(false);
+  });
+  it('every provider default is in its allow-list; retired Gemini models are gone', () => {
+    for (const provider of ['anthropic', 'openai', 'google'] as const) {
+      expect(isSupportedModel(provider, DEFAULT_MODELS[provider])).toBe(true);
+    }
+    // Verified live 2026-12-11: these return 404 for current accounts.
+    expect(DEFAULT_MODELS.google).toBe('gemini-2.5-flash');
+    for (const retired of ['gemini-2.0-flash', 'gemini-2.5-pro', 'gemini-2.5-flash-lite']) {
+      expect(isSupportedModel('google', retired)).toBe(false);
+    }
+  });
+  it('temperature ranges are per-provider (Anthropic caps at 1)', () => {
+    expect(isValidTemperature('anthropic', 0.7)).toBe(true);
+    expect(isValidTemperature('anthropic', 1)).toBe(true);
+    expect(isValidTemperature('anthropic', 1.5)).toBe(false);
+    expect(isValidTemperature('openai', 2)).toBe(true);
+    expect(isValidTemperature('google', 2)).toBe(true);
+    expect(isValidTemperature('google', 2.01)).toBe(false);
+    expect(isValidTemperature('openai', -0.1)).toBe(false);
+    expect(isValidTemperature('openai', Number.NaN)).toBe(false);
   });
   it('factory rejects unsupported model instead of calling vendor', () => {
     expect(() => createLlmProvider('openai', { openai: { apiKey: 'sk-x', model: 'nope-9000' } }))
@@ -190,5 +211,41 @@ describe('LangChain adapter signal + timeout forwarding', () => {
     })();
     await expect(run).rejects.toMatchObject({ name: 'AbortError' });
     expect(chunks).toEqual(['one ']);
+  });
+
+  it('omits temperature for OpenAI reasoning models, keeps it elsewhere', async () => {
+    expect(supportsTemperature('openai', 'gpt-5')).toBe(false);
+    expect(supportsTemperature('openai', 'gpt-5-mini')).toBe(false);
+    expect(supportsTemperature('openai', 'o4-mini')).toBe(false);
+    expect(supportsTemperature('openai', 'gpt-4o')).toBe(true);
+    expect(supportsTemperature('anthropic', 'claude-sonnet-4-5')).toBe(true);
+
+    const binds: Array<Record<string, unknown>> = [];
+    const stub = {
+      bind(kwargs: Record<string, unknown>) { binds.push(kwargs); return this; },
+      async invoke() { return new AIMessage('ok'); },
+    };
+    const reasoning = new LangChainChatProvider('openai', 'gpt-5', stub as never, 'maxTokens');
+    await reasoning.chat([{ role: 'user', content: 'hi' }], { temperature: 0.7, maxTokens: 512 });
+    expect(binds[0]).toEqual({ maxTokens: 512 });
+
+    const classic = new LangChainChatProvider('openai', 'gpt-4o', stub as never, 'maxTokens');
+    await classic.chat([{ role: 'user', content: 'hi' }], { temperature: 0.7, maxTokens: 512 });
+    expect(binds[1]).toEqual({ temperature: 0.7, maxTokens: 512 });
+
+    // Streaming binds go through the same omission path.
+    const streamStub = {
+      bind(kwargs: Record<string, unknown>) { binds.push(kwargs); return this; },
+      async stream() {
+        return (async function* () { yield new AIMessage('ok'); })();
+      },
+    };
+    const reasoningStream = new LangChainChatProvider('openai', 'o4-mini', streamStub as never, 'maxTokens');
+    const chunks: string[] = [];
+    for await (const chunk of reasoningStream.stream(
+      [{ role: 'user', content: 'hi' }], { temperature: 0.7, maxTokens: 256 },
+    )) chunks.push(chunk);
+    expect(chunks).toEqual(['ok']);
+    expect(binds[2]).toEqual({ maxTokens: 256 });
   });
 });

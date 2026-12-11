@@ -98,6 +98,26 @@ describe('agent CRUD + validation', () => {
     await request(app).post('/api/v1/agents').send(agentBody).expect(401);
   });
 
+  it('enforces per-provider temperature ranges', async () => {
+    const { app } = makeApp();
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    // Anthropic caps temperature at 1: 1.5 is schema-valid but provider-invalid.
+    const tooHot = await request(app).post('/api/v1/agents').set(a.headers)
+      .send({ ...agentBody, provider: 'anthropic', model: 'claude-sonnet-4-5', temperature: 1.5 })
+      .expect(422);
+    expect(tooHot.body.error.code).toBe('VALIDATION_ERROR');
+    // Google accepts up to 2, and the new Gemini default model is supported.
+    const gemini = await createAgent(app, a.headers,
+      { ...agentBody, provider: 'google', model: 'gemini-2.5-flash', temperature: 1.5 });
+    expect(gemini).toMatchObject({ provider: 'google', model: 'gemini-2.5-flash', temperature: 1.5 });
+    // Retired Gemini models are no longer offered.
+    await request(app).post('/api/v1/agents').set(a.headers)
+      .send({ ...agentBody, provider: 'google', model: 'gemini-2.0-flash' }).expect(422);
+    // Switching provider on update re-validates the stored temperature.
+    await request(app).patch(`/api/v1/agents/${gemini.id}`).set(a.headers)
+      .send({ provider: 'anthropic', model: 'claude-sonnet-4-5' }).expect(422);
+  });
+
   it('list supports search/status/provider filters and pagination', async () => {
     const { app } = makeApp();
     const a = await registerUser(app, 'a@example.com', 'Org A');

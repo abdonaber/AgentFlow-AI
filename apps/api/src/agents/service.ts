@@ -1,4 +1,4 @@
-import { isSupportedModel, SUPPORTED_MODELS } from '@agentflow/ai';
+import { isSupportedModel, isValidTemperature, SUPPORTED_MODELS, TEMPERATURE_RANGE } from '@agentflow/ai';
 import {
   API_ERROR_CODES, DEFAULT_CONVERSATION_TITLE, hasRoleAtLeast, paginate,
   type Agent, type Conversation, type CreateAgentInput, type ListAgentsQuery, type Message,
@@ -39,6 +39,14 @@ export function toMessageSummary(m: MessageRecord): Message {
   };
 }
 
+function assertValidTemperature(provider: AgentRecord['provider'], temperature: number): void {
+  if (!isValidTemperature(provider, temperature)) {
+    const range = TEMPERATURE_RANGE[provider];
+    throw new ApiError(422, API_ERROR_CODES.VALIDATION_ERROR,
+      `Temperature ${temperature} is out of range for provider "${provider}" (${range.min}..${range.max})`);
+  }
+}
+
 function assertSupportedModel(provider: AgentRecord['provider'], model: string): void {
   if (!isSupportedModel(provider, model)) {
     throw new ApiError(422, API_ERROR_CODES.UNSUPPORTED_MODEL,
@@ -62,6 +70,7 @@ export class AgentService {
 
   async create(organizationId: string, ownerId: string, input: CreateAgentInput): Promise<Agent> {
     assertSupportedModel(input.provider, input.model);
+    assertValidTemperature(input.provider, input.temperature);
     const record = await this.agents.create({ organizationId, ownerId, ...input });
     return toAgentSummary(record);
   }
@@ -92,6 +101,7 @@ export class AgentService {
     const provider = input.provider ?? existing.provider;
     const model = input.model ?? existing.model;
     assertSupportedModel(provider, model);
+    assertValidTemperature(provider, input.temperature ?? existing.temperature);
     const updated = await this.agents.update(organizationId, id, input);
     if (!updated) throw ApiError.notFound('Agent not found');
     return toAgentSummary(updated);

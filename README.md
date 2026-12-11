@@ -146,7 +146,7 @@ timeout, classified safe provider errors), SSE streaming with heartbeat
 and client-cancel propagation, providers catalog endpoint, stricter rate
 limits on creation/runs, and the console UI for all of it (sign-in /
 sign-up, agents list/form/detail, streaming chat with Stop, previous
-conversations, settings). 113 tests pass locally (vitest, 12 files);
+conversations, settings). 117 tests pass locally (vitest, 12 files);
 runtime/streaming are tested against an injected fake provider marked
 TEST ONLY — no live provider call has been exercised yet.
 

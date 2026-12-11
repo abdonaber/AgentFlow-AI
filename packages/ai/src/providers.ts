@@ -17,17 +17,44 @@ import {
 export const SUPPORTED_MODELS: Record<ProviderName, readonly string[]> = {
   anthropic: ['claude-sonnet-4-5', 'claude-opus-4-1', 'claude-haiku-4-5', 'claude-sonnet-4-0'],
   openai: ['gpt-5', 'gpt-5-mini', 'gpt-4o', 'gpt-4o-mini', 'o4-mini'],
-  google: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.0-flash'],
+  // Verified live against the Gemini API on 2026-12-11: gemini-2.0-flash,
+  // gemini-2.5-pro and gemini-2.5-flash-lite return 404 (no longer
+  // available to new users) for current accounts, so they are not offered.
+  google: ['gemini-2.5-flash', 'gemini-3.5-flash', 'gemini-3.6-flash'],
 };
 export function isSupportedModel(provider: ProviderName, model: string): boolean {
   return SUPPORTED_MODELS[provider]?.includes(model) ?? false;
 }
 
+/**
+ * OpenAI reasoning models (GPT-5 family, o-series) reject any non-default
+ * temperature with HTTP 400, so temperature must be omitted entirely for
+ * them — in the client constructor and in per-call binds alike. The agent
+ * default (0.7) would otherwise make every such run fail.
+ */
+export function supportsTemperature(provider: ProviderName, model: string): boolean {
+  if (provider !== 'openai') return true;
+  return !(/^(gpt-5|o[134])(-|$)/.test(model));
+}
+
 export const DEFAULT_MODELS: Record<ProviderName, string> = {
   anthropic: 'claude-sonnet-4-5',
   openai: 'gpt-4o-mini',
-  google: 'gemini-2.0-flash',
+  google: 'gemini-2.5-flash',
 };
+/** Accepted temperature range per provider (vendor-documented). Anthropic
+ * caps at 1; OpenAI and Google accept up to 2. Agent validation enforces
+ * this so an out-of-range value never reaches a vendor as a 400. */
+export const TEMPERATURE_RANGE: Record<ProviderName, { min: number; max: number }> = {
+  anthropic: { min: 0, max: 1 },
+  openai: { min: 0, max: 2 },
+  google: { min: 0, max: 2 },
+};
+export function isValidTemperature(provider: ProviderName, temperature: number): boolean {
+  const range = TEMPERATURE_RANGE[provider];
+  return Number.isFinite(temperature) && temperature >= range.min && temperature <= range.max;
+}
+
 export const DEFAULT_EMBEDDING_MODEL = 'text-embedding-3-small';
 
 function requireKey(provider: ProviderName, config: LlmProvidersConfig): ProviderConfig & { apiKey: string } {
@@ -147,8 +174,11 @@ export class LangChainChatProvider implements LlmProvider {
     if (!options || (options.temperature === undefined && options.maxTokens === undefined)) return this.chatModel;
     if (!this.chatModel.bind) return this.chatModel;
     const kwargs: Record<string, unknown> = {};
-    if (options.temperature !== undefined) kwargs.temperature = options.temperature;
+    if (options.temperature !== undefined && supportsTemperature(this.name, this.model)) {
+      kwargs.temperature = options.temperature;
+    }
     if (options.maxTokens !== undefined) kwargs[this.maxTokensKey] = options.maxTokens;
+    if (Object.keys(kwargs).length === 0) return this.chatModel;
     return this.chatModel.bind(kwargs);
   }
 
@@ -265,7 +295,7 @@ export function createLlmProvider(provider: ProviderName, config: LlmProvidersCo
       const embeddingModel = cfg.embeddingModel?.trim() || DEFAULT_EMBEDDING_MODEL;
       const chat = new LangChainChatProvider('openai', model, new ChatOpenAI({
         apiKey: cfg.apiKey, model,
-        temperature: cfg.temperature, maxTokens: cfg.maxTokens,
+        temperature: supportsTemperature('openai', model) ? cfg.temperature : undefined, maxTokens: cfg.maxTokens,
       }) as unknown as ChatModelLike, 'maxTokens');
       return withEmbeddings(chat, {
         model: embeddingModel,

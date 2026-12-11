@@ -141,8 +141,8 @@ export const TEST_PROVIDERS: ProviderInfo[] = [
   {
     name: 'google',
     configured: false,
-    models: ['gemini-2.5-pro'],
-    defaultModel: 'gemini-2.5-pro',
+    models: ['gemini-2.5-flash', 'gemini-3.5-flash'],
+    defaultModel: 'gemini-2.5-flash',
   },
 ];
 
