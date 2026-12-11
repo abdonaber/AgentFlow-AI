@@ -46,6 +46,13 @@ const envSchema = z.object({
   TOOL_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120000).default(20000),
   /** Per-run LLM deadline (chat + streaming), milliseconds. */
   LLM_TIMEOUT_MS: z.coerce.number().int().min(1000).max(300000).default(60000),
+  // --- Workflows (Phase 5) ---
+  /** Per-step execution deadline, milliseconds (step config may lower it). */
+  WORKFLOW_STEP_TIMEOUT_MS: z.coerce.number().int().min(1000).max(600000).default(120000),
+  /** Whole-execution deadline, milliseconds (approval waits excluded). */
+  WORKFLOW_EXECUTION_TIMEOUT_MS: z.coerce.number().int().min(5000).max(3600000).default(900000),
+  /** Human-approval requests expire after this long, milliseconds. */
+  WORKFLOW_APPROVAL_TTL_MS: z.coerce.number().int().min(60000).max(7 * 24 * 3600 * 1000).default(24 * 3600 * 1000),
   /** Optional override for the built web app directory (default: apps/web/dist). */
   WEB_DIST_DIR: optionalString,
 });
@@ -78,6 +85,11 @@ export interface AppConfig {
     timeoutMs: number;
   };
   webDistDir?: string;
+  workflows: {
+    stepTimeoutMs: number;
+    executionTimeoutMs: number;
+    approvalTtlMs: number;
+  };
 }
 
 export class ConfigError extends Error {
@@ -161,5 +173,10 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       timeoutMs: e.TOOL_TIMEOUT_MS,
     },
     webDistDir: e.WEB_DIST_DIR,
+    workflows: {
+      stepTimeoutMs: e.WORKFLOW_STEP_TIMEOUT_MS,
+      executionTimeoutMs: e.WORKFLOW_EXECUTION_TIMEOUT_MS,
+      approvalTtlMs: e.WORKFLOW_APPROVAL_TTL_MS,
+    },
   };
 }

@@ -17,6 +17,10 @@ import type {
   StreamDone,
   ToolCallRecord,
   ToolInfo,
+  Workflow,
+  WorkflowDefinition,
+  WorkflowExecution,
+  WorkflowValidationIssue,
 } from './types';
 
 /**
@@ -647,4 +651,105 @@ export function decideToolApproval(
     `/conversations/${encodeURIComponent(conversationId)}/tool-approvals/${encodeURIComponent(approvalId)}`,
     { method: 'POST', body: { decision } },
   );
+}
+
+/* ------------------------------------------------- workflows (Phase 5) */
+
+export function listWorkflows(page = 1, limit = 50): Promise<Paginated<Workflow>> {
+  return request<Paginated<Workflow>>(`/workflows?page=${page}&limit=${limit}`);
+}
+export function createWorkflow(input: {
+  name: string; description: string; definition: WorkflowDefinition;
+}): Promise<Workflow> {
+  return request<Workflow>('/workflows', { method: 'POST', body: input });
+}
+export function updateWorkflow(id: string, input: {
+  name?: string; description?: string; definition?: WorkflowDefinition;
+}): Promise<Workflow> {
+  return request<Workflow>(`/workflows/${encodeURIComponent(id)}`, {
+    method: 'PATCH', body: input,
+  });
+}
+export function deleteWorkflow(id: string): Promise<void> {
+  return request<void>(`/workflows/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+export function validateWorkflow(
+  definition: WorkflowDefinition,
+): Promise<{ valid: boolean; issues: WorkflowValidationIssue[] }> {
+  return request('/workflows/validate', { method: 'POST', body: { definition } });
+}
+export function runWorkflow(id: string, input: string): Promise<WorkflowExecution> {
+  return request<WorkflowExecution>(`/workflows/${encodeURIComponent(id)}/run`, {
+    method: 'POST', body: { input },
+  });
+}
+export function listWorkflowExecutions(
+  workflowId: string, page = 1, limit = 20,
+): Promise<Paginated<WorkflowExecution>> {
+  return request(`/workflows/${encodeURIComponent(workflowId)}/executions?page=${page}&limit=${limit}`);
+}
+export function getWorkflowExecution(id: string): Promise<WorkflowExecution> {
+  return request<WorkflowExecution>(`/workflow-executions/${encodeURIComponent(id)}`);
+}
+export function cancelWorkflowExecution(id: string): Promise<WorkflowExecution> {
+  return request<WorkflowExecution>(`/workflow-executions/${encodeURIComponent(id)}/cancel`, {
+    method: 'POST', body: {},
+  });
+}
+export function decideWorkflowApproval(
+  id: string, decision: 'approve' | 'reject',
+): Promise<WorkflowExecution> {
+  return request<WorkflowExecution>(`/workflow-executions/${encodeURIComponent(id)}/approval`, {
+    method: 'POST', body: { decision },
+  });
+}
+export function rerunWorkflowExecution(
+  id: string, confirmSensitive: boolean,
+): Promise<WorkflowExecution> {
+  return request<WorkflowExecution>(`/workflow-executions/${encodeURIComponent(id)}/rerun`, {
+    method: 'POST', body: { confirmSensitive },
+  });
+}
+
+/**
+ * Execution monitor over SSE (fetch + ReadableStream, like chat streaming):
+ * the server emits a full execution snapshot on every change and closes
+ * at a terminal state. Aborting `signal` stops watching (not the run).
+ */
+export async function streamWorkflowExecution(
+  id: string,
+  onExecution: (execution: WorkflowExecution) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await rawFetch(
+    `/workflow-executions/${encodeURIComponent(id)}/events`, { signal });
+  if (!response.ok) throw await parseError(response);
+  if (!response.body) {
+    throw new ApiError(0, 'STREAM_UNSUPPORTED', 'Streaming is not supported by this browser.');
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let boundary = buffer.search(/\r?\n\r?\n/);
+      while (boundary !== -1) {
+        const block = buffer.slice(0, boundary);
+        const separator = buffer.slice(boundary).match(/^\r?\n\r?\n/)![0];
+        buffer = buffer.slice(boundary + separator.length);
+        const parsed = parseSseBlock(block);
+        if (parsed?.event === 'execution') {
+          try { onExecution(JSON.parse(parsed.data) as WorkflowExecution); } catch { /* ignore */ }
+        }
+        boundary = buffer.search(/\r?\n\r?\n/);
+      }
+    }
+  } catch (cause) {
+    await reader.cancel().catch(() => undefined);
+    if (cause instanceof DOMException && cause.name === 'AbortError') return;
+    throw networkError(cause);
+  }
 }

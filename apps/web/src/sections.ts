@@ -59,13 +59,9 @@ export const SECTIONS: Section[] = [
     icon: Workflow,
     tagline: 'Automate multi-step agent tasks',
     description:
-      'Workflows chain agents and tools into repeatable automations, orchestrated as graphs so steps can branch, retry and wait for input.',
-    status: 'Coming in a later phase',
-    upcoming: [
-      'Visual, graph-based workflow definitions',
-      'Triggers: manual, scheduled and webhook',
-      'Run history with step-by-step traces',
-    ],
+      'Workflows chain agents, LLMs, tools, knowledge and memory into repeatable automations, orchestrated by LangGraph with conditional branches, human approval and live execution monitoring.',
+    status: 'Available',
+    upcoming: [],
   },
   {
     id: 'knowledge',

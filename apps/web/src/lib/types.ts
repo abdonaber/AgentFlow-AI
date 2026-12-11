@@ -271,3 +271,93 @@ export interface KnowledgeDocument {
   createdAt: string;
   updatedAt: string;
 }
+
+/* ------------------------------------------------- workflows (Phase 5) */
+export type WorkflowStepType =
+  | 'start' | 'agent' | 'llm' | 'tool' | 'condition'
+  | 'knowledge_search' | 'memory' | 'human_approval' | 'end';
+export interface WorkflowStepConfig {
+  agentId?: string;
+  provider?: ProviderName;
+  model?: string;
+  temperature?: number;
+  maxOutputTokens?: number;
+  prompt?: string;
+  toolName?: string;
+  toolArgs?: Record<string, unknown>;
+  knowledgeBaseIds?: string[];
+  query?: string;
+  topK?: number;
+  memoryAction?: 'read' | 'write';
+  memoryContent?: string;
+  conditionLeft?: string;
+  conditionOperator?: string;
+  conditionRight?: string;
+  approvalMessage?: string;
+  timeoutMs?: number;
+}
+export interface WorkflowStep {
+  id: string;
+  type: WorkflowStepType;
+  name: string;
+  config: WorkflowStepConfig;
+}
+export interface WorkflowEdge { id: string; from: string; to: string; label?: string }
+export interface WorkflowDefinition { steps: WorkflowStep[]; edges: WorkflowEdge[] }
+export interface Workflow {
+  id: string;
+  organizationId: string;
+  ownerId: string;
+  name: string;
+  description: string;
+  definition: WorkflowDefinition;
+  createdAt: string;
+  updatedAt: string;
+}
+export type WorkflowExecutionStatus =
+  | 'queued' | 'running' | 'waiting_approval' | 'completed' | 'failed' | 'cancelled';
+export interface WorkflowStepRun {
+  stepId: string;
+  type: WorkflowStepType;
+  name: string;
+  status: string;
+  input?: unknown;
+  output?: unknown;
+  error?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  durationMs?: number;
+}
+export interface WorkflowPendingApproval {
+  stepId: string;
+  kind: string;
+  message: string;
+  toolName?: string;
+  args?: Record<string, unknown>;
+  requestedAt: string;
+  expiresAt: string;
+}
+export interface WorkflowExecution {
+  id: string;
+  organizationId: string;
+  workflowId: string;
+  workflowName: string;
+  ownerId: string;
+  status: WorkflowExecutionStatus;
+  input: string;
+  output?: unknown;
+  error?: string;
+  stepRuns: WorkflowStepRun[];
+  pendingApproval?: WorkflowPendingApproval;
+  rerunOf?: string;
+  createdAt: string;
+  updatedAt: string;
+  startedAt?: string;
+  finishedAt?: string;
+}
+export interface WorkflowValidationIssue {
+  code: string;
+  message: string;
+  stepId?: string;
+  edgeId?: string;
+}

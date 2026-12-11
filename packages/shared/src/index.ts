@@ -388,3 +388,360 @@ export const toolApprovalDecisionSchema = z.object({
   decision: z.enum(['approve', 'reject']),
 });
 export type ToolApprovalDecisionInput = z.infer<typeof toolApprovalDecisionSchema>;
+
+/* ------------------------------------------------- workflows (Phase 5) */
+export const WORKFLOW_STEP_TYPES = [
+  'start', 'agent', 'llm', 'tool', 'condition',
+  'knowledge_search', 'memory', 'human_approval', 'end',
+] as const;
+export type WorkflowStepType = (typeof WORKFLOW_STEP_TYPES)[number];
+
+export const CONDITION_OPERATORS = [
+  'equals', 'not_equals', 'contains', 'greater_than', 'greater_or_equal',
+  'less_than', 'less_or_equal', 'truthy', 'falsy',
+] as const;
+export type ConditionOperator = (typeof CONDITION_OPERATORS)[number];
+
+/** Per-step settings. Which fields apply depends on the step type;
+ *  validateWorkflowDefinition enforces the required ones. Templates in
+ *  prompt/query/content/left/toolArgs may reference {{input}} and
+ *  {{steps.<stepId>.output}}. Secrets must never be stored here. */
+export interface WorkflowStepConfig {
+  agentId?: string;
+  provider?: ProviderName;
+  model?: string;
+  temperature?: number;
+  maxOutputTokens?: number;
+  prompt?: string;
+  toolName?: string;
+  toolArgs?: Record<string, unknown>;
+  knowledgeBaseIds?: string[];
+  query?: string;
+  topK?: number;
+  memoryAction?: 'read' | 'write';
+  memoryContent?: string;
+  conditionLeft?: string;
+  conditionOperator?: ConditionOperator;
+  conditionRight?: string;
+  approvalMessage?: string;
+  timeoutMs?: number;
+}
+export interface WorkflowStep {
+  id: string;
+  type: WorkflowStepType;
+  name: string;
+  config: WorkflowStepConfig;
+}
+export interface WorkflowEdge {
+  id: string;
+  from: string;
+  to: string;
+  /** Required on edges out of a condition step: 'true' | 'false'. */
+  label?: string;
+}
+export interface WorkflowDefinition {
+  steps: WorkflowStep[];
+  edges: WorkflowEdge[];
+}
+
+export const MAX_WORKFLOW_STEPS = 50;
+export const MAX_WORKFLOW_EDGES = 100;
+
+const workflowStepConfigSchema = z.object({
+  agentId: z.string().trim().min(1).max(64).optional(),
+  provider: providerNameSchema.optional(),
+  model: z.string().trim().min(1).max(128).optional(),
+  temperature: z.number().min(0).max(2).optional(),
+  maxOutputTokens: z.number().int().min(1).max(8192).optional(),
+  prompt: z.string().max(8000).optional(),
+  toolName: z.string().trim().min(1).max(64).optional(),
+  toolArgs: z.record(z.string().max(64), z.unknown()).optional()
+    .refine((v) => v === undefined || JSON.stringify(v).length <= 8000,
+      'toolArgs must be at most 8000 bytes as JSON'),
+  knowledgeBaseIds: z.array(z.string().trim().min(1).max(64)).max(20).optional(),
+  query: z.string().max(4000).optional(),
+  topK: z.number().int().min(1).max(10).optional(),
+  memoryAction: z.enum(['read', 'write']).optional(),
+  memoryContent: z.string().max(1000).optional(),
+  conditionLeft: z.string().max(4000).optional(),
+  conditionOperator: z.enum(CONDITION_OPERATORS).optional(),
+  conditionRight: z.string().max(4000).optional(),
+  approvalMessage: z.string().max(1000).optional(),
+  timeoutMs: z.number().int().min(1000).max(600000).optional(),
+}).strict();
+
+export const workflowStepSchema = z.object({
+  id: z.string().trim().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/, 'Step id must be letters, digits, _ or -'),
+  type: z.enum(WORKFLOW_STEP_TYPES),
+  name: z.string().trim().min(1).max(120),
+  config: workflowStepConfigSchema.default({}),
+}).strict();
+export const workflowEdgeSchema = z.object({
+  id: z.string().trim().min(1).max(64),
+  from: z.string().trim().min(1).max(64),
+  to: z.string().trim().min(1).max(64),
+  label: z.string().trim().max(32).optional(),
+}).strict();
+export const workflowDefinitionSchema = z.object({
+  steps: z.array(workflowStepSchema).min(2).max(MAX_WORKFLOW_STEPS),
+  edges: z.array(workflowEdgeSchema).min(1).max(MAX_WORKFLOW_EDGES),
+}).strict();
+
+export const createWorkflowSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  description: z.string().trim().max(2000).default(''),
+  definition: workflowDefinitionSchema,
+}).strict();
+export type CreateWorkflowInput = z.infer<typeof createWorkflowSchema>;
+export const updateWorkflowSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  description: z.string().trim().max(2000).optional(),
+  definition: workflowDefinitionSchema.optional(),
+}).strict().refine((v) => Object.values(v).some((x) => x !== undefined),
+  'At least one field must be provided');
+export type UpdateWorkflowInput = z.infer<typeof updateWorkflowSchema>;
+export const validateWorkflowSchema = z.object({ definition: workflowDefinitionSchema }).strict();
+export const runWorkflowSchema = z.object({
+  input: z.string().max(8000).default(''),
+  idempotencyKey: z.string().trim().min(8).max(128).optional(),
+}).strict();
+export type RunWorkflowInput = z.infer<typeof runWorkflowSchema>;
+export const workflowApprovalDecisionSchema = z.object({
+  decision: z.enum(['approve', 'reject']),
+  note: z.string().trim().max(1000).optional(),
+}).strict();
+export type WorkflowApprovalDecisionInput = z.infer<typeof workflowApprovalDecisionSchema>;
+export const rerunWorkflowSchema = z.object({
+  /** Required when the workflow may perform sensitive/external actions. */
+  confirmSensitive: z.boolean().default(false),
+}).strict();
+
+export interface Workflow {
+  id: string;
+  organizationId: string;
+  ownerId: string;
+  name: string;
+  description: string;
+  definition: WorkflowDefinition;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const WORKFLOW_EXECUTION_STATUSES = [
+  'queued', 'running', 'waiting_approval', 'completed', 'failed', 'cancelled',
+] as const;
+export type WorkflowExecutionStatus = (typeof WORKFLOW_EXECUTION_STATUSES)[number];
+export const WORKFLOW_STEP_STATUSES = [
+  'pending', 'running', 'waiting_approval', 'completed', 'failed', 'skipped', 'cancelled',
+] as const;
+export type WorkflowStepStatus = (typeof WORKFLOW_STEP_STATUSES)[number];
+
+export interface WorkflowStepRun {
+  stepId: string;
+  type: WorkflowStepType;
+  name: string;
+  status: WorkflowStepStatus;
+  input?: unknown;
+  output?: unknown;
+  error?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  durationMs?: number;
+}
+export interface WorkflowPendingApproval {
+  stepId: string;
+  kind: 'human_approval' | 'tool_approval' | 'agent_tool_approval';
+  message: string;
+  toolName?: string;
+  args?: Record<string, unknown>;
+  requestedAt: string;
+  expiresAt: string;
+}
+export interface WorkflowExecution {
+  id: string;
+  organizationId: string;
+  workflowId: string;
+  workflowName: string;
+  ownerId: string;
+  status: WorkflowExecutionStatus;
+  input: string;
+  output?: unknown;
+  error?: string;
+  stepRuns: WorkflowStepRun[];
+  pendingApproval?: WorkflowPendingApproval;
+  rerunOf?: string;
+  createdAt: string;
+  updatedAt: string;
+  startedAt?: string;
+  finishedAt?: string;
+}
+export type WorkflowExecutionEvent =
+  | { event: 'execution'; data: WorkflowExecution }
+  | { event: 'error'; data: StreamErrorEvent };
+
+export interface WorkflowValidationIssue {
+  code: string;
+  message: string;
+  stepId?: string;
+  edgeId?: string;
+}
+
+/**
+ * Structural validation shared by the builder UI and the API (the API also
+ * checks that referenced agents/tools/knowledge bases belong to the tenant).
+ * Cycles are rejected: workflows are bounded DAGs, so a run always
+ * terminates within the step limit.
+ */
+export function validateWorkflowDefinition(definition: WorkflowDefinition): WorkflowValidationIssue[] {
+  const issues: WorkflowValidationIssue[] = [];
+  const steps = definition.steps ?? [];
+  const edges = definition.edges ?? [];
+  const byId = new Map<string, WorkflowStep>();
+  for (const step of steps) {
+    if (byId.has(step.id)) {
+      issues.push({ code: 'duplicate_step_id', message: `Duplicate step id "${step.id}".`, stepId: step.id });
+    }
+    byId.set(step.id, step);
+  }
+  const starts = steps.filter((s) => s.type === 'start');
+  const ends = steps.filter((s) => s.type === 'end');
+  if (starts.length !== 1) {
+    issues.push({ code: 'start_count', message: `Workflow must have exactly one Start step (found ${starts.length}).` });
+  }
+  if (ends.length === 0) {
+    issues.push({ code: 'end_count', message: 'Workflow must have at least one End step.' });
+  }
+  const outgoing = new Map<string, WorkflowEdge[]>();
+  const incoming = new Map<string, WorkflowEdge[]>();
+  const edgeIds = new Set<string>();
+  for (const edge of edges) {
+    if (edgeIds.has(edge.id)) {
+      issues.push({ code: 'duplicate_edge_id', message: `Duplicate edge id "${edge.id}".`, edgeId: edge.id });
+    }
+    edgeIds.add(edge.id);
+    if (!byId.has(edge.from) || !byId.has(edge.to)) {
+      issues.push({ code: 'edge_unknown_step', message: `Edge "${edge.id}" references an unknown step.`, edgeId: edge.id });
+      continue;
+    }
+    if (edge.from === edge.to) {
+      issues.push({ code: 'edge_self', message: `Step "${edge.from}" cannot connect to itself.`, edgeId: edge.id, stepId: edge.from });
+    }
+    outgoing.set(edge.from, [...(outgoing.get(edge.from) ?? []), edge]);
+    incoming.set(edge.to, [...(incoming.get(edge.to) ?? []), edge]);
+  }
+  for (const step of steps) {
+    const out = outgoing.get(step.id) ?? [];
+    const inc = incoming.get(step.id) ?? [];
+    if (step.type === 'start' && inc.length > 0) {
+      issues.push({ code: 'start_incoming', message: 'Start step cannot have incoming connections.', stepId: step.id });
+    }
+    if (step.type === 'end' && out.length > 0) {
+      issues.push({ code: 'end_outgoing', message: 'End step cannot have outgoing connections.', stepId: step.id });
+    }
+    if (step.type !== 'end' && out.length === 0) {
+      issues.push({ code: 'step_dead_end', message: `Step "${step.name}" has no outgoing connection.`, stepId: step.id });
+    }
+    if (step.type === 'condition') {
+      const labels = out.map((e) => e.label).sort();
+      if (out.length !== 2 || labels[0] !== 'false' || labels[1] !== 'true') {
+        issues.push({
+          code: 'condition_edges',
+          message: `Condition step "${step.name}" needs exactly two outgoing connections labelled "true" and "false".`,
+          stepId: step.id,
+        });
+      }
+    } else if (out.some((e) => e.label === 'true' || e.label === 'false')) {
+      issues.push({
+        code: 'edge_label',
+        message: `Only condition steps may use true/false connection labels ("${step.name}").`,
+        stepId: step.id,
+      });
+    }
+    const c = step.config ?? {};
+    const require = (ok: boolean, message: string) => {
+      if (!ok) issues.push({ code: 'step_config', message, stepId: step.id });
+    };
+    if (step.type === 'agent') {
+      require(Boolean(c.agentId), `Agent step "${step.name}" needs an agent.`);
+      require(Boolean(c.prompt?.trim()), `Agent step "${step.name}" needs a prompt.`);
+    }
+    if (step.type === 'llm') {
+      require(Boolean(c.provider), `LLM step "${step.name}" needs a provider.`);
+      require(Boolean(c.model), `LLM step "${step.name}" needs a model.`);
+      require(Boolean(c.prompt?.trim()), `LLM step "${step.name}" needs a prompt.`);
+    }
+    if (step.type === 'tool') {
+      require(Boolean(c.toolName), `Tool step "${step.name}" needs a tool.`);
+    }
+    if (step.type === 'knowledge_search') {
+      require(Boolean(c.knowledgeBaseIds?.length), `Knowledge Search step "${step.name}" needs a knowledge base.`);
+      require(Boolean(c.query?.trim()), `Knowledge Search step "${step.name}" needs a query.`);
+    }
+    if (step.type === 'memory') {
+      require(Boolean(c.agentId), `Memory step "${step.name}" needs an agent (memory is per agent + user).`);
+      require(Boolean(c.memoryAction), `Memory step "${step.name}" needs a read or write action.`);
+      if (c.memoryAction === 'read') require(Boolean(c.query?.trim()), `Memory read step "${step.name}" needs a query.`);
+      if (c.memoryAction === 'write') require(Boolean(c.memoryContent?.trim()), `Memory write step "${step.name}" needs content.`);
+    }
+    if (step.type === 'condition') {
+      require(Boolean(c.conditionOperator), `Condition step "${step.name}" needs an operator.`);
+      if (c.conditionOperator && !['truthy', 'falsy'].includes(c.conditionOperator)) {
+        require(c.conditionRight !== undefined && c.conditionRight !== '',
+          `Condition step "${step.name}" needs a comparison value.`);
+      }
+    }
+  }
+  // Reachability from Start and ability to reach an End (also detects
+  // disconnected steps the builder forgot to wire).
+  const reach = (from: string, map: Map<string, WorkflowEdge[]>, key: 'from' | 'to') => {
+    const seen = new Set<string>([from]);
+    const queue = [from];
+    while (queue.length) {
+      const current = queue.shift()!;
+      for (const edge of map.get(current) ?? []) {
+        const next = edge[key === 'from' ? 'to' : 'from'];
+        if (!seen.has(next)) { seen.add(next); queue.push(next); }
+      }
+    }
+    return seen;
+  };
+  if (starts.length >= 1) {
+    const reachable = reach(starts[0]!.id, outgoing, 'from');
+    for (const step of steps) {
+      if (!reachable.has(step.id)) {
+        issues.push({ code: 'step_unreachable', message: `Step "${step.name}" is not connected from Start.`, stepId: step.id });
+      }
+    }
+  }
+  if (ends.length > 0) {
+    const canReachEnd = new Set<string>();
+    for (const end of ends) {
+      for (const id of reach(end.id, incoming, 'to')) canReachEnd.add(id);
+    }
+    for (const step of steps) {
+      if (!canReachEnd.has(step.id)) {
+        issues.push({ code: 'step_no_end', message: `Step "${step.name}" cannot reach an End step.`, stepId: step.id });
+      }
+    }
+  }
+  // Cycle detection (iterative DFS): bounded DAGs only.
+  const WHITE = 0; const GRAY = 1; const BLACK = 2;
+  const color = new Map<string, number>(steps.map((s) => [s.id, WHITE]));
+  const visit = (id: string): boolean => {
+    color.set(id, GRAY);
+    for (const edge of outgoing.get(id) ?? []) {
+      const c = color.get(edge.to) ?? WHITE;
+      if (c === GRAY) return true;
+      if (c === WHITE && visit(edge.to)) return true;
+    }
+    color.set(id, BLACK);
+    return false;
+  };
+  for (const step of steps) {
+    if ((color.get(step.id) ?? WHITE) === WHITE && visit(step.id)) {
+      issues.push({ code: 'cycle', message: 'Workflow contains a cycle; loops are not supported (bounded DAGs only).' });
+      break;
+    }
+  }
+  return issues;
+}
