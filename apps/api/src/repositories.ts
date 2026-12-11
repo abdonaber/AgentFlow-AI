@@ -837,10 +837,15 @@ export interface WorkflowExecutionRepository {
   create(input: Omit<WorkflowExecutionRecord, 'id' | 'createdAt' | 'updatedAt'>): Promise<WorkflowExecutionRecord>;
   findById(organizationId: string, id: string): Promise<WorkflowExecutionRecord | null>;
   findByIdempotencyKey(organizationId: string, workflowId: string, key: string): Promise<WorkflowExecutionRecord | null>;
-  listForWorkflow(organizationId: string, workflowId: string, page: number, limit: number): Promise<{ items: WorkflowExecutionRecord[]; total: number }>;
+  /** Owner filter applies before pagination/count when ownerId is given. */
+  listForWorkflow(organizationId: string, workflowId: string, page: number, limit: number, ownerId?: string): Promise<{ items: WorkflowExecutionRecord[]; total: number }>;
   update(organizationId: string, id: string, patch: WorkflowExecutionPatch): Promise<WorkflowExecutionRecord | null>;
   /** Atomically claim a waiting_approval execution for a decision. */
   claimWaitingApproval(organizationId: string, id: string): Promise<WorkflowExecutionRecord | null>;
+  /** Flag every non-terminal execution cancelRequested (no page limit, so
+   *  runs owned by another API process stop at their next step check)
+   *  and return the ids of ALL executions of the workflow. */
+  requestCancellationForWorkflow(organizationId: string, workflowId: string): Promise<string[]>;
   deleteByWorkflow(organizationId: string, workflowId: string): Promise<number>;
 }
 
@@ -921,9 +926,13 @@ export class MongooseWorkflowExecutionRepository implements WorkflowExecutionRep
     }).lean();
     return e ? toExecution(e as WorkflowExecutionDoc) : null;
   }
-  async listForWorkflow(organizationId: string, workflowId: string, page: number, limit: number) {
+  async listForWorkflow(organizationId: string, workflowId: string, page: number, limit: number, ownerId?: string) {
     if (!isValidId(organizationId) || !isValidId(workflowId)) return { items: [], total: 0 };
-    const filter = { organizationId: oid(organizationId), workflowId: oid(workflowId) };
+    if (ownerId !== undefined && !isValidId(ownerId)) return { items: [], total: 0 };
+    const filter: Record<string, unknown> = {
+      organizationId: oid(organizationId), workflowId: oid(workflowId),
+    };
+    if (ownerId !== undefined) filter.ownerId = oid(ownerId);
     const [total, rows] = await Promise.all([
       WorkflowExecutionModel.countDocuments(filter),
       WorkflowExecutionModel.find(filter).sort({ createdAt: -1 })
@@ -933,10 +942,21 @@ export class MongooseWorkflowExecutionRepository implements WorkflowExecutionRep
   }
   async update(organizationId: string, id: string, patch: WorkflowExecutionPatch) {
     if (!isValidId(organizationId) || !isValidId(id)) return null;
+    // Mongoose drops undefined values from $set, so clearing an optional
+    // field (pendingApproval/agentApproval) needs an explicit $unset —
+    // otherwise a consumed approval id survives and breaks later steps.
+    const $set: Record<string, unknown> = {};
+    const $unset: Record<string, ''> = {};
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === undefined) $unset[key] = '';
+      else $set[key] = value;
+    }
+    const update: Record<string, unknown> = {};
+    if (Object.keys($set).length > 0) update.$set = $set;
+    if (Object.keys($unset).length > 0) update.$unset = $unset;
     const e = await WorkflowExecutionModel.findOneAndUpdate(
       { _id: oid(id), organizationId: oid(organizationId) },
-      // $set with undefined clears optional fields (pendingApproval etc.).
-      { $set: patch },
+      update,
       { new: true },
     ).lean();
     return e ? toExecution(e as WorkflowExecutionDoc) : null;
@@ -945,10 +965,20 @@ export class MongooseWorkflowExecutionRepository implements WorkflowExecutionRep
     if (!isValidId(organizationId) || !isValidId(id)) return null;
     const e = await WorkflowExecutionModel.findOneAndUpdate(
       { _id: oid(id), organizationId: oid(organizationId), status: 'waiting_approval' },
-      { $set: { status: 'running' } },
+      { $set: { status: 'running' }, $unset: { pendingApproval: '' } },
       { new: true },
     ).lean();
     return e ? toExecution(e as WorkflowExecutionDoc) : null;
+  }
+  async requestCancellationForWorkflow(organizationId: string, workflowId: string) {
+    if (!isValidId(organizationId) || !isValidId(workflowId)) return [];
+    const filter = { organizationId: oid(organizationId), workflowId: oid(workflowId) };
+    const rows = await WorkflowExecutionModel.find(filter).select('_id').lean();
+    await WorkflowExecutionModel.updateMany(
+      { ...filter, status: { $nin: ['completed', 'failed', 'cancelled'] } },
+      { $set: { cancelRequested: true } },
+    );
+    return rows.map((r) => String(r._id));
   }
   async deleteByWorkflow(organizationId: string, workflowId: string) {
     if (!isValidId(organizationId) || !isValidId(workflowId)) return 0;

@@ -377,7 +377,7 @@ routing, parallel fan-out/join, limits, real Stop), human approval and
 sensitive-tool approval via interrupt with MongoDB-persisted checkpoints
 and resume after restart, execution management (idempotent runs, rerun
 confirmation, SSE monitor), and the console UI for all of it.
-214 tests pass locally (vitest, 19 files).
+220 tests pass locally (vitest, 19 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

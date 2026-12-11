@@ -4,10 +4,12 @@ import { validateWorkflowDefinition, type WorkflowDefinition } from '@agentflow/
 import { createApp } from '../app.js';
 import type { ToolDependencies } from '../tools/registry.js';
 import {
-  InMemoryCheckpointStorage,
+  InMemoryCheckpointStorage, InMemoryWorkflowExecutions,
   makeDeps, makeFakeEmbedder, makeFakeProviderFactory, testConfig,
   type FakeProviderBehavior,
 } from './helpers.js';
+import { MongooseWorkflowExecutionRepository } from '../repositories.js';
+import { WorkflowExecutionModel } from '../models.js';
 
 /**
  * Phase 5 tests. The LLM provider and embedder are TEST ONLY fakes: they
@@ -535,5 +537,192 @@ describe('cancel, idempotency, rerun and SSE monitor', () => {
     await request(app).post(`/api/v1/workflow-executions/${started.id}/cancel`)
       .set(other.headers).send({}).expect(404);
     await waitExecution(app, owner.headers, started.id, ['completed']);
+  });
+});
+
+/* ------------------------------------------- Codex review regressions */
+describe('review regressions: authorization, output selection, deletion', () => {
+  async function memberOf(
+    app: App, deps: ReturnType<typeof makeApp>['deps'],
+    owner: Awaited<ReturnType<typeof registerUser>>, email: string,
+  ) {
+    const member = await registerUser(app, email, `${email} Org`);
+    await deps.memberships.create({
+      organizationId: owner.organization.id, userId: member.user.id, role: 'member',
+    });
+    return {
+      ...member,
+      headers: {
+        authorization: member.headers.authorization,
+        'x-organization-id': owner.organization.id,
+      } as Headers,
+    };
+  }
+
+  it('idempotency key reuse by another member does not leak the execution', async () => {
+    const { app, deps } = makeApp();
+    const owner = await registerUser(app, 'idem-o@example.com', 'Idem Org');
+    const member = await memberOf(app, deps, owner, 'idem-m@example.com');
+    const workflow = await createWorkflow(app, owner.headers, linearDefinition());
+    const first = await runWorkflow(app, owner.headers, workflow.id, 'secret input',
+      { idempotencyKey: 'shared-key-1234' });
+    await waitExecution(app, owner.headers, first.id, ['completed']);
+    const leaked = await request(app).post(`/api/v1/workflows/${workflow.id}/run`)
+      .set(member.headers).send({ input: 'x', idempotencyKey: 'shared-key-1234' }).expect(404);
+    expect(JSON.stringify(leaked.body)).not.toContain('secret input');
+    // The owner still gets the same execution back.
+    const again = await runWorkflow(app, owner.headers, workflow.id, 'go',
+      { idempotencyKey: 'shared-key-1234' });
+    expect(again.id).toBe(first.id);
+  });
+
+  it('clearing approvals unsets the field in Mongo and in-memory repos', async () => {
+    const org = 'a'.repeat(24); const id = 'b'.repeat(24);
+    let captured: Record<string, unknown> = {};
+    const original = WorkflowExecutionModel.findOneAndUpdate;
+    // TEST ONLY stub: captures the update document Mongoose would send.
+    (WorkflowExecutionModel as { findOneAndUpdate: unknown }).findOneAndUpdate =
+      (_filter: unknown, update: Record<string, unknown>) => {
+        captured = update;
+        return {
+          lean: async () => ({
+            _id: id, organizationId: org, workflowId: org, ownerId: org,
+            workflowName: 'W', definition: { steps: [], edges: [] },
+            status: 'running', input: '', stepRuns: [], cancelRequested: false,
+            createdAt: new Date(), updatedAt: new Date(),
+          }),
+        };
+      };
+    try {
+      const repo = new MongooseWorkflowExecutionRepository();
+      await repo.update(org, id, {
+        status: 'running', agentApproval: undefined, pendingApproval: undefined,
+      });
+    } finally {
+      (WorkflowExecutionModel as { findOneAndUpdate: unknown }).findOneAndUpdate = original;
+    }
+    expect(captured.$set).toEqual({ status: 'running' });
+    expect(captured.$unset).toEqual({ agentApproval: '', pendingApproval: '' });
+
+    const memory = new InMemoryWorkflowExecutions();
+    const row = await memory.create({
+      organizationId: 'org', workflowId: 'wf', ownerId: 'u', workflowName: 'W',
+      definition: { steps: [], edges: [] }, status: 'waiting_approval', input: '',
+      stepRuns: [], cancelRequested: false,
+      agentApproval: { conversationId: 'c', approvalId: 'a' },
+      pendingApproval: {
+        stepId: 's', kind: 'human_approval', message: 'm',
+        requestedAt: '', expiresAt: '',
+      },
+    });
+    await memory.update('org', row.id, { agentApproval: undefined, pendingApproval: undefined });
+    expect('agentApproval' in row).toBe(false);
+    expect('pendingApproval' in row).toBe(false);
+  });
+
+  it('converging branches and multiple Ends report the executed path output', async () => {
+    const { app } = makeApp({ behavior: { chatContent: 'taken' } });
+    const { headers } = await registerUser(app, 'conv@example.com', 'Conv Org');
+    const branch = (endSteps: WorkflowDefinition['steps'], endEdges: WorkflowDefinition['edges']):
+    WorkflowDefinition => ({
+      steps: [
+        step('start', 'start'),
+        step('cond', 'condition', {
+          conditionLeft: '{{input}}', conditionOperator: 'equals', conditionRight: 'yes',
+        }),
+        step('yes', 'llm', { provider: 'google', model: 'gemini-2.5-flash', prompt: 'y' }),
+        step('no', 'tool', { toolName: 'calculator', toolArgs: { expression: '9+9' } }),
+        ...endSteps,
+      ] as WorkflowDefinition['steps'],
+      edges: [
+        edge('start', 'cond'), edge('cond', 'yes', 'true'), edge('cond', 'no', 'false'),
+        ...endEdges,
+      ],
+    });
+    // Single End, skipped branch edge declared last.
+    const single = await createWorkflow(app, headers, branch(
+      [step('end', 'end')] as WorkflowDefinition['steps'],
+      [edge('yes', 'end'), edge('no', 'end')],
+    ), 'Single');
+    const singleRun = await waitExecution(app, headers,
+      (await runWorkflow(app, headers, single.id, 'yes')).id, ['completed']);
+    expect(singleRun.output.text).toBe('taken');
+    // Two Ends; the taken branch ends at the second-declared End.
+    const dual = await createWorkflow(app, headers, branch(
+      [step('endYes', 'end'), step('endNo', 'end')] as WorkflowDefinition['steps'],
+      [edge('yes', 'endYes'), edge('no', 'endNo')],
+    ), 'Dual');
+    const dualRun = await waitExecution(app, headers,
+      (await runWorkflow(app, headers, dual.id, 'nope')).id, ['completed']);
+    expect(JSON.stringify(dualRun.output)).toContain('18');
+  });
+
+  it('non-admin execution pagination filters by owner before paging', async () => {
+    const { app, deps } = makeApp();
+    const owner = await registerUser(app, 'page-o@example.com', 'Page Org');
+    const mine = await memberOf(app, deps, owner, 'page-me@example.com');
+    const other = await memberOf(app, deps, owner, 'page-other@example.com');
+    const workflow = await createWorkflow(app, owner.headers, linearDefinition());
+    const myRun = await runWorkflow(app, mine.headers, workflow.id);
+    await waitExecution(app, mine.headers, myRun.id, ['completed']);
+    for (let i = 0; i < 3; i += 1) {
+      const r = await runWorkflow(app, other.headers, workflow.id);
+      await waitExecution(app, other.headers, r.id, ['completed']);
+    }
+    // Make the other member's runs strictly newer than mine.
+    for (const row of deps.workflowExecutions.rows.values()) {
+      row.createdAt = new Date(row.ownerId === mine.user.id ? 1000 : 2000);
+    }
+    const page = await request(app)
+      .get(`/api/v1/workflows/${workflow.id}/executions?page=1&limit=1`)
+      .set(mine.headers).expect(200);
+    expect(page.body.data.pagination.total).toBe(1);
+    expect(page.body.data.items).toHaveLength(1);
+    expect(page.body.data.items[0].id).toBe(myRun.id);
+  });
+
+  it('workflow deletion cancels every active execution, beyond 100', async () => {
+    const { app, deps } = makeApp();
+    const owner = await registerUser(app, 'del@example.com', 'Del Org');
+    const workflow = await createWorkflow(app, owner.headers, linearDefinition());
+    for (let i = 0; i < 105; i += 1) {
+      await deps.workflowExecutions.create({
+        organizationId: owner.organization.id, workflowId: workflow.id,
+        ownerId: owner.user.id, workflowName: workflow.name,
+        definition: linearDefinition(), status: i < 100 ? 'running' : 'completed',
+        input: '', stepRuns: [], cancelRequested: false,
+      });
+    }
+    const ids = await deps.workflowExecutions
+      .requestCancellationForWorkflow(owner.organization.id, workflow.id);
+    expect(ids).toHaveLength(105);
+    const rows = [...deps.workflowExecutions.rows.values()];
+    expect(rows.filter((r) => r.status === 'running' && r.cancelRequested)).toHaveLength(100);
+    expect(rows.filter((r) => r.status === 'completed' && r.cancelRequested)).toHaveLength(0);
+
+    await request(app).delete(`/api/v1/workflows/${workflow.id}`)
+      .set(owner.headers).expect(200);
+    expect(deps.workflowExecutions.rows.size).toBe(0);
+  });
+
+  it('a run whose record vanishes mid-flight stops before the next step', async () => {
+    const { app, deps, fake } = makeApp({ behavior: { delayMs: 250, chatContent: 'slow' } });
+    const { headers } = await registerUser(app, 'vanish@example.com', 'Vanish Org');
+    const definition: WorkflowDefinition = {
+      steps: [
+        step('start', 'start'),
+        step('first', 'llm', { provider: 'google', model: 'gemini-2.5-flash', prompt: 'one' }),
+        step('second', 'llm', { provider: 'google', model: 'gemini-2.5-flash', prompt: 'two' }),
+        step('end', 'end'),
+      ] as WorkflowDefinition['steps'],
+      edges: [edge('start', 'first'), edge('first', 'second'), edge('second', 'end')],
+    };
+    const workflow = await createWorkflow(app, headers, definition);
+    const started = await runWorkflow(app, headers, workflow.id);
+    await waitExecution(app, headers, started.id, ['running']);
+    // Simulate deletion by another process: record gone, no local abort.
+    deps.workflowExecutions.rows.delete(started.id);
+    await new Promise((r) => setTimeout(r, 700));
+    expect(fake.calls).toHaveLength(1);
   });
 });

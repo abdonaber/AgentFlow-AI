@@ -195,10 +195,15 @@ export class WorkflowService {
   ): Promise<void> {
     const existing = await this.requireWorkflow(organizationId, id);
     this.assertCanModify(existing, userId, role);
-    const { items } = await this.deps.executions.listForWorkflow(organizationId, id, 1, 100);
-    for (const execution of items) {
-      this.active.get(execution.id)?.abort();
-      await this.deps.checkpoints.deleteThread(execution.id).catch(() => undefined);
+    // Flag EVERY active execution (no page limit) before deleting records:
+    // a run owned by another API process has no local controller here, so
+    // cancelRequested — checked at each step — is what stops its side
+    // effects; a vanished record is also treated as cancellation there.
+    const executionIds = await this.deps.executions
+      .requestCancellationForWorkflow(organizationId, id);
+    for (const executionId of executionIds) {
+      this.active.get(executionId)?.abort();
+      await this.deps.checkpoints.deleteThread(executionId).catch(() => undefined);
     }
     await this.deps.executions.deleteByWorkflow(organizationId, id);
     await this.deps.workflows.delete(organizationId, id);
@@ -301,13 +306,14 @@ export class WorkflowService {
     page: number, limit: number,
   ): Promise<Paginated<WorkflowExecution>> {
     await this.requireWorkflow(organizationId, workflowId);
-    const { items, total } = await this.deps.executions
-      .listForWorkflow(organizationId, workflowId, page, limit);
-    const visible = hasRoleAtLeast(role, 'admin')
-      ? items
-      : items.filter((e) => e.ownerId === userId);
-    return paginate(visible.map(toExecutionSummary), page, limit,
-      hasRoleAtLeast(role, 'admin') ? total : visible.length);
+    // Non-admins see only their own runs; the owner filter must apply in
+    // the repository before skip/limit and counting, or a member's runs
+    // fall off an org-wide page filled by other members' executions.
+    const { items, total } = await this.deps.executions.listForWorkflow(
+      organizationId, workflowId, page, limit,
+      hasRoleAtLeast(role, 'admin') ? undefined : userId,
+    );
+    return paginate(items.map(toExecutionSummary), page, limit, total);
   }
 
   async getExecution(
@@ -341,7 +347,14 @@ export class WorkflowService {
     if (input.idempotencyKey) {
       const existing = await this.deps.executions
         .findByIdempotencyKey(organizationId, workflowId, input.idempotencyKey);
-      if (existing) return toExecutionSummary(existing);
+      if (existing) {
+        // Same owner-or-admin rule as reading an execution: another
+        // member reusing the key must not receive its input/output.
+        if (existing.ownerId !== userId && !hasRoleAtLeast(role, 'admin')) {
+          throw ApiError.notFound('Workflow execution not found');
+        }
+        return toExecutionSummary(existing);
+      }
     }
     const execution = await this.deps.executions.create({
       organizationId, workflowId, ownerId: userId,
@@ -499,7 +512,13 @@ export class WorkflowService {
         });
         return;
       }
-      const endStep = execution.definition.steps.find((s) => s.type === 'end');
+      // Definitions may have several End steps (one per branch); the
+      // execution output is the End that actually ran, not the first
+      // declared. If parallel branches ran several, the last to finish
+      // (outputs insertion order) wins.
+      const executedEnds = execution.definition.steps
+        .filter((s) => s.type === 'end' && s.id in result.outputs);
+      const endStep = executedEnds[executedEnds.length - 1];
       const output = endStep ? result.outputs[endStep.id] : result.outputs;
       await this.patch(ctx, {
         status: 'completed', output: boundForRecord(output),
@@ -568,8 +587,11 @@ export class WorkflowService {
     const step = ctx.execution.definition.steps.find((s) => s.id === stepId)!;
     // Cross-process cancellation + execution deadline, checked per step.
     const fresh = await this.deps.executions
-      .findById(ctx.execution.organizationId, ctx.execution.id).catch(() => null);
-    if (fresh?.cancelRequested || ctx.controller.signal.aborted) {
+      .findById(ctx.execution.organizationId, ctx.execution.id);
+    // A missing record means the workflow was deleted under this run
+    // (possibly by another process): treat it as cancellation so no
+    // further side effects happen after its records are gone.
+    if (!fresh || fresh.cancelRequested || ctx.controller.signal.aborted) {
       const err = new Error('aborted'); err.name = 'AbortError'; throw err;
     }
     if (Date.now() > ctx.deadline) {
@@ -637,10 +659,13 @@ export class WorkflowService {
       case 'end': {
         const incoming = ctx.execution.definition.edges
           .filter((e) => e.to === step.id).map((e) => e.from);
+        // Only predecessors that actually executed contribute; when
+        // conditional branches converge here the skipped branch must not
+        // shadow the taken one just because its edge was declared last.
+        const executed = incoming.filter((id) => id in state.outputs);
         const outputs = Object.fromEntries(
-          incoming.filter((id) => id in state.outputs)
-            .map((id) => [id, boundForRecord(state.outputs[id])]));
-        const last = incoming[incoming.length - 1];
+          executed.map((id) => [id, boundForRecord(state.outputs[id])]));
+        const last = executed[executed.length - 1];
         return { outputs, text: last ? stringifyValue(state.outputs[last]) : state.input };
       }
       case 'condition': {

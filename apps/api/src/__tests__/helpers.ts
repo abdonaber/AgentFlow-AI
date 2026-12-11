@@ -616,9 +616,12 @@ export class InMemoryWorkflowExecutions implements WorkflowExecutionRepository {
       e.organizationId === organizationId && e.workflowId === workflowId
       && e.idempotencyKey === key) ?? null;
   }
-  async listForWorkflow(organizationId: string, workflowId: string, page: number, limit: number) {
+  async listForWorkflow(
+    organizationId: string, workflowId: string, page: number, limit: number, ownerId?: string,
+  ) {
     const scoped = [...this.rows.values()]
-      .filter((e) => e.organizationId === organizationId && e.workflowId === workflowId)
+      .filter((e) => e.organizationId === organizationId && e.workflowId === workflowId
+        && (ownerId === undefined || e.ownerId === ownerId))
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
     return { items: scoped.slice((page - 1) * limit, page * limit), total: scoped.length };
   }
@@ -628,15 +631,33 @@ export class InMemoryWorkflowExecutions implements WorkflowExecutionRepository {
   ) {
     const e = await this.findById(organizationId, id);
     if (!e) return null;
-    Object.assign(e, patch, { updatedAt: now() });
+    // Mirror Mongo $unset semantics: undefined removes the field entirely.
+    const record = e as unknown as Record<string, unknown>;
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === undefined) delete record[key];
+      else record[key] = value;
+    }
+    e.updatedAt = now();
     return e;
   }
   async claimWaitingApproval(organizationId: string, id: string) {
     const e = await this.findById(organizationId, id);
     if (!e || e.status !== 'waiting_approval') return null;
     e.status = 'running';
+    delete e.pendingApproval;
     e.updatedAt = now();
     return e;
+  }
+  async requestCancellationForWorkflow(organizationId: string, workflowId: string) {
+    const scoped = [...this.rows.values()]
+      .filter((e) => e.organizationId === organizationId && e.workflowId === workflowId);
+    for (const e of scoped) {
+      if (!['completed', 'failed', 'cancelled'].includes(e.status)) {
+        e.cancelRequested = true;
+        e.updatedAt = now();
+      }
+    }
+    return scoped.map((e) => e.id);
   }
   async deleteByWorkflow(organizationId: string, workflowId: string) {
     const ids = [...this.rows.values()]
