@@ -16,7 +16,8 @@ import { connectMongo, disconnectMongo, mongoReady } from './db/mongo.js';
 import { closeRedis, createRedis, redisPing, waitRedisReady } from './db/redis.js';
 import { createLogger } from './logger.js';
 import {
-  MongooseMembershipRepository, MongooseOrganizationRepository,
+  MongooseAgentRepository, MongooseConversationRepository, MongooseMembershipRepository,
+  MongooseMessageRepository, MongooseOrganizationRepository,
   MongooseRefreshTokenStore, MongooseUserRepository,
 } from './repositories.js';
 
@@ -42,6 +43,9 @@ async function main(): Promise<void> {
 
   const app = createApp({
     config, logger, users, organizations, memberships, authService, tokenService,
+    agents: new MongooseAgentRepository(),
+    conversations: new MongooseConversationRepository(),
+    messages: new MongooseMessageRepository(),
     readiness: { mongo: mongoReady, redis: () => redisPing(redis) },
   });
 

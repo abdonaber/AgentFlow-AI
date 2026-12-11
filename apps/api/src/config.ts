@@ -1,5 +1,8 @@
 import { randomBytes } from 'node:crypto';
-import { DEFAULT_EMBEDDING_MODEL, DEFAULT_MODELS, type LlmProvidersConfig } from '@agentflow/ai';
+import {
+  DEFAULT_EMBEDDING_MODEL, DEFAULT_MODELS, SUPPORTED_MODELS, isSupportedModel,
+  type LlmProvidersConfig, type ProviderName,
+} from '@agentflow/ai';
 import { z } from 'zod';
 
 const emptyToUndefined = (v: unknown) => (typeof v === 'string' && v.trim() === '' ? undefined : v);
@@ -24,6 +27,8 @@ const envSchema = z.object({
   OPENAI_MODEL: optionalString,
   GOOGLE_MODEL: optionalString,
   OPENAI_EMBEDDING_MODEL: optionalString,
+  /** Per-run LLM deadline (chat + streaming), milliseconds. */
+  LLM_TIMEOUT_MS: z.coerce.number().int().min(1000).max(300000).default(60000),
   /** Optional override for the built web app directory (default: apps/web/dist). */
   WEB_DIST_DIR: optionalString,
 });
@@ -43,6 +48,7 @@ export interface AppConfig {
   accessTokenTtlSeconds: number;
   refreshTokenTtlSeconds: number;
   llm: LlmProvidersConfig;
+  llmTimeoutMs: number;
   webDistDir?: string;
 }
 
@@ -79,6 +85,17 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     throw new ConfigError('JWT_SECRET and JWT_REFRESH_SECRET must be different');
   }
 
+  const modelOverrides: Array<[ProviderName, string | undefined, string]> = [
+    ['anthropic', e.ANTHROPIC_MODEL, 'ANTHROPIC_MODEL'],
+    ['openai', e.OPENAI_MODEL, 'OPENAI_MODEL'],
+    ['google', e.GOOGLE_MODEL, 'GOOGLE_MODEL'],
+  ];
+  for (const [provider, model, envName] of modelOverrides) {
+    if (model !== undefined && !isSupportedModel(provider, model)) {
+      throw new ConfigError(`${envName}="${model}" is not a supported ${provider} model. Supported: ${SUPPORTED_MODELS[provider].join(', ')}`);
+    }
+  }
+
   const ephemeralSecrets = !e.JWT_SECRET || !e.JWT_REFRESH_SECRET;
   return {
     nodeEnv: e.NODE_ENV,
@@ -102,6 +119,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       },
       google: { apiKey: e.GOOGLE_API_KEY, model: e.GOOGLE_MODEL ?? DEFAULT_MODELS.google },
     },
+    llmTimeoutMs: e.LLM_TIMEOUT_MS,
     webDistDir: e.WEB_DIST_DIR,
   };
 }

@@ -29,7 +29,12 @@ export interface ChatMessage {
 export interface ChatOptions {
   temperature?: number;
   maxTokens?: number;
+  /** Caller cancellation (e.g. HTTP client disconnect). Forwarded to the
+   *  vendor SDK; aborting rejects with an AbortError, not a ProviderError. */
   signal?: AbortSignal;
+  /** Per-call deadline in ms. Exceeding it aborts the vendor request and
+   *  rejects with ProviderError code 'timeout'. */
+  timeoutMs?: number;
 }
 export interface TokenUsage { inputTokens?: number; outputTokens?: number; totalTokens?: number }
 export interface ChatResult {
@@ -70,5 +75,39 @@ export class UnknownProviderError extends Error {
   constructor(provider: string) {
     super(`Unknown LLM provider "${provider}". Expected one of: ${PROVIDER_NAMES.join(', ')}.`);
     this.name = 'UnknownProviderError';
+  }
+}
+
+/** Safe, classified provider failure. The message is a fixed string per code:
+ *  it never contains API keys, request/response bodies, or vendor payloads. */
+export const PROVIDER_ERROR_CODES = ['rate_limited', 'auth', 'timeout', 'unavailable', 'invalid_request'] as const;
+export type ProviderErrorCode = (typeof PROVIDER_ERROR_CODES)[number];
+
+const PROVIDER_ERROR_MESSAGES: Record<ProviderErrorCode, string> = {
+  rate_limited: 'The LLM provider rate-limited the request. Please retry later.',
+  auth: 'The LLM provider rejected the configured credentials.',
+  timeout: 'The LLM provider did not respond within the configured timeout.',
+  unavailable: 'The LLM provider is currently unavailable.',
+  invalid_request: 'The LLM provider rejected the request as invalid.',
+};
+
+export class ProviderError extends Error {
+  constructor(
+    readonly provider: ProviderName,
+    readonly code: ProviderErrorCode,
+    /** Vendor HTTP status when known (status only — never the body). */
+    readonly status?: number,
+  ) {
+    super(PROVIDER_ERROR_MESSAGES[code]);
+    this.name = 'ProviderError';
+  }
+}
+
+/** Thrown when a model id is not in the documented SUPPORTED_MODELS list. */
+export class UnsupportedModelError extends Error {
+  readonly code = 'UNSUPPORTED_MODEL';
+  constructor(readonly provider: ProviderName, readonly model: string, supported: readonly string[]) {
+    super(`Model "${model}" is not supported for provider "${provider}". Supported: ${supported.join(', ')}.`);
+    this.name = 'UnsupportedModelError';
   }
 }

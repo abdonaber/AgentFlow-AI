@@ -27,6 +27,14 @@ export const API_ERROR_CODES = {
   RATE_LIMITED: 'RATE_LIMITED',
   SERVICE_UNAVAILABLE: 'SERVICE_UNAVAILABLE',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
+  AGENT_DISABLED: 'AGENT_DISABLED',
+  PROVIDER_NOT_CONFIGURED: 'PROVIDER_NOT_CONFIGURED',
+  PROVIDER_RATE_LIMITED: 'PROVIDER_RATE_LIMITED',
+  PROVIDER_AUTH_FAILED: 'PROVIDER_AUTH_FAILED',
+  PROVIDER_TIMEOUT: 'PROVIDER_TIMEOUT',
+  PROVIDER_UNAVAILABLE: 'PROVIDER_UNAVAILABLE',
+  PROVIDER_INVALID_REQUEST: 'PROVIDER_INVALID_REQUEST',
+  UNSUPPORTED_MODEL: 'UNSUPPORTED_MODEL',
 } as const;
 export type ApiErrorCode = (typeof API_ERROR_CODES)[keyof typeof API_ERROR_CODES];
 
@@ -83,3 +91,142 @@ export interface MembershipSummary {
 }
 export interface MemberSummary extends MembershipSummary { user: UserSummary }
 export interface AuthTokens { accessToken: string; refreshToken: string; tokenType: 'Bearer'; expiresIn: number }
+
+/* ------------------------------------------------- agents (Phase 2) */
+export const PROVIDER_NAMES = ['anthropic', 'openai', 'google'] as const;
+export type ProviderName = (typeof PROVIDER_NAMES)[number];
+export const providerNameSchema = z.enum(PROVIDER_NAMES);
+
+export const AGENT_STATUSES = ['active', 'disabled'] as const;
+export type AgentStatus = (typeof AGENT_STATUSES)[number];
+export const agentStatusSchema = z.enum(AGENT_STATUSES);
+
+export const MESSAGE_ROLES = ['user', 'assistant'] as const;
+export type MessageRole = (typeof MESSAGE_ROLES)[number];
+export const MESSAGE_STATUSES = ['complete', 'incomplete', 'failed'] as const;
+export type MessageStatus = (typeof MESSAGE_STATUSES)[number];
+
+/** Title given to a conversation created without one; the runtime replaces
+ *  it with a snippet of the first user message. */
+export const DEFAULT_CONVERSATION_TITLE = 'New conversation';
+
+/** Bounded free-form metadata: plain object, <= 32 keys, <= 4 KiB as JSON. */
+export const agentMetadataSchema = z.record(z.string().max(64), z.unknown())
+  .refine((m) => Object.keys(m).length <= 32, 'metadata may have at most 32 keys')
+  .refine((m) => {
+    try { return JSON.stringify(m).length <= 4096; } catch { return false; }
+  }, 'metadata must be JSON-serializable and at most 4096 bytes');
+
+const agentFields = {
+  name: z.string().trim().min(1).max(120),
+  description: z.string().trim().max(2000),
+  instructions: z.string().max(8000),
+  provider: providerNameSchema,
+  model: z.string().trim().min(1).max(128),
+  temperature: z.number().min(0).max(2),
+  maxOutputTokens: z.number().int().min(1).max(8192),
+  status: agentStatusSchema,
+  metadata: agentMetadataSchema,
+};
+
+export const createAgentSchema = z.object({
+  name: agentFields.name,
+  description: agentFields.description.default(''),
+  instructions: agentFields.instructions.default(''),
+  provider: agentFields.provider,
+  model: agentFields.model,
+  temperature: agentFields.temperature.default(0.7),
+  maxOutputTokens: agentFields.maxOutputTokens.default(1024),
+  status: agentFields.status.default('active'),
+  metadata: agentFields.metadata.default({}),
+});
+export type CreateAgentInput = z.infer<typeof createAgentSchema>;
+
+export const updateAgentSchema = z.object({
+  name: agentFields.name.optional(),
+  description: agentFields.description.optional(),
+  instructions: agentFields.instructions.optional(),
+  provider: agentFields.provider.optional(),
+  model: agentFields.model.optional(),
+  temperature: agentFields.temperature.optional(),
+  maxOutputTokens: agentFields.maxOutputTokens.optional(),
+  status: agentFields.status.optional(),
+  metadata: agentFields.metadata.optional(),
+}).refine((v) => Object.values(v).some((x) => x !== undefined), 'At least one field must be provided');
+export type UpdateAgentInput = z.infer<typeof updateAgentSchema>;
+
+export const listAgentsQuerySchema = paginationQuerySchema.extend({
+  search: z.string().trim().min(1).max(120).optional(),
+  status: agentStatusSchema.optional(),
+  provider: providerNameSchema.optional(),
+});
+export type ListAgentsQuery = z.infer<typeof listAgentsQuerySchema>;
+
+export const createConversationSchema = z.object({
+  title: z.string().trim().min(1).max(200).optional(),
+});
+export type CreateConversationInput = z.infer<typeof createConversationSchema>;
+
+export const listConversationsQuerySchema = paginationQuerySchema;
+export type ListConversationsQuery = z.infer<typeof listConversationsQuerySchema>;
+
+export const sendMessageSchema = z.object({
+  content: z.string().trim().min(1).max(8000),
+});
+export type SendMessageInput = z.infer<typeof sendMessageSchema>;
+
+/* ------------------------------------------------------- agent API types */
+export interface Agent {
+  id: string;
+  organizationId: string;
+  ownerId: string;
+  name: string;
+  description: string;
+  instructions: string;
+  provider: ProviderName;
+  model: string;
+  temperature: number;
+  maxOutputTokens: number;
+  status: AgentStatus;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface Conversation {
+  id: string;
+  organizationId: string;
+  agentId: string;
+  ownerId: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface MessageUsage { inputTokens?: number; outputTokens?: number; totalTokens?: number }
+export interface Message {
+  id: string;
+  conversationId: string;
+  role: MessageRole;
+  content: string;
+  status: MessageStatus;
+  provider?: ProviderName;
+  model?: string;
+  usage?: MessageUsage;
+  createdAt: string;
+}
+export interface ProviderInfo {
+  name: ProviderName;
+  configured: boolean;
+  models: string[];
+  defaultModel: string;
+}
+
+/* ------------------------------------------------------------ SSE events */
+/** Wire format: `event: token\ndata: {"delta":"..."}\n\n` etc. Heartbeats
+ *  are SSE comments (`: heartbeat`) and carry no event. */
+export interface StreamTokenEvent { delta: string }
+export interface StreamDoneEvent { userMessage: Message; assistantMessage: Message }
+export interface StreamErrorEvent { code: string; message: string; assistantMessage?: Message }
+export type AgentStreamEvent =
+  | { event: 'token'; data: StreamTokenEvent }
+  | { event: 'done'; data: StreamDoneEvent }
+  | { event: 'error'; data: StreamErrorEvent };

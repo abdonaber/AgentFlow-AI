@@ -18,8 +18,8 @@ export type SectionId =
   | 'memory'
   | 'settings';
 
-/** Honest availability label shown until a section is actually built. */
-export type SectionStatus = 'Not configured yet' | 'Coming in next phase';
+/** Honest availability label: built sections say so, the rest say when. */
+export type SectionStatus = 'Available' | 'Coming in a later phase';
 
 export interface Section {
   id: SectionId;
@@ -28,7 +28,7 @@ export interface Section {
   tagline: string;
   description: string;
   status: SectionStatus;
-  /** What this section will do once implemented. No placeholder data. */
+  /** For unbuilt sections: what will live here. No placeholder data. */
   upcoming: string[];
 }
 
@@ -39,12 +39,9 @@ export const SECTIONS: Section[] = [
     icon: LayoutDashboard,
     tagline: 'Platform status at a glance',
     description:
-      'The home of your AgentFlow workspace: live API connectivity and the state of every building block.',
-    status: 'Not configured yet',
-    upcoming: [
-      'Workspace summary once agents exist',
-      'Recent runs and activity once execution ships',
-    ],
+      'The home of your AgentFlow workspace: live API connectivity, real agent counts and provider status.',
+    status: 'Available',
+    upcoming: [],
   },
   {
     id: 'agents',
@@ -52,14 +49,9 @@ export const SECTIONS: Section[] = [
     icon: Bot,
     tagline: 'Create and manage AI agents',
     description:
-      'Agents are the core of AgentFlow: each one pairs an LLM with instructions, tools, knowledge and memory, scoped to your organization.',
-    status: 'Coming in next phase',
-    upcoming: [
-      'Create an agent and pick its LLM provider and model (Claude, OpenAI or Gemini)',
-      'Edit system instructions and generation settings',
-      'Chat with an agent and inspect its runs',
-      'Per-organization isolation: agents are never shared across workspaces',
-    ],
+      'Agents are the core of AgentFlow: each one pairs an LLM provider and model with instructions, scoped to your organization. Chat with them in real time with streaming replies.',
+    status: 'Available',
+    upcoming: [],
   },
   {
     id: 'workflows',
@@ -68,9 +60,9 @@ export const SECTIONS: Section[] = [
     tagline: 'Automate multi-step agent tasks',
     description:
       'Workflows chain agents and tools into repeatable automations, orchestrated as graphs so steps can branch, retry and wait for input.',
-    status: 'Coming in next phase',
+    status: 'Coming in a later phase',
     upcoming: [
-      'Visual, graph-based workflow definitions (LangGraph)',
+      'Visual, graph-based workflow definitions',
       'Triggers: manual, scheduled and webhook',
       'Run history with step-by-step traces',
     ],
@@ -82,7 +74,7 @@ export const SECTIONS: Section[] = [
     tagline: 'Ground agents in your documents',
     description:
       'Upload documents and let agents answer from them with retrieval-augmented generation instead of guessing.',
-    status: 'Coming in next phase',
+    status: 'Coming in a later phase',
     upcoming: [
       'Document upload and indexing per organization',
       'Embeddings and vector search wired into agent prompts',
@@ -96,7 +88,7 @@ export const SECTIONS: Section[] = [
     tagline: 'Connect agents to external systems',
     description:
       'Tools give agents hands: APIs, databases and services they can call during a run, under your control.',
-    status: 'Coming in next phase',
+    status: 'Coming in a later phase',
     upcoming: [
       'Register HTTP/API tools with typed inputs',
       'Attach tools to individual agents',
@@ -109,11 +101,11 @@ export const SECTIONS: Section[] = [
     icon: BrainCircuit,
     tagline: 'What your agents remember',
     description:
-      'Memory lets agents keep context across conversations instead of starting from zero every time.',
-    status: 'Coming in next phase',
+      'Conversation history already lives with each agent. Long-term memory will let agents keep facts and context across conversations instead of starting from zero.',
+    status: 'Coming in a later phase',
     upcoming: [
-      'Conversation history per agent and user',
       'Long-term facts extracted and stored per organization',
+      'Recall across conversations and agents you choose',
       'Inspect and delete anything an agent has stored',
     ],
   },
@@ -123,13 +115,9 @@ export const SECTIONS: Section[] = [
     icon: Settings,
     tagline: 'Workspace and provider configuration',
     description:
-      'Organization settings, members and LLM provider configuration. Provider API keys live on the server only — they are never stored in the browser.',
-    status: 'Not configured yet',
-    upcoming: [
-      'Organization profile and member management',
-      'LLM provider status (configured server-side via environment)',
-      'API keys for programmatic access',
-    ],
+      'Your account, organizations and LLM provider configuration. Provider API keys live on the server only — they are never stored in the browser.',
+    status: 'Available',
+    upcoming: [],
   },
 ];
 

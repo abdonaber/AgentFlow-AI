@@ -3,16 +3,58 @@ import { ChatGoogleGenerativeAI } from '@langchain/google-genai';
 import { AIMessage, HumanMessage, SystemMessage, ToolMessage, type BaseMessage } from '@langchain/core/messages';
 import { ChatOpenAI, OpenAIEmbeddings } from '@langchain/openai';
 import {
-  MissingProviderKeyError, PROVIDER_NAMES, UnknownProviderError,
-  type ChatMessage, type ChatOptions, type ChatResult, type EmbeddingResult,
+  MissingProviderKeyError, PROVIDER_NAMES, ProviderError, UnknownProviderError, UnsupportedModelError,
+  type ChatMessage, type ChatOptions, type ChatResult, type EmbeddingResult, type ProviderErrorCode,
   type LlmProvider, type LlmProvidersConfig, type ProviderConfig, type ProviderName, type ToolCall,
 } from './types.js';
+
+/**
+ * Documented, supported chat models per provider (vendor model ids).
+ * This is an allow-list: agent creation and provider construction reject
+ * anything else, so a typo can never silently reach a vendor API. Extend
+ * deliberately when a vendor ships a model we want to offer.
+ */
+export const SUPPORTED_MODELS: Record<ProviderName, readonly string[]> = {
+  anthropic: ['claude-sonnet-4-5', 'claude-opus-4-1', 'claude-haiku-4-5', 'claude-sonnet-4-0'],
+  openai: ['gpt-5', 'gpt-5-mini', 'gpt-4o', 'gpt-4o-mini', 'o4-mini'],
+  // Verified live against the Gemini API on 2026-12-11: gemini-2.0-flash,
+  // gemini-2.5-pro and gemini-2.5-flash-lite return 404 (no longer
+  // available to new users) for current accounts, so they are not offered.
+  google: ['gemini-2.5-flash', 'gemini-3.5-flash', 'gemini-3.6-flash'],
+};
+export function isSupportedModel(provider: ProviderName, model: string): boolean {
+  return SUPPORTED_MODELS[provider]?.includes(model) ?? false;
+}
+
+/**
+ * OpenAI reasoning models (GPT-5 family, o-series) reject any non-default
+ * temperature with HTTP 400, so temperature must be omitted entirely for
+ * them — in the client constructor and in per-call binds alike. The agent
+ * default (0.7) would otherwise make every such run fail.
+ */
+export function supportsTemperature(provider: ProviderName, model: string): boolean {
+  if (provider !== 'openai') return true;
+  return !(/^(gpt-5|o[134])(-|$)/.test(model));
+}
 
 export const DEFAULT_MODELS: Record<ProviderName, string> = {
   anthropic: 'claude-sonnet-4-5',
   openai: 'gpt-4o-mini',
-  google: 'gemini-2.0-flash',
+  google: 'gemini-2.5-flash',
 };
+/** Accepted temperature range per provider (vendor-documented). Anthropic
+ * caps at 1; OpenAI and Google accept up to 2. Agent validation enforces
+ * this so an out-of-range value never reaches a vendor as a 400. */
+export const TEMPERATURE_RANGE: Record<ProviderName, { min: number; max: number }> = {
+  anthropic: { min: 0, max: 1 },
+  openai: { min: 0, max: 2 },
+  google: { min: 0, max: 2 },
+};
+export function isValidTemperature(provider: ProviderName, temperature: number): boolean {
+  const range = TEMPERATURE_RANGE[provider];
+  return Number.isFinite(temperature) && temperature >= range.min && temperature <= range.max;
+}
+
 export const DEFAULT_EMBEDDING_MODEL = 'text-embedding-3-small';
 
 function requireKey(provider: ProviderName, config: LlmProvidersConfig): ProviderConfig & { apiKey: string } {
@@ -24,6 +66,58 @@ function requireKey(provider: ProviderName, config: LlmProvidersConfig): Provide
 /** Names of providers that actually have a key in the given config. */
 export function listConfiguredProviders(config: LlmProvidersConfig): ProviderName[] {
   return PROVIDER_NAMES.filter((p) => Boolean(config[p]?.apiKey?.trim()));
+}
+
+/* --------------------------------------------------------- error mapping */
+/**
+ * Classify a raw vendor/LangChain failure into a safe ProviderError.
+ * Only the HTTP status / error name / error code are inspected — raw bodies
+ * and messages (which can echo keys or prompts) are never propagated.
+ * Caller aborts are re-thrown as AbortError so callers can tell "client
+ * went away" apart from a provider failure.
+ */
+export function classifyProviderError(provider: ProviderName, err: unknown): Error {
+  if (err instanceof ProviderError) return err;
+  const e = (err ?? {}) as { name?: unknown; code?: unknown; status?: unknown; statusCode?: unknown; response?: { status?: unknown } };
+  const name = typeof e.name === 'string' ? e.name : '';
+  const code = typeof e.code === 'string' ? e.code : '';
+  if (name === 'AbortError' || code === 'ABORT_ERR') {
+    const abort = new Error('The provider request was aborted');
+    abort.name = 'AbortError';
+    return abort;
+  }
+  const rawStatus = e.status ?? e.statusCode ?? e.response?.status;
+  const status = typeof rawStatus === 'number' ? rawStatus : undefined;
+  let mapped: ProviderErrorCode;
+  if (status === 429 || code === 'rate_limit_exceeded' || name === 'RateLimitError') mapped = 'rate_limited';
+  else if (status === 401 || status === 403 || name === 'AuthenticationError' || name === 'PermissionDeniedError') mapped = 'auth';
+  else if (status === 408 || status === 504 || name === 'APITimeoutError' || code === 'ETIMEDOUT' || code === 'UND_ERR_HEADERS_TIMEOUT' || code === 'UND_ERR_BODY_TIMEOUT') mapped = 'timeout';
+  else if (status !== undefined && status >= 400 && status < 500) mapped = 'invalid_request';
+  else mapped = 'unavailable'; // 5xx, network failures, unknown shapes
+  return new ProviderError(provider, mapped, status);
+}
+
+/**
+ * Combine caller signal + timeout into one signal for the vendor SDK.
+ * `timedOut()` distinguishes our deadline from a caller abort afterwards.
+ */
+function withDeadline(options?: ChatOptions): { signal?: AbortSignal; timedOut: () => boolean; cleanup: () => void } {
+  const caller = options?.signal;
+  const timeoutMs = options?.timeoutMs;
+  if (!timeoutMs || timeoutMs <= 0) return { signal: caller, timedOut: () => false, cleanup: () => undefined };
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+  const onCallerAbort = () => controller.abort();
+  if (caller) {
+    if (caller.aborted) controller.abort();
+    else caller.addEventListener('abort', onCallerAbort, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    timedOut: () => timedOut,
+    cleanup: () => { clearTimeout(timer); caller?.removeEventListener('abort', onCallerAbort); },
+  };
 }
 
 function toLangChainMessages(messages: ChatMessage[]): BaseMessage[] {
@@ -53,7 +147,9 @@ function contentToString(content: unknown): string {
   return '';
 }
 
-interface ChatModelLike {
+/** Structural subset of a LangChain chat model used by the adapter.
+ *  Exported so tests can verify signal/timeout forwarding with a stub. */
+export interface ChatModelLike {
   invoke(messages: BaseMessage[], config?: { signal?: AbortSignal }): Promise<AIMessage>;
   stream(messages: BaseMessage[], config?: { signal?: AbortSignal }): Promise<AsyncIterable<AIMessage>>;
   bind?(kwargs: Record<string, unknown>): ChatModelLike;
@@ -62,48 +158,96 @@ interface ChatModelLike {
 /**
  * Adapter over a LangChain chat model. `maxTokensKey` differs per vendor SDK
  * (Anthropic/OpenAI: maxTokens, Google: maxOutputTokens) for per-call binds.
+ * The (possibly deadline-combined) AbortSignal is passed through LangChain's
+ * RunnableConfig `{ signal }`, which the vendor SDKs honor for in-flight
+ * HTTP requests, for both invoke and stream.
  */
-class LangChainChatProvider implements LlmProvider {
+export class LangChainChatProvider implements LlmProvider {
   constructor(
     readonly name: ProviderName,
     readonly model: string,
     private readonly chatModel: ChatModelLike,
     private readonly maxTokensKey: string,
-    private readonly embeddings?: { model: string; embedDocuments(texts: string[]): Promise<number[][]> },
   ) {}
 
   private withOptions(options?: ChatOptions): ChatModelLike {
     if (!options || (options.temperature === undefined && options.maxTokens === undefined)) return this.chatModel;
     if (!this.chatModel.bind) return this.chatModel;
     const kwargs: Record<string, unknown> = {};
-    if (options.temperature !== undefined) kwargs.temperature = options.temperature;
+    if (options.temperature !== undefined && supportsTemperature(this.name, this.model)) {
+      kwargs.temperature = options.temperature;
+    }
     if (options.maxTokens !== undefined) kwargs[this.maxTokensKey] = options.maxTokens;
+    if (Object.keys(kwargs).length === 0) return this.chatModel;
     return this.chatModel.bind(kwargs);
   }
 
+  /** Translate a failure: deadline -> ProviderError('timeout'), caller abort
+   *  -> AbortError, anything else -> classified ProviderError. */
+  private translate(err: unknown, deadline: ReturnType<typeof withDeadline>, options?: ChatOptions): Error {
+    if (deadline.timedOut()) return new ProviderError(this.name, 'timeout');
+    if (options?.signal?.aborted) {
+      const abort = new Error('The provider request was aborted');
+      abort.name = 'AbortError';
+      return abort;
+    }
+    return classifyProviderError(this.name, err);
+  }
+
   async chat(messages: ChatMessage[], options?: ChatOptions): Promise<ChatResult> {
-    const response = await this.withOptions(options).invoke(toLangChainMessages(messages), { signal: options?.signal });
-    const toolCalls: ToolCall[] = (response.tool_calls ?? []).map((t) => ({
-      id: t.id ?? '', name: t.name, args: (t.args ?? {}) as Record<string, unknown>,
-    }));
-    const usage = response.usage_metadata;
-    const meta = response.response_metadata as Record<string, unknown> | undefined;
-    return {
-      content: contentToString(response.content),
-      provider: this.name,
-      model: this.model,
-      toolCalls,
-      usage: usage ? { inputTokens: usage.input_tokens, outputTokens: usage.output_tokens, totalTokens: usage.total_tokens } : undefined,
-      finishReason: typeof meta?.finish_reason === 'string' ? meta.finish_reason
-        : typeof meta?.stop_reason === 'string' ? meta.stop_reason : undefined,
-    };
+    const deadline = withDeadline(options);
+    try {
+      const response = await this.withOptions(options).invoke(toLangChainMessages(messages), { signal: deadline.signal });
+      const toolCalls: ToolCall[] = (response.tool_calls ?? []).map((t) => ({
+        id: t.id ?? '', name: t.name, args: (t.args ?? {}) as Record<string, unknown>,
+      }));
+      const usage = response.usage_metadata;
+      const meta = response.response_metadata as Record<string, unknown> | undefined;
+      return {
+        content: contentToString(response.content),
+        provider: this.name,
+        model: this.model,
+        toolCalls,
+        usage: usage ? { inputTokens: usage.input_tokens, outputTokens: usage.output_tokens, totalTokens: usage.total_tokens } : undefined,
+        finishReason: typeof meta?.finish_reason === 'string' ? meta.finish_reason
+          : typeof meta?.stop_reason === 'string' ? meta.stop_reason : undefined,
+      };
+    } catch (err) {
+      throw this.translate(err, deadline, options);
+    } finally {
+      deadline.cleanup();
+    }
   }
 
   async *stream(messages: ChatMessage[], options?: ChatOptions): AsyncIterable<string> {
-    const chunks = await this.withOptions(options).stream(toLangChainMessages(messages), { signal: options?.signal });
-    for await (const chunk of chunks) {
-      const text = contentToString(chunk.content);
-      if (text) yield text;
+    const deadline = withDeadline(options);
+    let iterator: AsyncIterator<AIMessage> | undefined;
+    try {
+      const chunks = await this.withOptions(options).stream(toLangChainMessages(messages), { signal: deadline.signal });
+      iterator = chunks[Symbol.asyncIterator]();
+      // Race each chunk against abort: a stalled vendor stream must not be
+      // able to ignore client cancellation / the deadline.
+      const aborted = new Promise<never>((_resolve, reject) => {
+        const fail = () => reject(this.translate(new Error('aborted'), deadline, options));
+        if (deadline.signal?.aborted) fail();
+        else deadline.signal?.addEventListener('abort', fail, { once: true });
+      });
+      aborted.catch(() => undefined); // raced below; avoid unhandled rejection
+      for (;;) {
+        const next = deadline.signal
+          ? await Promise.race([iterator.next(), aborted])
+          : await iterator.next();
+        if (next.done) break;
+        const text = contentToString(next.value.content);
+        if (text) yield text;
+      }
+    } catch (err) {
+      throw this.translate(err, deadline, options);
+    } finally {
+      deadline.cleanup();
+      // Close the vendor stream without awaiting it: a stalled iterator may
+      // never settle return(), and cancellation must not hang on it.
+      void iterator?.return?.().catch(() => undefined);
     }
   }
 
@@ -115,8 +259,12 @@ class LangChainChatProvider implements LlmProvider {
 function withEmbeddings(provider: LangChainChatProvider, embeddings: { model: string; embedDocuments(texts: string[]): Promise<number[][]> }): LlmProvider {
   provider.embed = async (texts: string[]): Promise<EmbeddingResult> => {
     if (texts.length === 0) throw new Error('embed() requires at least one text');
-    const vectors = await embeddings.embedDocuments(texts);
-    return { embeddings: vectors, provider: provider.name, model: embeddings.model, dimensions: vectors[0]?.length ?? 0 };
+    try {
+      const vectors = await embeddings.embedDocuments(texts);
+      return { embeddings: vectors, provider: provider.name, model: embeddings.model, dimensions: vectors[0]?.length ?? 0 };
+    } catch (err) {
+      throw classifyProviderError(provider.name, err);
+    }
   };
   return provider;
 }
@@ -125,24 +273,29 @@ function withEmbeddings(provider: LangChainChatProvider, embeddings: { model: st
  * Build a provider adapter. The adapter (and its LangChain client) is only
  * constructed when a key is present in `config`; otherwise this throws
  * MissingProviderKeyError — it never fabricates a working-looking provider.
+ * The model must be in SUPPORTED_MODELS (UnsupportedModelError otherwise).
  */
 export function createLlmProvider(provider: ProviderName, config: LlmProvidersConfig): LlmProvider {
   if (!PROVIDER_NAMES.includes(provider)) throw new UnknownProviderError(String(provider));
   const cfg = requireKey(provider, config);
   const model = cfg.model?.trim() || DEFAULT_MODELS[provider];
+  if (!isSupportedModel(provider, model)) throw new UnsupportedModelError(provider, model, SUPPORTED_MODELS[provider]);
   switch (provider) {
     case 'anthropic':
       return new LangChainChatProvider('anthropic', model, new ChatAnthropic({
-        apiKey: cfg.apiKey, model, temperature: cfg.temperature, maxTokens: cfg.maxTokens,
+        apiKey: cfg.apiKey, model,
+        temperature: cfg.temperature, maxTokens: cfg.maxTokens ?? 4096,
       }) as unknown as ChatModelLike, 'maxTokens');
     case 'google':
       return new LangChainChatProvider('google', model, new ChatGoogleGenerativeAI({
-        apiKey: cfg.apiKey, model, temperature: cfg.temperature, maxOutputTokens: cfg.maxTokens,
+        apiKey: cfg.apiKey, model,
+        temperature: cfg.temperature, maxOutputTokens: cfg.maxTokens,
       }) as unknown as ChatModelLike, 'maxOutputTokens');
     case 'openai': {
       const embeddingModel = cfg.embeddingModel?.trim() || DEFAULT_EMBEDDING_MODEL;
       const chat = new LangChainChatProvider('openai', model, new ChatOpenAI({
-        apiKey: cfg.apiKey, model, temperature: cfg.temperature, maxTokens: cfg.maxTokens,
+        apiKey: cfg.apiKey, model,
+        temperature: supportsTemperature('openai', model) ? cfg.temperature : undefined, maxTokens: cfg.maxTokens,
       }) as unknown as ChatModelLike, 'maxTokens');
       return withEmbeddings(chat, {
         model: embeddingModel,

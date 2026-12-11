@@ -9,11 +9,55 @@ or `bun run dev` at the repo root). Production build: esbuild bundles
 Environment (see root `.env.example`): `MONGODB_URI`, `REDIS_URL`,
 `JWT_SECRET` / `JWT_REFRESH_SECRET` (>= 32 chars, required in production),
 `CORS_ALLOWED_ORIGINS`, optional `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` /
-`GOOGLE_API_KEY` (+ `*_MODEL` overrides), `LOG_LEVEL`, and `WEB_DIST_DIR`
+`GOOGLE_API_KEY` (+ `*_MODEL` overrides, which must be in the
+supported-model allow-list or the API refuses to boot), `LLM_TIMEOUT_MS`
+(per-run LLM deadline, default 60000), `LOG_LEVEL`, and `WEB_DIST_DIR`
 (optional override for the built web app directory; default `apps/web/dist`,
 served with SPA fallback in production when present).
 
-Routes: `GET /health`, `GET /readiness`, `POST /api/v1/auth/register|login|refresh|logout`,
-`GET /api/v1/me`, `POST|GET /api/v1/organizations`, `GET|PATCH /api/v1/organizations/:id`,
-`GET /api/v1/organizations/:id/members`, `GET /api/v1/providers` (configured
-provider names only — no AI endpoints yet in Phase 1).
+## Routes
+
+Phase 1: `GET /health`, `GET /readiness`,
+`POST /api/v1/auth/register|login|refresh|logout`, `GET /api/v1/me`,
+`POST|GET /api/v1/organizations`, `GET|PATCH /api/v1/organizations/:id`,
+`GET /api/v1/organizations/:id/members`.
+
+Phase 2 (agents + runtime). All require `Authorization: Bearer <access>`
+and `X-Organization-Id`; membership is always verified against the DB.
+
+- `GET /api/v1/providers` — all supported providers:
+  `{data:{providers:[{name,configured,models,defaultModel}]}}` (never keys).
+- `GET /api/v1/agents?search&status&provider&page&limit`,
+  `POST /api/v1/agents` (201), `GET|PATCH|DELETE /api/v1/agents/:id`
+  (DELETE cascades conversations + messages).
+- `POST|GET /api/v1/agents/:agentId/conversations` (own conversations only).
+- `GET|DELETE /api/v1/conversations/:id` (GET returns
+  `{data:{conversation,messages}}`, most recent 500 messages).
+- `POST /api/v1/conversations/:id/messages` `{content}` →
+  `{data:{userMessage,assistantMessage}}`.
+- `POST /api/v1/conversations/:id/messages/stream` `{content}` → SSE:
+  `token` events `{delta}`, then `done` `{userMessage,assistantMessage}` or
+  `error` `{code,message,assistantMessage?}`; `: heartbeat` comments every
+  15s. Client disconnect aborts the provider request.
+
+### Authorization & safety rules
+
+- Cross-tenant agents/conversations read as 404 (no existence leak);
+  a tenant header without membership is 403 `NOT_MEMBER`.
+- Any member may list/view/run agents and create their own; only the agent
+  owner or an org admin/owner may update/delete it (403 otherwise).
+- Conversations are private to their owner — even org admins get 404.
+- Disabled agents cannot run (409 `AGENT_DISABLED`); a provider without a
+  server API key fails clearly (503 `PROVIDER_NOT_CONFIGURED`) before any
+  message is saved. Provider failures map to safe codes
+  (`PROVIDER_RATE_LIMITED` 429, `PROVIDER_TIMEOUT` 504,
+  `PROVIDER_AUTH_FAILED`/`PROVIDER_UNAVAILABLE`/`PROVIDER_INVALID_REQUEST`
+  502) with no vendor bodies or keys leaked.
+- The user message is saved before the run; the assistant reply is always
+  saved as `complete`, `incomplete` (client cancel, partial kept), or
+  `failed` (provider error, partial kept). Non-streaming failures return
+  the error envelope with both saved messages in `error.details`.
+- Context: agent instructions as system prompt + at most 20 prior
+  complete messages / 24000 chars (oldest trimmed), then the new message.
+- Stricter rate limits: agent/conversation creation 60/15min, message
+  runs/streaming 30/min (in addition to the global API limit).

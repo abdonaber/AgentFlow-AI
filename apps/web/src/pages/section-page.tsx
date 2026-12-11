@@ -27,7 +27,7 @@ export function SectionPage({ section }: { section: Section }) {
         <CardHeader>
           <CardTitle>What will be here</CardTitle>
           <CardDescription>
-            Planned for the next phase. Until then this section intentionally shows no data —
+            Planned for a later phase. Until then this section intentionally shows no data —
             there is nothing configured to display.
           </CardDescription>
         </CardHeader>

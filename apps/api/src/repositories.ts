@@ -1,6 +1,9 @@
 import { Types } from 'mongoose';
-import type { Role } from '@agentflow/shared';
-import { MembershipModel, OrganizationModel, RefreshTokenModel, UserModel } from './models.js';
+import type { AgentStatus, MessageRole, MessageStatus, ProviderName, Role } from '@agentflow/shared';
+import {
+  AgentModel, ConversationModel, MembershipModel, MessageModel, OrganizationModel, RefreshTokenModel, UserModel,
+  type AgentDoc, type ConversationDoc, type MessageDoc,
+} from './models.js';
 
 /**
  * Repository interfaces (dependency-injected into services/routes so tests
@@ -179,5 +182,196 @@ export class MongooseRefreshTokenStore implements RefreshTokenStore {
   }
   async revokeByHash(tokenHash: string) {
     await RefreshTokenModel.updateOne({ tokenHash, revokedAt: { $exists: false } }, { revokedAt: new Date() });
+  }
+}
+
+/* ------------------------------------------- agents/conversations/messages */
+export interface AgentRecord {
+  id: string; organizationId: string; ownerId: string; name: string; description: string;
+  instructions: string; provider: ProviderName; model: string; temperature: number;
+  maxOutputTokens: number; status: AgentStatus; metadata: Record<string, unknown>;
+  createdAt: Date; updatedAt: Date;
+}
+export interface ConversationRecord {
+  id: string; organizationId: string; agentId: string; ownerId: string; title: string;
+  createdAt: Date; updatedAt: Date;
+}
+export interface MessageRecord {
+  id: string; organizationId: string; agentId: string; conversationId: string;
+  role: MessageRole; content: string; status: MessageStatus;
+  provider?: ProviderName; model?: string;
+  usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
+  createdAt: Date; updatedAt: Date;
+}
+
+export interface AgentListFilter { search?: string; status?: AgentStatus; provider?: ProviderName }
+export interface AgentRepository {
+  create(input: Omit<AgentRecord, 'id' | 'createdAt' | 'updatedAt'>): Promise<AgentRecord>;
+  /** Tenant-scoped: an agent of another organization reads as missing. */
+  findById(organizationId: string, id: string): Promise<AgentRecord | null>;
+  list(organizationId: string, filter: AgentListFilter, page: number, limit: number): Promise<{ items: AgentRecord[]; total: number }>;
+  update(organizationId: string, id: string, patch: Partial<Omit<AgentRecord, 'id' | 'organizationId' | 'ownerId' | 'createdAt' | 'updatedAt'>>): Promise<AgentRecord | null>;
+  delete(organizationId: string, id: string): Promise<boolean>;
+}
+export interface ConversationRepository {
+  create(input: { organizationId: string; agentId: string; ownerId: string; title: string }): Promise<ConversationRecord>;
+  /** Owner-scoped within the tenant: other users' conversations read as missing. */
+  findOwned(organizationId: string, id: string, ownerId: string): Promise<ConversationRecord | null>;
+  listForAgent(organizationId: string, agentId: string, ownerId: string, page: number, limit: number): Promise<{ items: ConversationRecord[]; total: number }>;
+  setTitle(organizationId: string, id: string, title: string): Promise<void>;
+  touch(organizationId: string, id: string): Promise<void>;
+  delete(organizationId: string, id: string): Promise<boolean>;
+  /** Cascade helper for agent deletion (all owners, tenant-scoped). */
+  deleteByAgent(organizationId: string, agentId: string): Promise<number>;
+}
+export interface MessageRepository {
+  create(input: Omit<MessageRecord, 'id' | 'createdAt' | 'updatedAt'>): Promise<MessageRecord>;
+  update(organizationId: string, id: string, patch: Partial<Pick<MessageRecord, 'content' | 'status' | 'provider' | 'model' | 'usage'>>): Promise<MessageRecord | null>;
+  /** Chronological (oldest first), capped at the most recent `limit`. */
+  listByConversation(organizationId: string, conversationId: string, limit: number): Promise<MessageRecord[]>;
+  deleteByConversation(organizationId: string, conversationId: string): Promise<number>;
+  deleteByAgent(organizationId: string, agentId: string): Promise<number>;
+}
+
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const toAgent = (a: AgentDoc): AgentRecord => ({
+  id: String(a._id), organizationId: String(a.organizationId), ownerId: String(a.ownerId),
+  name: a.name, description: a.description ?? '', instructions: a.instructions ?? '',
+  provider: a.provider, model: a.model, temperature: a.temperature, maxOutputTokens: a.maxOutputTokens,
+  status: a.status, metadata: (a.metadata ?? {}) as Record<string, unknown>,
+  createdAt: a.createdAt, updatedAt: a.updatedAt,
+});
+const toConversation = (c: ConversationDoc): ConversationRecord => ({
+  id: String(c._id), organizationId: String(c.organizationId), agentId: String(c.agentId),
+  ownerId: String(c.ownerId), title: c.title, createdAt: c.createdAt, updatedAt: c.updatedAt,
+});
+const toMessage = (m: MessageDoc): MessageRecord => ({
+  id: String(m._id), organizationId: String(m.organizationId), agentId: String(m.agentId),
+  conversationId: String(m.conversationId), role: m.role, content: m.content, status: m.status,
+  provider: m.provider, model: m.model,
+  usage: m.usage ? { inputTokens: m.usage.inputTokens, outputTokens: m.usage.outputTokens, totalTokens: m.usage.totalTokens } : undefined,
+  createdAt: m.createdAt, updatedAt: m.updatedAt,
+});
+
+export class MongooseAgentRepository implements AgentRepository {
+  async create(input: Omit<AgentRecord, 'id' | 'createdAt' | 'updatedAt'>) {
+    const a = await AgentModel.create({
+      ...input, organizationId: oid(input.organizationId), ownerId: oid(input.ownerId),
+    });
+    return toAgent(a);
+  }
+  async findById(organizationId: string, id: string) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const a = await AgentModel.findOne({ _id: oid(id), organizationId: oid(organizationId) }).lean();
+    return a ? toAgent(a as AgentDoc) : null;
+  }
+  async list(organizationId: string, filter: AgentListFilter, page: number, limit: number) {
+    if (!isValidId(organizationId)) return { items: [], total: 0 };
+    const mongoFilter: Record<string, unknown> = { organizationId: oid(organizationId) };
+    if (filter.status) mongoFilter.status = filter.status;
+    if (filter.provider) mongoFilter.provider = filter.provider;
+    if (filter.search) {
+      const rx = new RegExp(escapeRegExp(filter.search), 'i');
+      mongoFilter.$or = [{ name: rx }, { description: rx }];
+    }
+    const [total, rows] = await Promise.all([
+      AgentModel.countDocuments(mongoFilter),
+      AgentModel.find(mongoFilter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+    ]);
+    return { items: rows.map((r) => toAgent(r as AgentDoc)), total };
+  }
+  async update(organizationId: string, id: string, patch: Partial<Omit<AgentRecord, 'id' | 'organizationId' | 'ownerId' | 'createdAt' | 'updatedAt'>>) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const a = await AgentModel.findOneAndUpdate(
+      { _id: oid(id), organizationId: oid(organizationId) }, patch, { new: true },
+    ).lean();
+    return a ? toAgent(a as AgentDoc) : null;
+  }
+  async delete(organizationId: string, id: string) {
+    if (!isValidId(organizationId) || !isValidId(id)) return false;
+    const r = await AgentModel.deleteOne({ _id: oid(id), organizationId: oid(organizationId) });
+    return r.deletedCount > 0;
+  }
+}
+
+export class MongooseConversationRepository implements ConversationRepository {
+  async create(input: { organizationId: string; agentId: string; ownerId: string; title: string }) {
+    const c = await ConversationModel.create({
+      organizationId: oid(input.organizationId), agentId: oid(input.agentId),
+      ownerId: oid(input.ownerId), title: input.title,
+    });
+    return toConversation(c);
+  }
+  async findOwned(organizationId: string, id: string, ownerId: string) {
+    if (!isValidId(organizationId) || !isValidId(id) || !isValidId(ownerId)) return null;
+    const c = await ConversationModel.findOne({
+      _id: oid(id), organizationId: oid(organizationId), ownerId: oid(ownerId),
+    }).lean();
+    return c ? toConversation(c as ConversationDoc) : null;
+  }
+  async listForAgent(organizationId: string, agentId: string, ownerId: string, page: number, limit: number) {
+    if (!isValidId(organizationId) || !isValidId(agentId) || !isValidId(ownerId)) return { items: [], total: 0 };
+    const filter = { organizationId: oid(organizationId), agentId: oid(agentId), ownerId: oid(ownerId) };
+    const [total, rows] = await Promise.all([
+      ConversationModel.countDocuments(filter),
+      ConversationModel.find(filter).sort({ updatedAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+    ]);
+    return { items: rows.map((r) => toConversation(r as ConversationDoc)), total };
+  }
+  async setTitle(organizationId: string, id: string, title: string) {
+    if (!isValidId(organizationId) || !isValidId(id)) return;
+    await ConversationModel.updateOne({ _id: oid(id), organizationId: oid(organizationId) }, { title });
+  }
+  async touch(organizationId: string, id: string) {
+    if (!isValidId(organizationId) || !isValidId(id)) return;
+    await ConversationModel.updateOne(
+      { _id: oid(id), organizationId: oid(organizationId) }, { updatedAt: new Date() },
+    );
+  }
+  async delete(organizationId: string, id: string) {
+    if (!isValidId(organizationId) || !isValidId(id)) return false;
+    const r = await ConversationModel.deleteOne({ _id: oid(id), organizationId: oid(organizationId) });
+    return r.deletedCount > 0;
+  }
+  async deleteByAgent(organizationId: string, agentId: string) {
+    if (!isValidId(organizationId) || !isValidId(agentId)) return 0;
+    const r = await ConversationModel.deleteMany({ organizationId: oid(organizationId), agentId: oid(agentId) });
+    return r.deletedCount;
+  }
+}
+
+export class MongooseMessageRepository implements MessageRepository {
+  async create(input: Omit<MessageRecord, 'id' | 'createdAt' | 'updatedAt'>) {
+    const m = await MessageModel.create({
+      ...input,
+      organizationId: oid(input.organizationId), agentId: oid(input.agentId),
+      conversationId: oid(input.conversationId),
+    });
+    return toMessage(m);
+  }
+  async update(organizationId: string, id: string, patch: Partial<Pick<MessageRecord, 'content' | 'status' | 'provider' | 'model' | 'usage'>>) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const m = await MessageModel.findOneAndUpdate(
+      { _id: oid(id), organizationId: oid(organizationId) }, patch, { new: true },
+    ).lean();
+    return m ? toMessage(m as MessageDoc) : null;
+  }
+  async listByConversation(organizationId: string, conversationId: string, limit: number) {
+    if (!isValidId(organizationId) || !isValidId(conversationId)) return [];
+    const rows = await MessageModel.find({
+      organizationId: oid(organizationId), conversationId: oid(conversationId),
+    }).sort({ createdAt: -1, _id: -1 }).limit(limit).lean();
+    return rows.reverse().map((r) => toMessage(r as MessageDoc));
+  }
+  async deleteByConversation(organizationId: string, conversationId: string) {
+    if (!isValidId(organizationId) || !isValidId(conversationId)) return 0;
+    const r = await MessageModel.deleteMany({ organizationId: oid(organizationId), conversationId: oid(conversationId) });
+    return r.deletedCount;
+  }
+  async deleteByAgent(organizationId: string, agentId: string) {
+    if (!isValidId(organizationId) || !isValidId(agentId)) return 0;
+    const r = await MessageModel.deleteMany({ organizationId: oid(organizationId), agentId: oid(agentId) });
+    return r.deletedCount;
   }
 }

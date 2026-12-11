@@ -5,16 +5,21 @@ import cors from 'cors';
 import express, { type Express } from 'express';
 import { rateLimit } from 'express-rate-limit';
 import helmet from 'helmet';
-import { listConfiguredProviders, type ProviderName } from '@agentflow/ai';
 import { API_ERROR_CODES } from '@agentflow/shared';
 import type { AuthService } from './auth/service.js';
 import type { TokenService } from './auth/tokens.js';
 import type { AppConfig } from './config.js';
 import { ApiError } from './errors.js';
 import { createLogger, type Logger } from './logger.js';
-import { asyncHandler, requireAuth } from './middleware/auth.js';
+import { asyncHandler } from './middleware/auth.js';
 import { errorHandler, requestContext } from './middleware/common.js';
-import type { MembershipRepository, OrganizationRepository, UserRepository } from './repositories.js';
+import { AgentService, ConversationService } from './agents/service.js';
+import { AgentRuntime, createDefaultProviderFactory, type ProviderFactory } from './agents/runtime.js';
+import type {
+  AgentRepository, ConversationRepository, MembershipRepository, MessageRepository,
+  OrganizationRepository, UserRepository,
+} from './repositories.js';
+import { agentsRouter, conversationsRouter, providersRouter, type AgentRouteDeps } from './routes/agents.js';
 import { authRouter } from './routes/auth.js';
 import { meRouter, organizationsRouter } from './routes/organizations.js';
 import './types.js';
@@ -32,8 +37,16 @@ export interface AppDeps {
   authService: AuthService;
   tokenService: TokenService;
   readiness: ReadinessChecks;
+  agents: AgentRepository;
+  conversations: ConversationRepository;
+  messages: MessageRepository;
   /** Defaults to providers actually configured in config.llm (names only). */
-  configuredProviders?: ProviderName[];
+  configuredProviders?: string[];
+  /** TEST ONLY injection point for a fake provider; production default
+   *  builds real LangChain adapters from config.llm. */
+  providerFactory?: ProviderFactory;
+  /** SSE heartbeat interval override (tests). */
+  sseHeartbeatMs?: number;
 }
 
 /**
@@ -102,12 +115,36 @@ export function createApp(deps: AppDeps): Express {
   app.use('/api/v1/auth', authRouter(deps.authService, deps.tokenService));
   app.use('/api/v1/me', meRouter(routeDeps));
   app.use('/api/v1/organizations', organizationsRouter(routeDeps));
-  // Only providers with a real key in the environment — names only, no keys,
-  // and no fake AI endpoints in Phase 1.
-  app.get('/api/v1/providers', requireAuth(deps.tokenService), (_req, res) => {
-    const providers = deps.configuredProviders ?? listConfiguredProviders(config.llm);
-    res.json({ data: { providers: providers.map((name) => ({ name, configured: true })) } });
+
+  /* ------------------------------------------- agents & runtime (Phase 2) */
+  const createLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000, limit: 60, standardHeaders: true, legacyHeaders: false,
+    skip: () => skipRateLimit, handler: rateLimitHandler,
   });
+  const runLimiter = rateLimit({
+    windowMs: 60 * 1000, limit: 30, standardHeaders: true, legacyHeaders: false,
+    skip: () => skipRateLimit, handler: rateLimitHandler,
+  });
+  const agentRouteDeps: AgentRouteDeps = {
+    tokens: deps.tokenService,
+    memberships: deps.memberships,
+    agents: new AgentService(deps.agents, deps.conversations, deps.messages),
+    conversations: new ConversationService(deps.agents, deps.conversations, deps.messages),
+    runtime: new AgentRuntime(
+      deps.agents, deps.conversations, deps.messages,
+      deps.providerFactory ?? createDefaultProviderFactory(config),
+      config.llmTimeoutMs,
+    ),
+    config,
+    createLimiter,
+    runLimiter,
+    sseHeartbeatMs: deps.sseHeartbeatMs,
+    configuredProviders: deps.configuredProviders,
+  };
+  app.use('/api/v1/agents', agentsRouter(agentRouteDeps));
+  app.use('/api/v1/conversations', conversationsRouter(agentRouteDeps));
+  // Supported providers + configured flags + model allow-lists; never keys.
+  app.use('/api/v1/providers', providersRouter(agentRouteDeps));
   app.use('/api', (_req, _res, next) => next(ApiError.notFound('API route not found')));
 
   /* ------------------------------------------- static web app (prod) */

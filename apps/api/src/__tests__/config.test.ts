@@ -34,3 +34,16 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ PORT: 'not-a-port' })).toThrow();
   });
 });
+
+describe('LLM config (Phase 2)', () => {
+  it('defaults LLM_TIMEOUT_MS and parses overrides within bounds', () => {
+    expect(loadConfig({ ...prodBase }).llmTimeoutMs).toBe(60000);
+    expect(loadConfig({ ...prodBase, LLM_TIMEOUT_MS: '5000' }).llmTimeoutMs).toBe(5000);
+    expect(() => loadConfig({ ...prodBase, LLM_TIMEOUT_MS: '10' })).toThrow();
+    expect(() => loadConfig({ ...prodBase, LLM_TIMEOUT_MS: '9999999' })).toThrow();
+  });
+  it('rejects unsupported model overrides at boot', () => {
+    expect(() => loadConfig({ ...prodBase, OPENAI_MODEL: 'gpt-9000' })).toThrow(/OPENAI_MODEL/);
+    expect(loadConfig({ ...prodBase, OPENAI_MODEL: 'gpt-5' }).llm.openai?.model).toBe('gpt-5');
+  });
+});

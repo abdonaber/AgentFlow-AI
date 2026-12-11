@@ -4,11 +4,13 @@ Multi-tenant SaaS platform to create and manage AI Agents, connect them to LLM
 providers and external tools, with RAG, Memory, Tool Calling and Workflow
 Automation.
 
-> **Phase 1 (this foundation):** production-ready architecture, monorepo,
-> authentication + strict tenant isolation, a provider-agnostic LLM layer,
-> a LangGraph agent skeleton, tests, Docker and CI. Full AI features
-> (RAG ingestion, workflow execution, live tool calling, billing) are the
-> next phases — nothing here pretends they already exist.
+> **Phase 1 + 2:** production-ready architecture, monorepo, authentication +
+> strict tenant isolation, a provider-agnostic LLM layer, a LangGraph
+> skeleton, agent CRUD, owner-private conversations, an agent runtime with
+> real SSE streaming and client cancellation, and a working console UI
+> (auth, agents, streaming chat). RAG ingestion, workflow execution, live
+> tool calling and billing are later phases — nothing here pretends they
+> already exist.
 
 ## Architecture
 
@@ -43,11 +45,33 @@ One interface (`LlmProvider`: `chat`, optional `stream`/`embed`) with
 LangChain-backed adapters for Anthropic (Claude), OpenAI and Google
 (Gemini). A provider is enabled only when its API key is present in the
 environment; a missing key raises a clear `MissingProviderKeyError`.
-`GET /api/v1/providers` (authenticated) lists actually-configured
-providers by name only. The LangGraph agent graph (model node + tools node)
+`GET /api/v1/providers` (authenticated, tenant-scoped) lists every
+supported provider with its configured flag, documented model allow-list
+(`SUPPORTED_MODELS` in `packages/ai`) and default model — never keys.
+Provider failures are classified into safe `ProviderError` codes
+(rate_limited/auth/timeout/unavailable/invalid_request) without leaking
+vendor bodies. The LangGraph agent graph (model node + tools node)
 is real and unit-tested with an injected fake model **in tests only**;
 RAG/Memory/Tools exist as documented TypeScript contracts for the next
 phase, not as fake implementations.
+
+### Agents & runtime (Phase 2)
+
+Agent CRUD, owner-private conversations, and a runtime that runs agents
+against the configured provider with bounded context (system instructions
++ last 20 complete messages / 24000 chars), a per-run deadline
+(`LLM_TIMEOUT_MS`), and SSE streaming (`token`/`done`/`error` events,
+heartbeat comments, client disconnect aborts the provider request).
+User messages are persisted before the run; assistant replies are always
+persisted as complete/incomplete/failed. Cross-tenant resources read as
+404; only an agent's owner or an org admin/owner can modify/delete it.
+Full endpoint and authorization details: `apps/api/README.md`. Automated
+tests run the runtime and streaming against an injected fake provider
+marked TEST ONLY, and signal/timeout forwarding into LangChain is
+unit-tested against a stub chat model; a separate live verification with a
+real Google Gemini API key (held in secure storage, never in this repo)
+has exercised the real provider path — see "Live verification status"
+below.
 
 ## Local development
 
@@ -76,7 +100,7 @@ its destructive fresh mode is refused outside an isolated project).
 ```bash
 bun run lint        # oxlint
 bun run typecheck   # tsc for shared, ai, api, web
-bun run test        # vitest (47 tests)
+bun run test        # vitest
 bun run build       # web (vite) + api (esbuild bundle)
 ```
 
@@ -91,6 +115,36 @@ app + SPA fallback), then restarts it against the existing volume and
 verifies data written before the restart survives. Host ports are
 configurable via `AGENTFLOW_API_PORT` / `AGENTFLOW_MONGO_PORT` /
 `AGENTFLOW_REDIS_PORT` (defaults 4000/27017/6379).
+
+### Live verification status
+
+Automated tests use mocks/fakes where needed (an injected fake provider
+marked TEST ONLY for runtime/streaming, a stub chat model for
+signal/timeout forwarding, mocked `fetch` in web tests). Separately, a
+live verification was run with a real Google Gemini API key held in
+secure storage (never committed, printed, or logged), using model
+`gemini-2.5-flash` through the application's own provider adapter and
+runtime. It proved:
+
+- a real connection to Google Gemini and a real model reply, persisted
+  as a `complete` assistant message;
+- real SSE streaming: the reply arrived incrementally as `token` events
+  (12 streaming chunks in the final re-test after the model-catalog fix),
+  followed by a `done` event;
+- Stop/cancellation: interrupting a long generation halted the stream
+  and the partial reply was persisted honestly as `incomplete`;
+- conversation persistence: messages were re-fetched in order after a
+  reload-equivalent request, and continuing the conversation used the
+  prior context correctly.
+
+Transparency limits: that local live run had no MongoDB/Redis/Docker
+available, so the app ran on in-memory repositories; real MongoDB and
+Redis were therefore not exercised in that run. The Docker Compose CI
+jobs (`docker-smoke`, `compose-smoke`) do run against real MongoDB
+(replica set) and Redis, but CI evidence is not a substitute for testing
+against actual production services. Claude and OpenAI have not been
+live-verified with real keys yet, so not every external integration has
+been exercised for real.
 
 ## Engineering decisions (ADR summary)
 
@@ -118,9 +172,21 @@ provider layer, LangGraph skeleton, logging/error handling/validation/
 security middleware, responsive shell UI with honest empty states and a
 live API-status check, tests, Docker, CI.
 
-Next phases: agent CRUD and runs, live provider calls with streaming,
-RAG ingestion + vector search, memory, real tool calling, workflow
-builder/execution, invitations and billing, Arabic localization.
+Done (Phase 2): agent CRUD with model allow-list, conversations/messages
+persistence with tenant+owner isolation, agent runtime (bounded context,
+timeout, classified safe provider errors), SSE streaming with heartbeat
+and client-cancel propagation, providers catalog endpoint, stricter rate
+limits on creation/runs, and the console UI for all of it (sign-in /
+sign-up, agents list/form/detail, streaming chat with Stop, previous
+conversations, settings). 117 tests pass locally (vitest, 12 files).
+Automated tests use an injected fake provider marked TEST ONLY where a
+provider is needed; live Gemini verification was done separately with a
+real API key (see "Live verification status" above).
+
+Next phases: live verification of the remaining providers (Claude,
+OpenAI) with real keys, RAG ingestion + vector search, memory, real tool
+calling, workflow builder/execution, invitations and billing, Arabic
+localization.
 
 ## Security notes
 

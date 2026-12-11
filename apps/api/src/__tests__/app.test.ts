@@ -85,13 +85,19 @@ describe('auth + organizations flow', () => {
 });
 
 describe('providers endpoint', () => {
-  it('lists only actually-configured providers, names only', async () => {
-    const { app } = makeApp(testConfig({ OPENAI_API_KEY: 'sk-test-not-real' }));
+  it('lists all providers with configured flags/models, never keys', async () => {
+    const { app } = makeApp(testConfig({ OPENAI_API_KEY: 'sk-test-secret' }));
     const a = (await register(app).expect(201)).body.data;
     const res = await request(app).get('/api/v1/providers')
-      .set('authorization', `Bearer ${a.tokens.accessToken}`).expect(200);
-    expect(res.body.data.providers).toEqual([{ name: 'openai', configured: true }]);
-    expect(JSON.stringify(res.body)).not.toContain('sk-test');
+      .set('authorization', `Bearer ${a.tokens.accessToken}`)
+      .set('x-organization-id', a.organization.id).expect(200);
+    const providers = res.body.data.providers;
+    expect(providers.map((p: { name: string }) => p.name)).toEqual(['anthropic', 'openai', 'google']);
+    const openai = providers.find((p: { name: string }) => p.name === 'openai');
+    expect(openai).toMatchObject({ configured: true, defaultModel: 'gpt-4o-mini' });
+    expect(openai.models).toContain('gpt-5');
+    expect(providers.find((p: { name: string }) => p.name === 'anthropic').configured).toBe(false);
+    expect(JSON.stringify(res.body)).not.toContain('sk-test-secret');
   });
 });
 
