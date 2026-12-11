@@ -61,3 +61,29 @@ and `X-Organization-Id`; membership is always verified against the DB.
   complete messages / 24000 chars (oldest trimmed), then the new message.
 - Stricter rate limits: agent/conversation creation 60/15min, message
   runs/streaming 30/min (in addition to the global API limit).
+
+### Memory + RAG (Phase 3)
+
+- `GET|POST /api/v1/agents/:agentId/memories`,
+  `DELETE /api/v1/agents/:agentId/memories/:memoryId` — long-term memory,
+  private to the calling user within org+agent scope. Secret-looking
+  content is refused (422). Agents carry `memoryEnabled` and
+  `knowledgeBaseIds` (validated against the caller's organization).
+- `GET|POST /api/v1/knowledge-bases`, `GET|PATCH|DELETE
+  /api/v1/knowledge-bases/:id` (delete cascades documents + chunks; owner
+  or org admin only for modify/delete).
+- `GET /api/v1/knowledge-bases/:id/documents`,
+  `POST /api/v1/knowledge-bases/:id/documents` (raw file bytes,
+  `X-File-Name` header; PDF/TXT/DOCX by magic bytes; 202 + background
+  processing with `pending/processing/completed/failed`),
+  `POST .../documents/:documentId/reprocess`,
+  `DELETE .../documents/:documentId`.
+- Assistant messages may carry `sources` (filename, chunk index, score,
+  snippet) and `contextWarnings` (honest retrieval notes: keyword
+  fallback, Atlas fallback, no relevant excerpts, provider failure).
+- Embeddings: Google `gemini-embedding-001` (768 dims) or OpenAI
+  `text-embedding-3-small`; `EMBEDDING_PROVIDER` picks the preference.
+  No key = ingestion refused (`EMBEDDING_NOT_CONFIGURED`), memory recall
+  keyword-only with a warning. `VECTOR_SEARCH_INDEX` enables Atlas
+  `$vectorSearch` (vector field `embedding`, filter fields
+  `organizationId`/`knowledgeBaseId`); otherwise in-app cosine fallback.

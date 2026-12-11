@@ -16,10 +16,14 @@ import { errorHandler, requestContext } from './middleware/common.js';
 import { AgentService, ConversationService } from './agents/service.js';
 import { AgentRuntime, createDefaultProviderFactory, type ProviderFactory } from './agents/runtime.js';
 import type {
-  AgentRepository, ConversationRepository, MembershipRepository, MessageRepository,
+  AgentRepository, ConversationRepository, DocumentChunkRepository, KnowledgeBaseRepository,
+  KnowledgeDocumentRepository, MembershipRepository, MemoryRepository, MessageRepository,
   OrganizationRepository, UserRepository,
 } from './repositories.js';
 import { agentsRouter, conversationsRouter, providersRouter, type AgentRouteDeps } from './routes/agents.js';
+import { createEmbedder, type Embedder } from '@agentflow/ai';
+import { KnowledgeService, MemoryService } from './knowledge/service.js';
+import { knowledgeBasesRouter, memoriesRouter, type KnowledgeRouteDeps } from './routes/knowledge.js';
 import { authRouter } from './routes/auth.js';
 import { meRouter, organizationsRouter } from './routes/organizations.js';
 import './types.js';
@@ -40,6 +44,14 @@ export interface AppDeps {
   agents: AgentRepository;
   conversations: ConversationRepository;
   messages: MessageRepository;
+  /** Phase 3 repositories. When omitted, memory/RAG routes are not mounted
+   *  and the runtime runs exactly as Phase 2. */
+  memories?: MemoryRepository;
+  knowledgeBases?: KnowledgeBaseRepository;
+  knowledgeDocuments?: KnowledgeDocumentRepository;
+  documentChunks?: DocumentChunkRepository;
+  /** TEST ONLY embedder injection; production builds one from config keys. */
+  embedder?: Embedder | null;
   /** Defaults to providers actually configured in config.llm (names only). */
   configuredProviders?: string[];
   /** TEST ONLY injection point for a fake provider; production default
@@ -125,15 +137,37 @@ export function createApp(deps: AppDeps): Express {
     windowMs: 60 * 1000, limit: 30, standardHeaders: true, legacyHeaders: false,
     skip: () => skipRateLimit, handler: rateLimitHandler,
   });
+  const embedder = deps.embedder !== undefined
+    ? deps.embedder
+    : createEmbedder(config.llm, config.embeddingProvider);
+  const memoryService = deps.memories ? new MemoryService(deps.memories, embedder) : undefined;
+  const knowledgeService = deps.knowledgeBases && deps.knowledgeDocuments && deps.documentChunks
+    ? new KnowledgeService(deps.knowledgeBases, deps.knowledgeDocuments, deps.documentChunks, embedder, {
+      maxUploadBytes: config.maxUploadBytes,
+      maxDocumentsPerKb: config.maxDocumentsPerKb,
+      vectorSearchIndex: config.vectorSearchIndex,
+    })
+    : undefined;
+
   const agentRouteDeps: AgentRouteDeps = {
     tokens: deps.tokenService,
     memberships: deps.memberships,
-    agents: new AgentService(deps.agents, deps.conversations, deps.messages),
+    agents: new AgentService(deps.agents, deps.conversations, deps.messages, {
+      assertKnowledgeBasesExist: knowledgeService
+        ? (orgId, ids) => knowledgeService.assertKnowledgeBasesExist(orgId, ids)
+        : undefined,
+      deleteMemoriesByAgent: deps.memories
+        ? (orgId, agentId) => deps.memories!.deleteByAgent(orgId, agentId)
+        : undefined,
+    }),
     conversations: new ConversationService(deps.agents, deps.conversations, deps.messages),
     runtime: new AgentRuntime(
       deps.agents, deps.conversations, deps.messages,
       deps.providerFactory ?? createDefaultProviderFactory(config),
       config.llmTimeoutMs,
+      memoryService && knowledgeService
+        ? { memory: memoryService, knowledge: knowledgeService }
+        : undefined,
     ),
     config,
     createLimiter,
@@ -142,6 +176,19 @@ export function createApp(deps: AppDeps): Express {
     configuredProviders: deps.configuredProviders,
   };
   app.use('/api/v1/agents', agentsRouter(agentRouteDeps));
+  if (memoryService && knowledgeService) {
+    const uploadLimiter = rateLimit({
+      windowMs: 15 * 60 * 1000, limit: 60, standardHeaders: true, legacyHeaders: false,
+      skip: () => skipRateLimit, handler: rateLimitHandler,
+    });
+    const knowledgeRouteDeps: KnowledgeRouteDeps = {
+      tokens: deps.tokenService, memberships: deps.memberships, agents: deps.agents,
+      memory: memoryService, knowledge: knowledgeService,
+      createLimiter, uploadLimiter, maxUploadBytes: config.maxUploadBytes,
+    };
+    app.use('/api/v1/knowledge-bases', knowledgeBasesRouter(knowledgeRouteDeps));
+    app.use('/api/v1/agents/:agentId/memories', memoriesRouter(knowledgeRouteDeps));
+  }
   app.use('/api/v1/conversations', conversationsRouter(agentRouteDeps));
   // Supported providers + configured flags + model allow-lists; never keys.
   app.use('/api/v1/providers', providersRouter(agentRouteDeps));

@@ -5,6 +5,9 @@ import type {
   AuthResult,
   Conversation,
   ConversationDetail,
+  KnowledgeBase,
+  KnowledgeDocument,
+  MemoryEntry,
   MeResult,
   Message,
   OrganizationMembership,
@@ -154,6 +157,9 @@ function networkError(cause: unknown): ApiError {
 interface RequestOptions {
   method?: string;
   body?: unknown;
+  /** Raw bytes body (document upload) with explicit headers. */
+  rawBody?: ArrayBuffer;
+  extraHeaders?: Record<string, string>;
   /** Send Authorization + X-Organization-Id and allow the 401 refresh retry. */
   authenticated?: boolean;
   signal?: AbortSignal;
@@ -208,13 +214,16 @@ function buildHeaders(authenticated: boolean, hasBody: boolean): Headers {
 
 async function rawFetch(path: string, options: RequestOptions): Promise<Response> {
   const authenticated = options.authenticated ?? true;
-  const attempt = () =>
-    fetch(`${API_BASE}${path}`, {
+  const attempt = () => {
+    const headers = buildHeaders(authenticated, options.body !== undefined);
+    for (const [name, value] of Object.entries(options.extraHeaders ?? {})) headers.set(name, value);
+    return fetch(`${API_BASE}${path}`, {
       method: options.method ?? 'GET',
-      headers: buildHeaders(authenticated, options.body !== undefined),
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      headers,
+      body: options.rawBody ?? (options.body !== undefined ? JSON.stringify(options.body) : undefined),
       signal: options.signal,
     });
+  };
   let response: Response;
   try {
     response = await attempt();
@@ -509,4 +518,81 @@ export async function streamMessage(
     );
   }
   return done;
+}
+
+/* ------------------------------------------------------ memory + RAG (Phase 3) */
+
+export async function listMemories(agentId: string): Promise<MemoryEntry[]> {
+  const data = await request<{ items: MemoryEntry[] }>(
+    `/agents/${encodeURIComponent(agentId)}/memories`);
+  return data.items;
+}
+
+export function createMemory(agentId: string, content: string): Promise<MemoryEntry> {
+  return request<MemoryEntry>(`/agents/${encodeURIComponent(agentId)}/memories`, {
+    method: 'POST', body: { content },
+  });
+}
+
+export function deleteMemory(agentId: string, memoryId: string): Promise<void> {
+  return request<void>(
+    `/agents/${encodeURIComponent(agentId)}/memories/${encodeURIComponent(memoryId)}`,
+    { method: 'DELETE' });
+}
+
+export function listKnowledgeBases(page = 1, limit = 50): Promise<Paginated<KnowledgeBase>> {
+  return request<Paginated<KnowledgeBase>>(`/knowledge-bases${queryString({ page, limit })}`);
+}
+
+export function createKnowledgeBase(input: { name: string; description: string }): Promise<KnowledgeBase> {
+  return request<KnowledgeBase>('/knowledge-bases', { method: 'POST', body: input });
+}
+
+export function updateKnowledgeBase(
+  id: string, input: { name?: string; description?: string },
+): Promise<KnowledgeBase> {
+  return request<KnowledgeBase>(`/knowledge-bases/${encodeURIComponent(id)}`, {
+    method: 'PATCH', body: input,
+  });
+}
+
+export function deleteKnowledgeBase(id: string): Promise<void> {
+  return request<void>(`/knowledge-bases/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export function listDocuments(
+  knowledgeBaseId: string, page = 1, limit = 50,
+): Promise<Paginated<KnowledgeDocument>> {
+  return request<Paginated<KnowledgeDocument>>(
+    `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents${queryString({ page, limit })}`);
+}
+
+/** Upload raw file bytes; the server validates type by magic bytes. */
+export async function uploadDocument(
+  knowledgeBaseId: string, file: File,
+): Promise<KnowledgeDocument> {
+  return request<KnowledgeDocument>(
+    `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents`,
+    {
+      method: 'POST',
+      rawBody: await file.arrayBuffer(),
+      extraHeaders: {
+        'Content-Type': 'application/octet-stream',
+        'X-File-Name': encodeURIComponent(file.name),
+      },
+    });
+}
+
+export function reprocessDocument(
+  knowledgeBaseId: string, documentId: string,
+): Promise<KnowledgeDocument> {
+  return request<KnowledgeDocument>(
+    `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents/${encodeURIComponent(documentId)}/reprocess`,
+    { method: 'POST', body: {} });
+}
+
+export function deleteDocument(knowledgeBaseId: string, documentId: string): Promise<void> {
+  return request<void>(
+    `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents/${encodeURIComponent(documentId)}`,
+    { method: 'DELETE' });
 }

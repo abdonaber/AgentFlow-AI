@@ -35,6 +35,9 @@ export const API_ERROR_CODES = {
   PROVIDER_UNAVAILABLE: 'PROVIDER_UNAVAILABLE',
   PROVIDER_INVALID_REQUEST: 'PROVIDER_INVALID_REQUEST',
   UNSUPPORTED_MODEL: 'UNSUPPORTED_MODEL',
+  EMBEDDING_NOT_CONFIGURED: 'EMBEDDING_NOT_CONFIGURED',
+  UNSUPPORTED_FILE_TYPE: 'UNSUPPORTED_FILE_TYPE',
+  FILE_TOO_LARGE: 'FILE_TOO_LARGE',
 } as const;
 export type ApiErrorCode = (typeof API_ERROR_CODES)[keyof typeof API_ERROR_CODES];
 
@@ -127,6 +130,8 @@ const agentFields = {
   maxOutputTokens: z.number().int().min(1).max(8192),
   status: agentStatusSchema,
   metadata: agentMetadataSchema,
+  memoryEnabled: z.boolean(),
+  knowledgeBaseIds: z.array(z.string().trim().min(1).max(64)).max(20),
 };
 
 export const createAgentSchema = z.object({
@@ -139,6 +144,8 @@ export const createAgentSchema = z.object({
   maxOutputTokens: agentFields.maxOutputTokens.default(1024),
   status: agentFields.status.default('active'),
   metadata: agentFields.metadata.default({}),
+  memoryEnabled: agentFields.memoryEnabled.default(true),
+  knowledgeBaseIds: agentFields.knowledgeBaseIds.default([]),
 });
 export type CreateAgentInput = z.infer<typeof createAgentSchema>;
 
@@ -152,6 +159,8 @@ export const updateAgentSchema = z.object({
   maxOutputTokens: agentFields.maxOutputTokens.optional(),
   status: agentFields.status.optional(),
   metadata: agentFields.metadata.optional(),
+  memoryEnabled: agentFields.memoryEnabled.optional(),
+  knowledgeBaseIds: agentFields.knowledgeBaseIds.optional(),
 }).refine((v) => Object.values(v).some((x) => x !== undefined), 'At least one field must be provided');
 export type UpdateAgentInput = z.infer<typeof updateAgentSchema>;
 
@@ -189,6 +198,8 @@ export interface Agent {
   maxOutputTokens: number;
   status: AgentStatus;
   metadata: Record<string, unknown>;
+  memoryEnabled: boolean;
+  knowledgeBaseIds: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -202,6 +213,14 @@ export interface Conversation {
   updatedAt: string;
 }
 export interface MessageUsage { inputTokens?: number; outputTokens?: number; totalTokens?: number }
+export interface MessageSource {
+  documentId: string;
+  knowledgeBaseId: string;
+  filename: string;
+  chunkIndex: number;
+  score: number;
+  snippet: string;
+}
 export interface Message {
   id: string;
   conversationId: string;
@@ -211,6 +230,8 @@ export interface Message {
   provider?: ProviderName;
   model?: string;
   usage?: MessageUsage;
+  sources?: MessageSource[];
+  contextWarnings?: string[];
   createdAt: string;
 }
 export interface ProviderInfo {
@@ -230,3 +251,59 @@ export type AgentStreamEvent =
   | { event: 'token'; data: StreamTokenEvent }
   | { event: 'done'; data: StreamDoneEvent }
   | { event: 'error'; data: StreamErrorEvent };
+
+/* ------------------------------------------- memory + RAG (Phase 3) */
+export const MEMORY_SOURCES = ['manual', 'extracted'] as const;
+export type MemorySource = (typeof MEMORY_SOURCES)[number];
+export interface MemoryEntry {
+  id: string;
+  organizationId: string;
+  agentId: string;
+  userId: string;
+  content: string;
+  source: MemorySource;
+  createdAt: string;
+  updatedAt: string;
+}
+export const createMemorySchema = z.object({
+  content: z.string().trim().min(1).max(1000),
+});
+export type CreateMemoryInput = z.infer<typeof createMemorySchema>;
+
+export const DOCUMENT_STATUSES = ['pending', 'processing', 'completed', 'failed'] as const;
+export type DocumentStatus = (typeof DOCUMENT_STATUSES)[number];
+export interface KnowledgeBase {
+  id: string;
+  organizationId: string;
+  ownerId: string;
+  name: string;
+  description: string;
+  documentCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+export const createKnowledgeBaseSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  description: z.string().trim().max(2000).default(''),
+});
+export type CreateKnowledgeBaseInput = z.infer<typeof createKnowledgeBaseSchema>;
+export const updateKnowledgeBaseSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  description: z.string().trim().max(2000).optional(),
+}).refine((v) => Object.values(v).some((x) => x !== undefined), 'At least one field must be provided');
+export type UpdateKnowledgeBaseInput = z.infer<typeof updateKnowledgeBaseSchema>;
+
+export interface KnowledgeDocument {
+  id: string;
+  organizationId: string;
+  knowledgeBaseId: string;
+  ownerId: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  status: DocumentStatus;
+  error?: string;
+  chunkCount: number;
+  createdAt: string;
+  updatedAt: string;
+}

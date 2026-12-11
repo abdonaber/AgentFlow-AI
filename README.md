@@ -4,13 +4,14 @@ Multi-tenant SaaS platform to create and manage AI Agents, connect them to LLM
 providers and external tools, with RAG, Memory, Tool Calling and Workflow
 Automation.
 
-> **Phase 1 + 2:** production-ready architecture, monorepo, authentication +
+> **Phase 1 + 2 + 3:** production-ready architecture, monorepo, authentication +
 > strict tenant isolation, a provider-agnostic LLM layer, a LangGraph
 > skeleton, agent CRUD, owner-private conversations, an agent runtime with
-> real SSE streaming and client cancellation, and a working console UI
-> (auth, agents, streaming chat). RAG ingestion, workflow execution, live
-> tool calling and billing are later phases — nothing here pretends they
-> already exist.
+> real SSE streaming and client cancellation, real long-term memory, and a
+> full RAG pipeline (PDF/TXT/DOCX ingestion, embeddings, semantic search,
+> cited sources), with a working console UI for all of it. Workflow
+> execution, live tool calling and billing are later phases — nothing here
+> pretends they already exist.
 
 ## Architecture
 
@@ -52,8 +53,8 @@ Provider failures are classified into safe `ProviderError` codes
 (rate_limited/auth/timeout/unavailable/invalid_request) without leaking
 vendor bodies. The LangGraph agent graph (model node + tools node)
 is real and unit-tested with an injected fake model **in tests only**;
-RAG/Memory/Tools exist as documented TypeScript contracts for the next
-phase, not as fake implementations.
+Memory and RAG are implemented in Phase 3 (below); the Tools registry
+remains a documented contract for a later phase.
 
 ### Agents & runtime (Phase 2)
 
@@ -72,6 +73,40 @@ unit-tested against a stub chat model; a separate live verification with a
 real Google Gemini API key (held in secure storage, never in this repo)
 has exercised the real provider path — see "Live verification status"
 below.
+
+### Memory + RAG (Phase 3)
+
+Long-term memory is stored in MongoDB, strictly scoped to
+organization + agent + user. Relevant memories are recalled into the agent
+context within a bounded budget (semantic cosine recall when an embedding
+provider is configured, documented keyword fallback otherwise, always
+reported in the message's `contextWarnings` when not semantic). Explicit
+facts ("my name is…", "remember that…", Arabic equivalents) are extracted
+by documented heuristics after a completed run; secrets/credentials are
+refused storage. Memory can be inspected, added, deleted, and toggled per
+agent (`memoryEnabled`).
+
+Knowledge bases are organization-scoped. Uploads (PDF/TXT/DOCX, raw body +
+`X-File-Name`) are validated by magic bytes and extension agreement,
+executables/scripts are refused, and size/count/rate limits apply.
+Ingestion extracts real text (`unpdf` for PDF; `fflate` + `word/document.xml`
+parsing for DOCX), chunks it with overlap, embeds it via a real provider
+(Google `gemini-embedding-001` at 768 dims by default, or OpenAI
+`text-embedding-3-small`), and stores chunks + vectors + metadata in
+MongoDB with honest `pending/processing/completed/failed` states, deletion
+and reprocessing from the stored extracted text. Retrieval embeds the
+question and searches only the agent's linked knowledge bases in its
+organization: MongoDB Atlas `$vectorSearch` when `VECTOR_SEARCH_INDEX` is
+configured (index must define `embedding` as a vector field and
+`organizationId`/`knowledgeBaseId` as filter fields), otherwise a
+documented in-app cosine fallback — the fallback is never presented as
+Atlas, and any Atlas failure falls back with a visible warning. Retrieved
+excerpts enter the context within a bounded budget, the model is instructed
+to cite source filenames and never invent facts, and the assistant message
+persists its `sources` (file, chunk, score, snippet). No relevant excerpts
+is reported plainly instead of fabricating an answer from the files.
+Without an embedding key, ingestion is refused with
+`EMBEDDING_NOT_CONFIGURED` rather than storing fake vectors.
 
 ## Local development
 
@@ -137,6 +172,19 @@ runtime. It proved:
   reload-equivalent request, and continuing the conversation used the
   prior context correctly.
 
+Phase 3 live verification (2026-12-11, same secure-storage Gemini key,
+through the real app and runtime): a TXT document was uploaded, extracted,
+chunked and embedded with real `gemini-embedding-001` vectors (768 dims),
+reaching `completed`; a RAG question retrieved the right excerpt
+(cosine score 0.656) and `gemini-2.5-flash` answered correctly citing
+`live-policy.txt`, with the source persisted on the message; explicit
+facts from one conversation were extracted to long-term memory and
+recalled correctly in a brand-new conversation (name + language
+preference, answered in Arabic). This run also caught and fixed a real
+bug: multiple system messages are rejected by Gemini via LangChain, so
+instructions + memory + knowledge now merge into one system message
+(regression-tested).
+
 Transparency limits: that local live run had no MongoDB/Redis/Docker
 available, so the app ran on in-memory repositories; real MongoDB and
 Redis were therefore not exercised in that run. The Docker Compose CI
@@ -144,7 +192,10 @@ jobs (`docker-smoke`, `compose-smoke`) do run against real MongoDB
 (replica set) and Redis, but CI evidence is not a substitute for testing
 against actual production services. Claude and OpenAI have not been
 live-verified with real keys yet, so not every external integration has
-been exercised for real.
+been exercised for real. Atlas Vector Search has not been exercised
+against a real Atlas cluster yet (no cluster/index available locally);
+the `$vectorSearch` path is implemented and unit-tested with a simulated
+repository, and the live run used the documented in-app cosine fallback.
 
 ## Engineering decisions (ADR summary)
 
@@ -178,15 +229,26 @@ timeout, classified safe provider errors), SSE streaming with heartbeat
 and client-cancel propagation, providers catalog endpoint, stricter rate
 limits on creation/runs, and the console UI for all of it (sign-in /
 sign-up, agents list/form/detail, streaming chat with Stop, previous
-conversations, settings). 117 tests pass locally (vitest, 12 files).
+conversations, settings).
 Automated tests use an injected fake provider marked TEST ONLY where a
 provider is needed; live Gemini verification was done separately with a
 real API key (see "Live verification status" above).
 
+Done (Phase 3): long-term memory (MongoDB persistence, org+agent+user
+isolation, semantic/keyword recall, extraction heuristics, secret refusal,
+per-agent toggle, console UI) and full RAG (knowledge bases, PDF/TXT/DOCX
+ingestion with magic-byte validation, chunking, real embeddings, Atlas
+$vectorSearch with documented cosine fallback, cited sources in answers,
+honest processing states and reprocessing). 144 tests pass locally
+(vitest, 14 files). Automated tests use TEST ONLY fakes for the LLM and
+embedder; live Gemini verification (chat, embeddings, RAG answer with
+source, memory recall across conversations) was done separately with a
+real API key — see "Live verification status" above.
+
 Next phases: live verification of the remaining providers (Claude,
-OpenAI) with real keys, RAG ingestion + vector search, memory, real tool
-calling, workflow builder/execution, invitations and billing, Arabic
-localization.
+OpenAI) with real keys, Atlas Vector Search against a real Atlas cluster,
+real tool calling, workflow builder/execution, invitations and billing,
+Arabic localization.
 
 ## Security notes
 

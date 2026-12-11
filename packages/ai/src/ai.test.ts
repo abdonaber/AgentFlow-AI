@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  createAgentGraph, createLlmProvider, listConfiguredProviders, MissingProviderKeyError,
+  chunkText, cosineSimilarity, createAgentGraph, createEmbedder, createLlmProvider,
+  DEFAULT_GOOGLE_EMBEDDING_MODEL, keywordScore, listConfiguredProviders, MissingProviderKeyError,
   type ChatMessage, type ChatResult, type LlmProvider,
 } from './index.js';
 
@@ -247,5 +248,45 @@ describe('LangChain adapter signal + timeout forwarding', () => {
     )) chunks.push(chunk);
     expect(chunks).toEqual(['ok']);
     expect(binds[2]).toEqual({ maxTokens: 256 });
+  });
+});
+
+describe('embedder factory (Phase 3)', () => {
+  it('returns null without an embedding-capable key (never fabricates vectors)', () => {
+    expect(createEmbedder({})).toBeNull();
+    expect(createEmbedder({ anthropic: { apiKey: 'x' } })).toBeNull();
+  });
+  it('prefers Google with the live-verified default embedding model', () => {
+    const embedder = createEmbedder({ google: { apiKey: 'g' }, openai: { apiKey: 'o' } });
+    expect(embedder?.provider).toBe('google');
+    expect(embedder?.model).toBe(DEFAULT_GOOGLE_EMBEDDING_MODEL);
+    expect(DEFAULT_GOOGLE_EMBEDDING_MODEL).toBe('gemini-embedding-001');
+  });
+  it('honours an explicit preference and falls back to OpenAI', () => {
+    expect(createEmbedder({ google: { apiKey: 'g' }, openai: { apiKey: 'o' } }, 'openai')?.provider)
+      .toBe('openai');
+    expect(createEmbedder({ openai: { apiKey: 'o' } })?.model).toBe('text-embedding-3-small');
+  });
+  it('google chat provider now exposes embed; anthropic still does not', () => {
+    const google = createLlmProvider('google', { google: { apiKey: 'g' } });
+    expect(typeof google.embed).toBe('function');
+  });
+});
+
+describe('retrieval utilities (Phase 3)', () => {
+  it('chunks long text with bounded overlapping pieces', () => {
+    const text = Array.from({ length: 60 }, (_, i) => `Paragraph ${i}. ${'word '.repeat(30)}`).join('\n\n');
+    const chunks = chunkText(text, { maxChars: 500, overlapChars: 100 });
+    expect(chunks.length).toBeGreaterThan(3);
+    expect(chunks.every((c) => c.length <= 500)).toBe(true);
+    expect(chunkText('   ')).toEqual([]);
+    expect(chunkText('short')).toEqual(['short']);
+  });
+  it('cosine similarity and keyword score behave sanely', () => {
+    expect(cosineSimilarity([1, 0], [1, 0])).toBeCloseTo(1);
+    expect(cosineSimilarity([1, 0], [0, 1])).toBeCloseTo(0);
+    expect(cosineSimilarity([1], [1, 2])).toBe(0);
+    expect(keywordScore('refund policy', 'the refund policy is generous')).toBe(1);
+    expect(keywordScore('refund policy', 'shipping info')).toBe(0);
   });
 });

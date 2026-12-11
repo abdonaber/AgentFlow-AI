@@ -94,6 +94,8 @@ export function makeAgent(overrides: Partial<Agent> = {}): Agent {
     maxOutputTokens: 1024,
     status: 'active',
     metadata: {},
+    memoryEnabled: true,
+    knowledgeBaseIds: [],
     createdAt: '2026-01-02T00:00:00.000Z',
     updatedAt: '2026-01-02T00:00:00.000Z',
     ...overrides,

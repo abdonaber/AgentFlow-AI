@@ -1,9 +1,9 @@
 /**
- * Contracts for later phases (RAG, Memory, Tools registry).
+ * Contracts for RAG, Memory and the Tools registry.
  *
- * These are TypeScript interfaces ONLY — there is intentionally no
- * implementation in Phase 1, and nothing in the app may present them as
- * working features. Implementations land in their own phases with tests.
+ * Phase 3 implements Memory + RAG in apps/api (MongoDB persistence, Atlas
+ * $vectorSearch when configured, documented in-app cosine fallback) on top
+ * of these shapes. The Tools registry remains a contract for a later phase.
  */
 import type { EmbeddingResult } from './types.js';
 
@@ -40,18 +40,19 @@ export interface DocumentChunk {
   metadata?: Record<string, unknown>;
 }
 export interface VectorSearchHit { chunk: DocumentChunk; score: number }
-/** NEXT PHASE: vector store (tenant isolation by organizationId is mandatory).
- *  Not implemented yet. */
+/** Vector store contract (tenant isolation by organizationId is mandatory);
+ *  implemented by the API's chunk repositories in Phase 3. */
 export interface VectorStore {
   upsert(chunks: DocumentChunk[]): Promise<void>;
   search(organizationId: string, queryEmbedding: number[], topK: number): Promise<VectorSearchHit[]>;
   deleteByDocument(organizationId: string, documentId: string): Promise<void>;
 }
-/** NEXT PHASE: retrieval pipeline built on an embedder + VectorStore. */
+/** Retrieval pipeline built on an embedder + VectorStore (Phase 3, apps/api). */
 export interface Retriever {
   retrieve(organizationId: string, query: string, topK?: number): Promise<VectorSearchHit[]>;
 }
-export interface Embedder {
+/** Minimal embedder shape; see providers.ts createEmbedder for the real one. */
+export interface EmbedderLike {
   embed(texts: string[]): Promise<EmbeddingResult>;
 }
 
@@ -65,8 +66,7 @@ export interface MemoryEntry {
   createdAt: string;
   metadata?: Record<string, unknown>;
 }
-/** NEXT PHASE: long-term agent memory, always scoped by organizationId.
- *  Not implemented yet. */
+/** Long-term agent memory, always scoped by organizationId (Phase 3, apps/api). */
 export interface AgentMemory {
   remember(entry: Omit<MemoryEntry, 'id' | 'createdAt'>): Promise<MemoryEntry>;
   recall(organizationId: string, agentId: string, query: string, limit?: number): Promise<MemoryEntry[]>;

@@ -1,7 +1,7 @@
 import mongoose, { Schema, Types } from 'mongoose';
 import {
-  AGENT_STATUSES, MESSAGE_ROLES, MESSAGE_STATUSES, PROVIDER_NAMES, ROLES,
-  type AgentStatus, type MessageRole, type MessageStatus, type ProviderName, type Role,
+  AGENT_STATUSES, DOCUMENT_STATUSES, MEMORY_SOURCES, MESSAGE_ROLES, MESSAGE_STATUSES, PROVIDER_NAMES, ROLES,
+  type AgentStatus, type DocumentStatus, type MemorySource, type MessageRole, type MessageStatus, type MessageSource, type ProviderName, type Role,
 } from '@agentflow/shared';
 
 export interface UserDoc {
@@ -67,6 +67,7 @@ export interface AgentDoc {
   name: string; description: string; instructions: string;
   provider: ProviderName; model: string; temperature: number; maxOutputTokens: number;
   status: AgentStatus; metadata: Record<string, unknown>;
+  memoryEnabled: boolean; knowledgeBaseIds: Types.ObjectId[];
   createdAt: Date; updatedAt: Date;
 }
 export interface ConversationDoc {
@@ -78,6 +79,7 @@ export interface MessageDoc {
   conversationId: Types.ObjectId; role: MessageRole; content: string; status: MessageStatus;
   provider?: ProviderName; model?: string;
   usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
+  sources?: MessageSource[]; contextWarnings?: string[];
   createdAt: Date; updatedAt: Date;
 }
 
@@ -93,6 +95,8 @@ const agentSchema = new Schema<AgentDoc>({
   maxOutputTokens: { type: Number, required: true, min: 1, max: 8192, default: 1024 },
   status: { type: String, enum: AGENT_STATUSES, required: true, default: 'active' },
   metadata: { type: Schema.Types.Mixed, default: {} },
+  memoryEnabled: { type: Boolean, default: true },
+  knowledgeBaseIds: { type: [Schema.Types.ObjectId], ref: 'KnowledgeBase', default: [] },
 }, { timestamps: true });
 // Tenant-first compound indexes: every agent query is organization-scoped.
 agentSchema.index({ organizationId: 1, createdAt: -1 });
@@ -124,6 +128,8 @@ const messageSchema = new Schema<MessageDoc>({
     }, { _id: false }),
     default: undefined,
   },
+  sources: { type: [Schema.Types.Mixed], default: undefined },
+  contextWarnings: { type: [String], default: undefined },
 }, { timestamps: true });
 messageSchema.index({ organizationId: 1, conversationId: 1, createdAt: 1 });
 messageSchema.index({ organizationId: 1, agentId: 1 });
@@ -131,3 +137,81 @@ messageSchema.index({ organizationId: 1, agentId: 1 });
 export const AgentModel = (mongoose.models.Agent as mongoose.Model<AgentDoc>) || mongoose.model<AgentDoc>('Agent', agentSchema);
 export const ConversationModel = (mongoose.models.Conversation as mongoose.Model<ConversationDoc>) || mongoose.model<ConversationDoc>('Conversation', conversationSchema);
 export const MessageModel = (mongoose.models.Message as mongoose.Model<MessageDoc>) || mongoose.model<MessageDoc>('Message', messageSchema);
+
+/* ------------------------------------------- memory + RAG (Phase 3) */
+export interface MemoryDoc {
+  _id: Types.ObjectId; organizationId: Types.ObjectId; agentId: Types.ObjectId;
+  userId: Types.ObjectId; content: string; source: MemorySource;
+  embedding?: number[]; embeddingModel?: string;
+  createdAt: Date; updatedAt: Date;
+}
+export interface KnowledgeBaseDoc {
+  _id: Types.ObjectId; organizationId: Types.ObjectId; ownerId: Types.ObjectId;
+  name: string; description: string; createdAt: Date; updatedAt: Date;
+}
+export interface KnowledgeDocumentDoc {
+  _id: Types.ObjectId; organizationId: Types.ObjectId; knowledgeBaseId: Types.ObjectId;
+  ownerId: Types.ObjectId; filename: string; mimeType: string; sizeBytes: number;
+  status: DocumentStatus; error?: string; chunkCount: number;
+  /** Extracted text kept for reprocessing (bounded at ingestion). Never
+   *  returned by the API. */
+  extractedText?: string;
+  createdAt: Date; updatedAt: Date;
+}
+export interface DocumentChunkDoc {
+  _id: Types.ObjectId; organizationId: Types.ObjectId; knowledgeBaseId: Types.ObjectId;
+  documentId: Types.ObjectId; filename: string; chunkIndex: number;
+  content: string; embedding: number[]; embeddingModel: string;
+  createdAt: Date; updatedAt: Date;
+}
+
+const memorySchema = new Schema<MemoryDoc>({
+  organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true },
+  agentId: { type: Schema.Types.ObjectId, ref: 'Agent', required: true },
+  userId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+  content: { type: String, required: true, maxlength: 1000 },
+  source: { type: String, enum: MEMORY_SOURCES, required: true, default: 'manual' },
+  embedding: { type: [Number], default: undefined },
+  embeddingModel: { type: String, maxlength: 128 },
+}, { timestamps: true });
+memorySchema.index({ organizationId: 1, agentId: 1, userId: 1, createdAt: -1 });
+
+const knowledgeBaseSchema = new Schema<KnowledgeBaseDoc>({
+  organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true },
+  ownerId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+  name: { type: String, required: true, trim: true, maxlength: 120 },
+  description: { type: String, default: '', maxlength: 2000 },
+}, { timestamps: true });
+knowledgeBaseSchema.index({ organizationId: 1, createdAt: -1 });
+
+const knowledgeDocumentSchema = new Schema<KnowledgeDocumentDoc>({
+  organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true },
+  knowledgeBaseId: { type: Schema.Types.ObjectId, ref: 'KnowledgeBase', required: true },
+  ownerId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+  filename: { type: String, required: true, maxlength: 255 },
+  mimeType: { type: String, required: true, maxlength: 128 },
+  sizeBytes: { type: Number, required: true, min: 0 },
+  status: { type: String, enum: DOCUMENT_STATUSES, required: true, default: 'pending' },
+  error: { type: String, maxlength: 500 },
+  chunkCount: { type: Number, required: true, default: 0, min: 0 },
+  extractedText: { type: String, select: false },
+}, { timestamps: true });
+knowledgeDocumentSchema.index({ organizationId: 1, knowledgeBaseId: 1, createdAt: -1 });
+
+const documentChunkSchema = new Schema<DocumentChunkDoc>({
+  organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true },
+  knowledgeBaseId: { type: Schema.Types.ObjectId, ref: 'KnowledgeBase', required: true },
+  documentId: { type: Schema.Types.ObjectId, ref: 'KnowledgeDocument', required: true },
+  filename: { type: String, required: true, maxlength: 255 },
+  chunkIndex: { type: Number, required: true, min: 0 },
+  content: { type: String, required: true },
+  embedding: { type: [Number], required: true },
+  embeddingModel: { type: String, required: true, maxlength: 128 },
+}, { timestamps: true });
+documentChunkSchema.index({ organizationId: 1, knowledgeBaseId: 1 });
+documentChunkSchema.index({ organizationId: 1, documentId: 1, chunkIndex: 1 });
+
+export const MemoryModel = (mongoose.models.Memory as mongoose.Model<MemoryDoc>) || mongoose.model<MemoryDoc>('Memory', memorySchema);
+export const KnowledgeBaseModel = (mongoose.models.KnowledgeBase as mongoose.Model<KnowledgeBaseDoc>) || mongoose.model<KnowledgeBaseDoc>('KnowledgeBase', knowledgeBaseSchema);
+export const KnowledgeDocumentModel = (mongoose.models.KnowledgeDocument as mongoose.Model<KnowledgeDocumentDoc>) || mongoose.model<KnowledgeDocumentDoc>('KnowledgeDocument', knowledgeDocumentSchema);
+export const DocumentChunkModel = (mongoose.models.DocumentChunk as mongoose.Model<DocumentChunkDoc>) || mongoose.model<DocumentChunkDoc>('DocumentChunk', documentChunkSchema);

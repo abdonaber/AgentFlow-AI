@@ -6,6 +6,8 @@ import { AuthProvider, useAuth } from './lib/auth';
 import { cn } from './lib/utils';
 import { AgentsPage } from './pages/agents-page';
 import { AuthPage } from './pages/auth-page';
+import { KnowledgePage } from './pages/knowledge-page';
+import { MemoryPage } from './pages/memory-page';
 import { Overview } from './pages/overview';
 import { SectionPage } from './pages/section-page';
 import { SettingsPage } from './pages/settings-page';
@@ -211,9 +213,13 @@ function Shell() {
         <main key={session.organization.id} className="flex-1 px-4 py-6 sm:px-6 sm:py-8">
           {activeSection === 'overview' && <Overview onNavigate={navigate} />}
           {activeSection === 'agents' && <AgentsPage />}
+          {activeSection === 'knowledge' && <KnowledgePage />}
+          {activeSection === 'memory' && <MemoryPage />}
           {activeSection === 'settings' && <SettingsPage />}
           {activeSection !== 'overview' &&
             activeSection !== 'agents' &&
+            activeSection !== 'knowledge' &&
+            activeSection !== 'memory' &&
             activeSection !== 'settings' && (
               <SectionPage section={getSection(activeSection)} />
             )}

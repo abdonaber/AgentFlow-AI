@@ -11,6 +11,10 @@ import type {
   AgentRecord, AgentRepository, ConversationRecord, ConversationRepository,
   MessageRecord, MessageRepository,
 } from '../repositories.js';
+import {
+  hitsToSources, MAX_KNOWLEDGE_CONTEXT_CHARS, MAX_MEMORY_CONTEXT_CHARS,
+  type KnowledgeService, type MemoryService,
+} from '../knowledge/service.js';
 import { toMessageSummary } from './service.js';
 
 /** Context window bounds (documented): at most this many prior messages… */
@@ -72,7 +76,15 @@ export function mapProviderSetupError(err: unknown, provider: ProviderName): Api
   return new ApiError(502, API_ERROR_CODES.PROVIDER_UNAVAILABLE, 'The LLM provider is currently unavailable.');
 }
 
-export function buildContext(agent: AgentRecord, history: MessageRecord[], newContent: string): ChatMessage[] {
+export interface RetrievedContext {
+  memories: string[];
+  knowledge: Array<{ filename: string; chunkIndex: number; content: string }>;
+}
+
+export function buildContext(
+  agent: AgentRecord, history: MessageRecord[], newContent: string,
+  retrieved: RetrievedContext = { memories: [], knowledge: [] },
+): ChatMessage[] {
   const usable = history
     .filter((m) => m.content.length > 0 && (m.role === 'user' ? m.status === 'complete' : m.status === 'complete'))
     .slice(-MAX_CONTEXT_MESSAGES);
@@ -81,8 +93,31 @@ export function buildContext(agent: AgentRecord, history: MessageRecord[], newCo
     chars -= usable[0]!.content.length;
     usable.shift();
   }
+  // One merged system message: some providers (Gemini via LangChain)
+  // reject multiple system messages, verified live in Phase 3.
+  const systemParts: string[] = [];
+  if (agent.instructions.trim()) systemParts.push(agent.instructions.trim());
+  if (retrieved.memories.length > 0) {
+    let block = 'Long-term memory about this user (use only when relevant):\n';
+    for (const memory of retrieved.memories) {
+      if (block.length + memory.length + 3 > MAX_MEMORY_CONTEXT_CHARS) break;
+      block += `- ${memory}\n`;
+    }
+    systemParts.push(block.trim());
+  }
+  if (retrieved.knowledge.length > 0) {
+    let block = 'Knowledge base excerpts. Answer from these excerpts when they are relevant, '
+      + 'cite the source filename, and never invent facts that are not in the excerpts. '
+      + 'If the excerpts do not answer the question, say so plainly.\n';
+    for (const excerpt of retrieved.knowledge) {
+      const piece = `\n[${excerpt.filename} #${excerpt.chunkIndex}]\n${excerpt.content}\n`;
+      if (block.length + piece.length > MAX_KNOWLEDGE_CONTEXT_CHARS) break;
+      block += piece;
+    }
+    systemParts.push(block.trim());
+  }
   const messages: ChatMessage[] = [];
-  if (agent.instructions.trim()) messages.push({ role: 'system', content: agent.instructions });
+  if (systemParts.length > 0) messages.push({ role: 'system', content: systemParts.join('\n\n') });
   for (const m of usable) messages.push({ role: m.role, content: m.content });
   messages.push({ role: 'user', content: newContent });
   return messages;
@@ -104,6 +139,11 @@ export interface RunResult { userMessage: Message; assistantMessage: Message }
  * (streaming when onToken is given), and always persists the assistant
  * reply as complete / incomplete (client cancel) / failed (provider error).
  */
+export interface RuntimeContextServices {
+  memory: MemoryService;
+  knowledge: KnowledgeService;
+}
+
 export class AgentRuntime {
   constructor(
     private readonly agents: AgentRepository,
@@ -111,6 +151,9 @@ export class AgentRuntime {
     private readonly messages: MessageRepository,
     private readonly providerFactory: ProviderFactory,
     private readonly timeoutMs: number,
+    /** Phase 3: long-term memory + RAG retrieval. Optional so Phase 2
+     *  behaviour is unchanged when not wired. */
+    private readonly contextServices?: RuntimeContextServices,
   ) {}
 
   async prepare(organizationId: string, conversationId: string, userId: string): Promise<PreparedRun> {
@@ -153,7 +196,36 @@ export class AgentRuntime {
       provider: agent.provider, model: agent.model,
     });
 
-    const context = buildContext(agent, history, content);
+    // Phase 3 context assembly: conversation history (short-term) +
+    // long-term memory recall + knowledge search, each honestly warned
+    // about on failure instead of silently pretending.
+    const contextWarnings: string[] = [];
+    let sources: MessageRecord['sources'];
+    const retrieved: RetrievedContext = { memories: [], knowledge: [] };
+    if (this.contextServices) {
+      const userId = conversation.ownerId;
+      const [memoryOutcome, knowledgeOutcome] = await Promise.all([
+        agent.memoryEnabled
+          ? this.contextServices.memory.recall(organizationId, agent.id, userId, content)
+            .catch(() => ({ items: [], warnings: ['Memory recall failed for this run.'] }))
+          : Promise.resolve({ items: [], warnings: [] as string[] }),
+        agent.knowledgeBaseIds.length > 0
+          ? this.contextServices.knowledge.search(organizationId, agent.knowledgeBaseIds, content)
+            .catch(() => ({ items: [], warnings: ['Knowledge search failed for this run.'] }))
+          : Promise.resolve({ items: [], warnings: [] as string[] }),
+      ]);
+      retrieved.memories = memoryOutcome.items.map((m) => m.content);
+      retrieved.knowledge = knowledgeOutcome.items.map(({ chunk }) => ({
+        filename: chunk.filename, chunkIndex: chunk.chunkIndex, content: chunk.content,
+      }));
+      if (knowledgeOutcome.items.length > 0) sources = hitsToSources(knowledgeOutcome.items);
+      contextWarnings.push(...memoryOutcome.warnings, ...knowledgeOutcome.warnings);
+      if (agent.knowledgeBaseIds.length > 0 && knowledgeOutcome.items.length === 0
+        && knowledgeOutcome.warnings.length === 0) {
+        contextWarnings.push('No relevant knowledge base excerpts were found for this question.');
+      }
+    }
+    const context = buildContext(agent, history, content, retrieved);
     const chatOptions = {
       temperature: agent.temperature, maxTokens: agent.maxOutputTokens,
       signal: options.signal, timeoutMs: this.timeoutMs,
@@ -174,7 +246,15 @@ export class AgentRuntime {
       }
       const saved = await this.messages.update(organizationId, assistantRecord.id, {
         content: partial, status: 'complete', provider: agent.provider, model: agent.model, usage,
+        sources, contextWarnings: contextWarnings.length ? contextWarnings : undefined,
       });
+      // Long-term memory extraction from the user message (documented
+      // heuristics, secret-filtered); never breaks a completed run.
+      if (this.contextServices && agent.memoryEnabled) {
+        await this.contextServices.memory
+          .extractAndStore(organizationId, agent.id, conversation.ownerId, content)
+          .catch(() => 0);
+      }
       await this.conversations.touch(organizationId, conversation.id);
       return {
         userMessage: toMessageSummary(userRecord),
@@ -184,7 +264,8 @@ export class AgentRuntime {
       const aborted = options.signal?.aborted || (err instanceof Error && err.name === 'AbortError');
       if (aborted) {
         const saved = await this.messages.update(organizationId, assistantRecord.id, {
-          content: partial, status: 'incomplete',
+          content: partial, status: 'incomplete', sources,
+          contextWarnings: contextWarnings.length ? contextWarnings : undefined,
         }).catch(() => null);
         await this.conversations.touch(organizationId, conversation.id).catch(() => undefined);
         throw new RunAbortedError(

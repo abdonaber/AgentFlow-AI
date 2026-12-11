@@ -4,9 +4,9 @@ import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
 import { Input, Label, Select, Textarea } from './ui/input';
-import { listProviders } from '../lib/api';
+import { listKnowledgeBases, listProviders } from '../lib/api';
 import { errorMessage, providerLabel } from '../lib/format';
-import type { Agent, AgentInput, AgentStatus, ProviderInfo, ProviderName } from '../lib/types';
+import type { Agent, AgentInput, AgentStatus, KnowledgeBase, ProviderInfo, ProviderName } from '../lib/types';
 
 interface AgentFormProps {
   /** Existing agent when editing; undefined when creating. */
@@ -44,6 +44,9 @@ export function AgentForm({ agent, onSubmit, onCancel }: AgentFormProps) {
   const [temperature, setTemperature] = useState(String(agent?.temperature ?? 0.7));
   const [maxOutputTokens, setMaxOutputTokens] = useState(String(agent?.maxOutputTokens ?? 1024));
   const [status, setStatus] = useState<AgentStatus>(agent?.status ?? 'active');
+  const [memoryEnabled, setMemoryEnabled] = useState(agent?.memoryEnabled ?? true);
+  const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBase[]>([]);
+  const [knowledgeBaseIds, setKnowledgeBaseIds] = useState<string[]>(agent?.knowledgeBaseIds ?? []);
 
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [formError, setFormError] = useState<string | null>(null);
@@ -68,6 +71,9 @@ export function AgentForm({ agent, onSubmit, onCancel }: AgentFormProps) {
       .catch((cause: unknown) => {
         if (!cancelled) setProvidersError(errorMessage(cause, 'Could not load providers.'));
       });
+    listKnowledgeBases()
+      .then((result) => { if (!cancelled) setKnowledgeBases(result.items); })
+      .catch(() => { /* KB linking is optional; the Knowledge page surfaces errors. */ });
     return () => {
       cancelled = true;
     };
@@ -123,6 +129,8 @@ export function AgentForm({ agent, onSubmit, onCancel }: AgentFormProps) {
       temperature: temperatureValue,
       maxOutputTokens: tokensValue,
       status,
+      memoryEnabled,
+      knowledgeBaseIds,
     };
   };
 
@@ -318,6 +326,44 @@ export function AgentForm({ agent, onSubmit, onCancel }: AgentFormProps) {
               <p className="text-xs text-muted-foreground">
                 Disabled agents cannot start or continue conversations.
               </p>
+            </div>
+          </div>
+
+          <div className="space-y-3 rounded-md border px-3 py-3">
+            <label className="flex items-start gap-2.5 text-sm">
+              <input
+                type="checkbox"
+                className="mt-0.5 size-4"
+                checked={memoryEnabled}
+                onChange={(e) => setMemoryEnabled(e.target.checked)}
+              />
+              <span>
+                <span className="font-medium">Long-term memory</span>
+                <span className="block text-xs text-muted-foreground">
+                  Recall relevant facts about the user across conversations and store explicit new ones.
+                </span>
+              </span>
+            </label>
+            <div className="space-y-1.5">
+              <p className="text-sm font-medium">Knowledge bases (RAG)</p>
+              {knowledgeBases.length === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  No knowledge bases yet — create one in the Knowledge section, then link it here.
+                </p>
+              ) : (
+                knowledgeBases.map((kb) => (
+                  <label key={kb.id} className="flex items-center gap-2.5 text-sm">
+                    <input
+                      type="checkbox"
+                      className="size-4"
+                      checked={knowledgeBaseIds.includes(kb.id)}
+                      onChange={(e) => setKnowledgeBaseIds((current) =>
+                        e.target.checked ? [...current, kb.id] : current.filter((id) => id !== kb.id))}
+                    />
+                    <span>{kb.name} <span className="text-xs text-muted-foreground">({kb.documentCount} documents)</span></span>
+                  </label>
+                ))
+              )}
             </div>
           </div>
 
