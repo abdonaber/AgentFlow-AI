@@ -4,6 +4,7 @@ import { validateWorkflowDefinition, type WorkflowDefinition } from '@agentflow/
 import { createApp } from '../app.js';
 import type { ToolDependencies } from '../tools/registry.js';
 import {
+  InMemoryCheckpointStorage,
   makeDeps, makeFakeEmbedder, makeFakeProviderFactory, testConfig,
   type FakeProviderBehavior,
 } from './helpers.js';
@@ -83,13 +84,16 @@ async function waitExecution(
   app: App, headers: Headers, executionId: string,
   statuses: string[] = ['completed', 'failed', 'cancelled', 'waiting_approval'],
 ) {
+  let lastStatus = 'unknown';
   for (let i = 0; i < 100; i += 1) {
     const res = await request(app).get(`/api/v1/workflow-executions/${executionId}`)
       .set(headers).expect(200);
-    if (statuses.includes(res.body.data.status)) return res.body.data;
+    lastStatus = res.body.data.status;
+    if (statuses.includes(lastStatus)) return res.body.data;
     await new Promise((r) => setTimeout(r, 25));
   }
-  throw new Error('execution did not reach expected status');
+  throw new Error(
+    `execution did not reach expected status (wanted ${statuses.join('|')}, last ${lastStatus})`);
 }
 
 /* ------------------------------------------------------------- validation */
@@ -375,6 +379,31 @@ describe('human approval and checkpoint resume', () => {
       .set(headers).send({ decision: 'reject' }).expect(202);
     const rejected = await waitExecution(app, headers, second.id, ['failed']);
     expect(rejected.error).toContain('rejected');
+  });
+
+  it('latest checkpoint wins when checkpoints share a millisecond timestamp', async () => {
+    // Regression: ordering by createdAt (ms granularity) ties for
+    // checkpoints written in the same millisecond, and a stable sort
+    // then returns the oldest — resume reloads a pre-interrupt
+    // checkpoint, re-interrupts, and never completes (CI flake).
+    // Checkpoint ids are time-ordered (uuid6) and must be the key.
+    const storage = new InMemoryCheckpointStorage();
+    const record = (checkpointId: string) => ({
+      threadId: 'exec-1', checkpointNs: '', checkpointId,
+      checkpointType: 'json', checkpointData: '', metadataType: 'json',
+      metadataData: '', createdAt: '2026-01-01T00:00:00.000Z',
+    });
+    const ids = [
+      '1f1f5a02-2444-6cf0-ffff-3eb749da89a7',
+      '1f1f5a02-245f-6aa0-8000-1c0d8aa0c8c3',
+      '1f1f5a02-2475-6a30-8001-0bde90a8de94',
+    ];
+    for (const id of ids) await storage.put(record(id));
+    expect((await storage.get('exec-1', ''))?.checkpointId).toBe(ids[2]);
+    expect((await storage.list('exec-1', '', 10)).map((r) => r.checkpointId))
+      .toEqual([ids[2], ids[1], ids[0]]);
+    expect((await storage.list('exec-1', '', 10, ids[2])).map((r) => r.checkpointId))
+      .toEqual([ids[1], ids[0]]);
   });
 
   it('resumes after a simulated service restart from persisted checkpoints', async () => {

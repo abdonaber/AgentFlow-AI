@@ -964,8 +964,12 @@ export class MongooseCheckpointStorage implements CheckpointStorage {
   async get(threadId: string, checkpointNs: string, checkpointId?: string) {
     const filter: Record<string, unknown> = { threadId, checkpointNs };
     if (checkpointId) filter.checkpointId = checkpointId;
+    // Checkpoint ids are time-ordered (uuid6) and are the ordering key:
+    // checkpointCreatedAt has only millisecond granularity, so same-ms
+    // checkpoints would tie and resume could reload a pre-interrupt
+    // checkpoint and re-interrupt instead of completing.
     const row = await WorkflowCheckpointModel.findOne(filter)
-      .sort({ checkpointCreatedAt: -1, _id: -1 }).lean();
+      .sort({ checkpointId: -1 }).lean();
     return row ? this.toStored(row as WorkflowCheckpointDoc) : null;
   }
   async put(record: StoredCheckpoint) {
@@ -988,13 +992,10 @@ export class MongooseCheckpointStorage implements CheckpointStorage {
   async list(threadId: string, checkpointNs: string, limit: number, beforeCheckpointId?: string) {
     const filter: Record<string, unknown> = { threadId, checkpointNs };
     if (beforeCheckpointId) {
-      const before = await WorkflowCheckpointModel.findOne({
-        threadId, checkpointNs, checkpointId: beforeCheckpointId,
-      }).lean();
-      if (before) filter.checkpointCreatedAt = { $lt: before.checkpointCreatedAt };
+      filter.checkpointId = { $lt: beforeCheckpointId };
     }
     const rows = await WorkflowCheckpointModel.find(filter)
-      .sort({ checkpointCreatedAt: -1, _id: -1 }).limit(limit).lean();
+      .sort({ checkpointId: -1 }).limit(limit).lean();
     return rows.map((r) => this.toStored(r as WorkflowCheckpointDoc));
   }
   async putWrites(writes: StoredCheckpointWrite[]) {

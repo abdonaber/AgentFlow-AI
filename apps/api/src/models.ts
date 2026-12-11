@@ -366,9 +366,11 @@ const workflowCheckpointSchema = new Schema<WorkflowCheckpointDoc>({
   metadataData: { type: String, required: true },
   checkpointCreatedAt: { type: String, required: true },
 }, { timestamps: true });
+// The unique index also serves latest-checkpoint lookup: checkpoint ids
+// are time-ordered (uuid6), so sorting checkpointId descending within a
+// thread/namespace (reverse index scan) yields the newest checkpoint.
 workflowCheckpointSchema.index(
   { threadId: 1, checkpointNs: 1, checkpointId: 1 }, { unique: true });
-workflowCheckpointSchema.index({ threadId: 1, checkpointNs: 1, checkpointCreatedAt: -1 });
 
 const workflowCheckpointWriteSchema = new Schema<WorkflowCheckpointWriteDoc>({
   threadId: { type: String, required: true },

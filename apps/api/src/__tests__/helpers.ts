@@ -665,12 +665,16 @@ export class InMemoryCheckpointStorage implements CheckpointStorage {
     this.checkpoints.set(this.key(record.threadId, record.checkpointNs, record.checkpointId), { ...record });
   }
   async list(threadId: string, checkpointNs: string, limit: number, beforeCheckpointId?: string) {
+    // Checkpoint ids are time-ordered (uuid6): they are the ordering key.
+    // createdAt has only millisecond granularity, so checkpoints written
+    // in the same millisecond tie — and a stable sort then returns the
+    // OLDEST first, making resume reload a pre-interrupt checkpoint and
+    // re-interrupt forever instead of completing.
     let rows = [...this.checkpoints.values()]
       .filter((r) => r.threadId === threadId && r.checkpointNs === checkpointNs)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      .sort((a, b) => b.checkpointId.localeCompare(a.checkpointId));
     if (beforeCheckpointId) {
-      const before = rows.find((r) => r.checkpointId === beforeCheckpointId);
-      if (before) rows = rows.filter((r) => r.createdAt < before.createdAt);
+      rows = rows.filter((r) => r.checkpointId < beforeCheckpointId);
     }
     return rows.slice(0, limit);
   }
