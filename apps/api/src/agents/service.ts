@@ -20,6 +20,7 @@ export function toAgentSummary(a: AgentRecord): Agent {
     model: a.model, temperature: a.temperature, maxOutputTokens: a.maxOutputTokens,
     status: a.status, metadata: a.metadata,
     memoryEnabled: a.memoryEnabled ?? true, knowledgeBaseIds: a.knowledgeBaseIds ?? [],
+    toolNames: a.toolNames ?? ['calculator', 'date_time', 'knowledge_search', 'memory_search'],
     createdAt: a.createdAt.toISOString(), updatedAt: a.updatedAt.toISOString(),
   };
 }
@@ -38,6 +39,7 @@ export function toMessageSummary(m: MessageRecord): Message {
     ...(m.usage ? { usage: m.usage } : {}),
     ...(m.sources?.length ? { sources: m.sources } : {}),
     ...(m.contextWarnings?.length ? { contextWarnings: m.contextWarnings } : {}),
+    ...(m.toolCalls?.length ? { toolCalls: m.toolCalls } : {}),
     createdAt: m.createdAt.toISOString(),
   };
 }
@@ -73,6 +75,9 @@ export class AgentService {
     private readonly hooks?: {
       assertKnowledgeBasesExist?: (organizationId: string, ids: string[]) => Promise<void>;
       deleteMemoriesByAgent?: (organizationId: string, agentId: string) => Promise<number>;
+      /** Phase 4: validate + dedupe tool names against the registry. */
+      assertToolNamesValid?: (toolNames: string[]) => string[];
+      deleteApprovalsByAgent?: (organizationId: string, agentId: string) => Promise<number>;
     },
   ) {}
 
@@ -82,7 +87,10 @@ export class AgentService {
     if (input.knowledgeBaseIds.length > 0) {
       await this.hooks?.assertKnowledgeBasesExist?.(organizationId, input.knowledgeBaseIds);
     }
-    const record = await this.agents.create({ organizationId, ownerId, ...input });
+    const toolNames = this.hooks?.assertToolNamesValid
+      ? this.hooks.assertToolNamesValid(input.toolNames)
+      : input.toolNames;
+    const record = await this.agents.create({ organizationId, ownerId, ...input, toolNames });
     return toAgentSummary(record);
   }
 
@@ -116,7 +124,10 @@ export class AgentService {
     if (input.knowledgeBaseIds && input.knowledgeBaseIds.length > 0) {
       await this.hooks?.assertKnowledgeBasesExist?.(organizationId, input.knowledgeBaseIds);
     }
-    const updated = await this.agents.update(organizationId, id, input);
+    const patch = input.toolNames && this.hooks?.assertToolNamesValid
+      ? { ...input, toolNames: this.hooks.assertToolNamesValid(input.toolNames) }
+      : input;
+    const updated = await this.agents.update(organizationId, id, patch);
     if (!updated) throw ApiError.notFound('Agent not found');
     return toAgentSummary(updated);
   }
@@ -128,6 +139,7 @@ export class AgentService {
     await this.messages.deleteByAgent(organizationId, id);
     await this.conversations.deleteByAgent(organizationId, id);
     await this.hooks?.deleteMemoriesByAgent?.(organizationId, id);
+    await this.hooks?.deleteApprovalsByAgent?.(organizationId, id);
     await this.agents.delete(organizationId, id);
   }
 }

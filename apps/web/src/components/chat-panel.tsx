@@ -7,9 +7,11 @@ import {
   MessageSquare,
   Plus,
   Send,
+  ShieldAlert,
   Square,
   Trash2,
   User,
+  Wrench,
 } from 'lucide-react';
 import { ConfirmDialog } from './confirm-dialog';
 import { Badge } from './ui/badge';
@@ -19,6 +21,7 @@ import { Textarea } from './ui/input';
 import {
   ApiError,
   createConversation,
+  decideToolApproval,
   deleteConversation,
   getConversation,
   listConversations,
@@ -26,7 +29,14 @@ import {
 } from '../lib/api';
 import { errorMessage, formatDateTime, formatUsage, providerLabel } from '../lib/format';
 import { cn } from '../lib/utils';
-import type { Agent, Conversation, Message } from '../lib/types';
+import type {
+  Agent,
+  Conversation,
+  Message,
+  StreamDone,
+  ToolApprovalInfo,
+  ToolCallRecord,
+} from '../lib/types';
 
 interface ChatPanelProps {
   agent: Agent;
@@ -62,6 +72,10 @@ export function ChatPanel({ agent, providerConfigured }: ChatPanelProps) {
   const [messagesError, setMessagesError] = useState<string | null>(null);
 
   const [draft, setDraft] = useState('');
+  /** Sensitive tool call paused for the user's decision, if any. */
+  const [pendingApproval, setPendingApproval] = useState<ToolApprovalInfo | null>(null);
+  const [approvalBusy, setApprovalBusy] = useState(false);
+  const [approvalError, setApprovalError] = useState<string | null>(null);
   const [streamState, setStreamState] = useState<StreamState>('idle');
   const [streamError, setStreamError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -79,7 +93,12 @@ export function ChatPanel({ agent, providerConfigured }: ChatPanelProps) {
 
   const agentDisabled = agent.status === 'disabled';
   const providerBlocked = providerConfigured === false;
-  const canSend = Boolean(activeId) && streamState !== 'streaming' && !agentDisabled && !providerBlocked;
+  const canSend =
+    Boolean(activeId) &&
+    streamState !== 'streaming' &&
+    !pendingApproval &&
+    !agentDisabled &&
+    !providerBlocked;
 
   /* ---------------------------------------------------------- conversations */
 
@@ -114,6 +133,8 @@ export function ChatPanel({ agent, providerConfigured }: ChatPanelProps) {
     setMessagesError(null);
     setStreamError(null);
     setNotice(null);
+    setPendingApproval(null);
+    setApprovalError(null);
     try {
       const detail = await getConversation(conversationId);
       if (activeIdRef.current !== conversationId) return;
@@ -137,6 +158,8 @@ export function ChatPanel({ agent, providerConfigured }: ChatPanelProps) {
       setMessagesState('ready');
       setMobileView('thread');
       setNotice(null);
+      setPendingApproval(null);
+      setApprovalError(null);
     } catch (cause) {
       setStreamError(errorMessage(cause, 'Could not start a conversation.'));
     } finally {
@@ -157,6 +180,8 @@ export function ChatPanel({ agent, providerConfigured }: ChatPanelProps) {
         setMessages([]);
         setMessagesState('idle');
         setMobileView('list');
+        setPendingApproval(null);
+        setApprovalError(null);
       }
       setDeleteTarget(null);
       setNotice('Conversation deleted.');
@@ -175,7 +200,53 @@ export function ChatPanel({ agent, providerConfigured }: ChatPanelProps) {
   useEffect(() => {
     const element = scrollRef.current;
     if (element) element.scrollTop = element.scrollHeight;
-  }, [messages]);
+  }, [messages, pendingApproval]);
+
+  /** Swap the optimistic/persisted pair for the server's record. */
+  const applyResult = useCallback((result: StreamDone, replaceIds?: [string, string]) => {
+    setMessages((current) => {
+      let sawUser = false;
+      let sawAssistant = false;
+      const next = current.map((message) => {
+        if (message.id === result.userMessage.id || message.id === replaceIds?.[0]) {
+          sawUser = true;
+          return result.userMessage;
+        }
+        if (message.id === result.assistantMessage.id || message.id === replaceIds?.[1]) {
+          sawAssistant = true;
+          return result.assistantMessage;
+        }
+        return message;
+      });
+      if (!sawUser) next.push(result.userMessage);
+      if (!sawAssistant) next.push(result.assistantMessage);
+      return next;
+    });
+    // A chained sensitive call replaces the card with the next decision.
+    setPendingApproval(result.approval ?? null);
+    setApprovalError(null);
+  }, []);
+
+  const decideApproval = async (decision: 'approve' | 'reject') => {
+    if (!pendingApproval || !activeId || approvalBusy) return;
+    const conversationId = activeId;
+    setApprovalBusy(true);
+    setApprovalError(null);
+    try {
+      const result = await decideToolApproval(conversationId, pendingApproval.id, decision);
+      if (activeIdRef.current !== conversationId) return;
+      applyResult(result);
+      void loadConversations(1, false);
+    } catch (cause) {
+      if (activeIdRef.current !== conversationId) return;
+      // Keep the card so the user can retry the decision.
+      setApprovalError(
+        errorMessage(cause, 'Could not record your decision. Please try again.'),
+      );
+    } finally {
+      setApprovalBusy(false);
+    }
+  };
 
   const stopStreaming = () => {
     abortRef.current?.abort();
@@ -211,6 +282,7 @@ export function ChatPanel({ agent, providerConfigured }: ChatPanelProps) {
       status: 'incomplete',
       provider: agent.provider,
       model: agent.model,
+      toolCalls: [],
       createdAt: new Date().toISOString(),
     };
     setMessages((current) => [...current, tempUser, tempAssistant]);
@@ -230,15 +302,28 @@ export function ChatPanel({ agent, providerConfigured }: ChatPanelProps) {
             ),
           );
         },
+        onToolCall: (toolCall) => {
+          if (activeIdRef.current !== conversationId) return;
+          setMessages((current) =>
+            current.map((message) => {
+              if (message.id !== tempAssistant.id) return message;
+              const existing = message.toolCalls ?? [];
+              const index = existing.findIndex((entry) => entry.id === toolCall.id);
+              return {
+                ...message,
+                toolCalls:
+                  index === -1
+                    ? [...existing, toolCall]
+                    : existing.map((entry, i) => (i === index ? toolCall : entry)),
+              };
+            }),
+          );
+        },
       });
       if (activeIdRef.current === conversationId) {
-        setMessages((current) =>
-          current.map((message) => {
-            if (message.id === tempUser.id) return done.userMessage;
-            if (message.id === tempAssistant.id) return done.assistantMessage;
-            return message;
-          }),
-        );
+        // Covers both `done` and `approval_required`: the latter also sets
+        // the pending-approval card below the thread.
+        applyResult(done, [tempUser.id, tempAssistant.id]);
       }
       // Refresh titles/order: the server may have titled the conversation
       // from the first message.
@@ -491,6 +576,61 @@ export function ChatPanel({ agent, providerConfigured }: ChatPanelProps) {
               </ol>
             </div>
 
+            {pendingApproval && (
+              <div
+                role="group"
+                aria-label="Tool approval required"
+                className="mx-4 mb-3 space-y-3 rounded-md border border-warning/50 bg-warning/10 px-4 py-3"
+              >
+                <p className="flex items-start gap-2 text-sm font-semibold text-warning">
+                  <ShieldAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
+                  Approval required — the agent wants to run a sensitive tool
+                </p>
+                <div className="space-y-1 text-sm">
+                  <p>
+                    Tool:{' '}
+                    <code className="rounded bg-background/70 px-1.5 py-0.5 text-xs font-semibold">
+                      {pendingApproval.toolName}
+                    </code>
+                  </p>
+                  <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Arguments
+                  </p>
+                  <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-md bg-background/70 px-3 py-2 text-xs">
+                    {JSON.stringify(pendingApproval.args, null, 2)}
+                  </pre>
+                  <p className="text-xs text-muted-foreground">
+                    This request expires {formatDateTime(pendingApproval.expiresAt)}. Nothing runs
+                    until you approve it.
+                  </p>
+                </div>
+                {approvalError && (
+                  <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+                    {approvalError}
+                  </p>
+                )}
+                <div className="flex flex-col gap-2 sm:flex-row sm:justify-end">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={approvalBusy}
+                    onClick={() => void decideApproval('reject')}
+                  >
+                    {approvalBusy && <Loader2 className="animate-spin" aria-hidden />}
+                    Reject
+                  </Button>
+                  <Button
+                    type="button"
+                    disabled={approvalBusy}
+                    onClick={() => void decideApproval('approve')}
+                  >
+                    {approvalBusy && <Loader2 className="animate-spin" aria-hidden />}
+                    Approve
+                  </Button>
+                </div>
+              </div>
+            )}
+
             {streamError && (
               <p role="alert" className="mx-4 mb-3 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
                 {streamError}
@@ -510,7 +650,9 @@ export function ChatPanel({ agent, providerConfigured }: ChatPanelProps) {
                   placeholder={
                     !activeId
                       ? 'Select or start a conversation first'
-                      : agentDisabled
+                      : pendingApproval
+                        ? 'Approve or reject the tool call above to continue'
+                        : agentDisabled
                         ? 'This agent is disabled'
                         : providerBlocked
                           ? 'Provider not configured on the server'
@@ -552,9 +694,67 @@ export function ChatPanel({ agent, providerConfigured }: ChatPanelProps) {
   );
 }
 
+const TOOL_CALL_STATUS: Record<
+  ToolCallRecord['status'],
+  { label: string; variant: 'success' | 'destructive' | 'warning' | 'secondary' }
+> = {
+  completed: { label: 'Completed', variant: 'success' },
+  failed: { label: 'Failed', variant: 'destructive' },
+  awaiting_approval: { label: 'Awaiting approval', variant: 'warning' },
+  denied: { label: 'Denied', variant: 'secondary' },
+};
+
+function formatDuration(durationMs: number): string {
+  return durationMs < 1000 ? `${durationMs} ms` : `${(durationMs / 1000).toFixed(1)} s`;
+}
+
+/** Tool-call log inside an assistant bubble: name, outcome, duration, and
+ *  the result summary / error behind a collapsible details element. */
+function ToolCallLog({ toolCalls }: { toolCalls: ToolCallRecord[] }) {
+  return (
+    <ul aria-label="Tool calls" className="mt-2 space-y-1.5">
+      {toolCalls.map((toolCall) => {
+        const status = TOOL_CALL_STATUS[toolCall.status];
+        const detail = toolCall.error ?? toolCall.resultSummary;
+        return (
+          <li
+            key={toolCall.id}
+            className="rounded-md border bg-background/60 px-2.5 py-2 text-start text-xs"
+          >
+            <p className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <Wrench className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+              <code className="font-semibold">{toolCall.name}</code>
+              <Badge variant={status.variant}>{status.label}</Badge>
+              {toolCall.durationMs !== undefined && (
+                <span className="text-muted-foreground">{formatDuration(toolCall.durationMs)}</span>
+              )}
+            </p>
+            {detail && (
+              <details className="mt-1">
+                <summary className="cursor-pointer font-medium text-muted-foreground">
+                  {toolCall.error ? 'Error details' : 'Result'}
+                </summary>
+                <p
+                  className={cn(
+                    'mt-1 whitespace-pre-wrap break-words',
+                    toolCall.error ? 'text-destructive' : 'text-muted-foreground',
+                  )}
+                >
+                  {detail}
+                </p>
+              </details>
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 function MessageBubble({ message, streaming }: { message: Message; streaming: boolean }) {
   const isUser = message.role === 'user';
   const usage = formatUsage(message.usage);
+  const toolCalls = !isUser ? (message.toolCalls ?? []) : [];
   return (
     <li className={cn('flex gap-3', isUser && 'flex-row-reverse')}>
       <span
@@ -583,9 +783,10 @@ function MessageBubble({ message, streaming }: { message: Message; streaming: bo
             <p className="flex items-center gap-2 text-muted-foreground">
               <Loader2 className="size-4 animate-spin" aria-hidden /> Thinking…
             </p>
-          ) : (
+          ) : toolCalls.length > 0 ? null : (
             <p className="italic text-muted-foreground">(empty reply)</p>
           )}
+          {toolCalls.length > 0 && <ToolCallLog toolCalls={toolCalls} />}
           {streaming && message.content && (
             <span className="ms-1 inline-block size-1.5 animate-pulse rounded-full bg-primary align-middle" aria-hidden />
           )}

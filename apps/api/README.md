@@ -87,3 +87,29 @@ and `X-Organization-Id`; membership is always verified against the DB.
   keyword-only with a warning. `VECTOR_SEARCH_INDEX` enables Atlas
   `$vectorSearch` (vector field `embedding`, filter fields
   `organizationId`/`knowledgeBaseId`); otherwise in-app cosine fallback.
+
+### Tool calling (Phase 4)
+
+- `GET /api/v1/tools` — catalog with JSON-Schema inputs, configured flags
+  (never keys) and the organization switch per tool.
+  `PATCH /api/v1/tools/:name` `{enabled}` — org admin only.
+- Agents carry `toolNames` (validated against the registry; new agents
+  default to `calculator`, `date_time`, `knowledge_search`,
+  `memory_search`). A tool is offered to the model only when org-enabled
+  + attached + configured + role-permitted, re-checked at execution.
+- Runtime loop: max 5 model rounds / 10 tool executions per run, per-tool
+  deadline `TOOL_TIMEOUT_MS`, failures returned to the model as results,
+  call log persisted on the assistant message (`toolCalls`), SSE
+  `tool_call` events during streaming, Stop cancels tool execution.
+- Sensitive calls (non-GET `http_request`) pause the run:
+  `approval_required` SSE event / `approval` in the JSON response, then
+  `POST /api/v1/conversations/:id/tool-approvals/:approvalId`
+  `{decision: "approve"|"reject"}` resumes it. Owner-only, single-use,
+  15-minute expiry, policy re-checked on approval.
+- `web_search` needs `TAVILY_API_KEY` or `BRAVE_SEARCH_API_KEY`
+  (`SEARCH_PROVIDER` picks when both exist); unconfigured = excluded,
+  never faked. `http_request` is SSRF-hardened (public-IP-only DNS
+  validation, IP-pinned connect with TLS SNI verification, redirect
+  re-validation, optional `HTTP_TOOL_ALLOWED_HOSTS`, no auth headers from
+  the model). `mongodb_query` is read-only over allow-listed logical
+  collections with bounded filters — no free-form queries.

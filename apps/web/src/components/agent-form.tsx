@@ -4,9 +4,18 @@ import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
 import { Input, Label, Select, Textarea } from './ui/input';
-import { listKnowledgeBases, listProviders } from '../lib/api';
+import { listKnowledgeBases, listProviders, listTools } from '../lib/api';
 import { errorMessage, providerLabel } from '../lib/format';
-import type { Agent, AgentInput, AgentStatus, KnowledgeBase, ProviderInfo, ProviderName } from '../lib/types';
+import {
+  DEFAULT_AGENT_TOOL_NAMES,
+  type Agent,
+  type AgentInput,
+  type AgentStatus,
+  type KnowledgeBase,
+  type ProviderInfo,
+  type ProviderName,
+  type ToolInfo,
+} from '../lib/types';
 
 interface AgentFormProps {
   /** Existing agent when editing; undefined when creating. */
@@ -47,6 +56,13 @@ export function AgentForm({ agent, onSubmit, onCancel }: AgentFormProps) {
   const [memoryEnabled, setMemoryEnabled] = useState(agent?.memoryEnabled ?? true);
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBase[]>([]);
   const [knowledgeBaseIds, setKnowledgeBaseIds] = useState<string[]>(agent?.knowledgeBaseIds ?? []);
+  const [tools, setTools] = useState<ToolInfo[] | null>(null);
+  const [toolsError, setToolsError] = useState<string | null>(null);
+  // A new agent starts with the safe built-in tools; editing keeps the
+  // agent's current selection exactly.
+  const [toolNames, setToolNames] = useState<string[]>(
+    agent?.toolNames ?? [...DEFAULT_AGENT_TOOL_NAMES],
+  );
 
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [formError, setFormError] = useState<string | null>(null);
@@ -74,6 +90,11 @@ export function AgentForm({ agent, onSubmit, onCancel }: AgentFormProps) {
     listKnowledgeBases()
       .then((result) => { if (!cancelled) setKnowledgeBases(result.items); })
       .catch(() => { /* KB linking is optional; the Knowledge page surfaces errors. */ });
+    listTools()
+      .then((result) => { if (!cancelled) setTools(result); })
+      .catch((cause: unknown) => {
+        if (!cancelled) setToolsError(errorMessage(cause, 'Could not load tools.'));
+      });
     return () => {
       cancelled = true;
     };
@@ -131,6 +152,7 @@ export function AgentForm({ agent, onSubmit, onCancel }: AgentFormProps) {
       status,
       memoryEnabled,
       knowledgeBaseIds,
+      toolNames,
     };
   };
 
@@ -365,6 +387,68 @@ export function AgentForm({ agent, onSubmit, onCancel }: AgentFormProps) {
                 ))
               )}
             </div>
+          </div>
+
+          <div className="space-y-2 rounded-md border px-3 py-3">
+            <p className="text-sm font-medium">Tools</p>
+            <p className="text-xs text-muted-foreground">
+              Tools this agent may call while replying. Sensitive tools always ask for your
+              approval in chat before they run.
+            </p>
+            {tools === null && !toolsError && (
+              <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
+                <Loader2 className="size-4 animate-spin" aria-hidden /> Loading tools…
+              </p>
+            )}
+            {toolsError && (
+              <p role="alert" className="text-sm text-destructive">
+                Could not load tools: {toolsError} The current selection is kept as-is.
+              </p>
+            )}
+            {tools !== null && tools.length === 0 && (
+              <p className="text-xs text-muted-foreground">No tools are available yet.</p>
+            )}
+            {(tools ?? []).map((tool) => {
+              const checked = toolNames.includes(tool.name);
+              const unavailableReason = !tool.configured
+                ? tool.configurationHint ?? 'Not configured on the server.'
+                : !tool.orgEnabled
+                  ? 'Disabled for this organization — an owner or admin can enable it in Tools.'
+                  : null;
+              return (
+                <label key={tool.name} className="flex items-start gap-2.5 text-sm">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5 size-4 shrink-0"
+                    checked={checked}
+                    // Unavailable tools cannot be newly selected; one that is
+                    // already selected stays uncheckable so it can be removed.
+                    disabled={unavailableReason !== null && !checked}
+                    onChange={(e) => setToolNames((current) =>
+                      e.target.checked
+                        ? [...current, tool.name]
+                        : current.filter((name) => name !== tool.name))}
+                  />
+                  <span className="min-w-0">
+                    <span className="flex flex-wrap items-center gap-2 font-medium">
+                      {tool.title}
+                      <code className="rounded bg-muted px-1 py-0.5 text-xs font-normal text-muted-foreground">
+                        {tool.name}
+                      </code>
+                      {tool.sensitive && <Badge variant="warning">Sensitive</Badge>}
+                      {tool.defaultEnabledForAgent && <Badge variant="outline">Default</Badge>}
+                    </span>
+                    <span className="block text-xs text-muted-foreground">{tool.description}</span>
+                    {unavailableReason && (
+                      <span className="block text-xs text-warning">
+                        {unavailableReason}
+                        {checked ? ' It is currently selected — uncheck to remove it.' : ''}
+                      </span>
+                    )}
+                  </span>
+                </label>
+              );
+            })}
           </div>
 
           {selectedProvider && !selectedProvider.configured && (

@@ -53,8 +53,8 @@ Provider failures are classified into safe `ProviderError` codes
 (rate_limited/auth/timeout/unavailable/invalid_request) without leaking
 vendor bodies. The LangGraph agent graph (model node + tools node)
 is real and unit-tested with an injected fake model **in tests only**;
-Memory and RAG are implemented in Phase 3 (below); the Tools registry
-remains a documented contract for a later phase.
+Memory and RAG are implemented in Phase 3 and real tool calling in
+Phase 4 (both below).
 
 ### Agents & runtime (Phase 2)
 
@@ -107,6 +107,53 @@ persists its `sources` (file, chunk, score, snippet). No relevant excerpts
 is reported plainly instead of fabricating an answer from the files.
 Without an embedding key, ingestion is refused with
 `EMBEDDING_NOT_CONFIGURED` rather than storing fake vectors.
+
+
+### Tool calling (Phase 4)
+
+Agents can call real tools during a run. A central registry
+(`apps/api/src/tools`) defines each tool with Zod-validated inputs, a
+JSON-Schema description for the model, permission metadata and a hard
+execution deadline (`TOOL_TIMEOUT_MS`). A tool reaches a model only when
+it is enabled organization-wide (admin-controlled, persisted), attached
+to the agent (`toolNames`), configured on the server, and permitted for
+the caller's role — and policy is re-checked at execution time, because
+model output is untrusted. The runtime loop is bounded (5 model rounds,
+10 tool executions per run; the final round offers no tools so the model
+must answer), tool failures are returned to the model as results, every
+call is persisted on the assistant message (name, redacted args, status,
+result summary/error, duration), and SSE streams `tool_call` events
+alongside `token`/`done`/`error`. Stop cancels generation and in-flight
+tool execution.
+
+Tools: `calculator` (safe expression parser, no eval), `date_time`
+(IANA timezones), `knowledge_search` (Phase 3 RAG, cited sources),
+`memory_search` (Phase 3 memory) — these four are the default for new
+agents — plus opt-in `web_search` (Tavily or Brave; shown as not
+configured without `TAVILY_API_KEY`/`BRAVE_SEARCH_API_KEY`, never fakes
+results), `http_request`, and `mongodb_query` (read-only, allow-listed
+logical collections — agents / knowledge_bases / own memories — with
+bounded filter fields; no free-form queries, operator keys rejected).
+
+HTTP tool security: http/https only, no URL credentials, standard ports
+only, optional `HTTP_TOOL_ALLOWED_HOSTS` allow-list, DNS resolution with
+every address required to be public unicast (private/loopback/link-local
+incl. cloud metadata/CGNAT/reserved blocked for IPv4 and IPv6 incl.
+mapped forms), TCP connected to the validated IP with Host/TLS SNI and
+certificate verification against the hostname (DNS-rebinding resistant),
+redirects re-validated per hop (max 3), response size capped, and the
+model may only set `accept`/`content-type` headers (no Authorization or
+Cookie). Non-GET requests are sensitive: the run pauses, an
+`approval_required` SSE event carries the exact call, and only the
+conversation owner can approve/reject (single-use, 15-minute expiry,
+policy re-checked on approval) before execution resumes. There is no
+shell or arbitrary code execution tool.
+
+Provider support: all supported Claude/OpenAI/Gemini models advertise
+tools through LangChain `bindTools` with a unified JSON-Schema shape;
+per-agent temperature/max-output-tokens are applied via the provider
+constructor (LangChain v1 ignores per-call binds for those fields).
+Live tool-calling verification so far is Gemini only — see below.
 
 ## Local development
 
@@ -185,6 +232,22 @@ bug: multiple system messages are rejected by Gemini via LangChain, so
 instructions + memory + knowledge now merge into one system message
 (regression-tested).
 
+Phase 4 live verification (2026-12-11, same secure-storage Gemini key,
+through the real app and runtime, `gemini-2.5-flash`): the model called
+four tools in one run — `calculator` (123 * 456 = 56088), `date_time`
+(Asia/Dubai), `knowledge_search` (retrieved the 48-hour support window
+from `live-policy.txt`, source persisted), and `memory_search` (recalled
+the stored favorite city) — then summarized all four results correctly.
+A sensitive `http_request` POST paused the run with `approval_required`,
+was approved through the API, and execution resumed. In this sandbox
+every public hostname resolves to a benchmarking-range address
+(198.18.0.0/15), so the SSRF guard correctly blocked the actual HTTP
+egress both for GET and for the approved POST; a successful external
+HTTP response therefore remains unverified live here, while the blocking
+behaviour itself was exercised for real. Web search was not live-tested
+(no Tavily/Brave key), and Claude/OpenAI tool calling is implemented via
+the same LangChain path but not live-verified.
+
 Transparency limits: that local live run had no MongoDB/Redis/Docker
 available, so the app ran on in-memory repositories; real MongoDB and
 Redis were therefore not exercised in that run. The Docker Compose CI
@@ -239,16 +302,26 @@ isolation, semantic/keyword recall, extraction heuristics, secret refusal,
 per-agent toggle, console UI) and full RAG (knowledge bases, PDF/TXT/DOCX
 ingestion with magic-byte validation, chunking, real embeddings, Atlas
 $vectorSearch with documented cosine fallback, cited sources in answers,
-honest processing states and reprocessing). 144 tests pass locally
-(vitest, 14 files). Automated tests use TEST ONLY fakes for the LLM and
+honest processing states and reprocessing). Automated tests use TEST ONLY fakes for the LLM and
 embedder; live Gemini verification (chat, embeddings, RAG answer with
 source, memory recall across conversations) was done separately with a
 real API key — see "Live verification status" above.
 
+Done (Phase 4): central tools registry with Zod schemas and org/agent
+policy, seven real tools (web search, SSRF-hardened HTTP with user
+approval for non-GET, calculator, date/time, read-only allow-listed
+database query, knowledge search, memory search), bounded runtime tool
+loop with persisted call log and SSE tool events, and the console UI
+(Tools page, per-agent tool attachment, in-chat call log and approvals).
+191 tests pass locally (vitest, 17 files).
+Automated tests use TEST ONLY fakes with scripted tool calls; live
+Gemini tool calling was verified separately — see "Live verification
+status" above.
+
 Next phases: live verification of the remaining providers (Claude,
 OpenAI) with real keys, Atlas Vector Search against a real Atlas cluster,
-real tool calling, workflow builder/execution, invitations and billing,
-Arabic localization.
+workflow builder/execution (Phase 5), invitations and billing, Arabic
+localization.
 
 ## Security notes
 

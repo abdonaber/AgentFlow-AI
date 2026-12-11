@@ -10,6 +10,7 @@ import {
   mockFetch,
   providersPayload,
   seedSession,
+  toolsPayload,
 } from './test-utils';
 import type { Agent } from './lib/types';
 
@@ -134,6 +135,12 @@ describe('Agent create/edit/delete', () => {
     const created = makeAgent({ id: 'agent-new', name: 'Onboarding guide' });
     const { calls } = mockFetch((call) => {
       if (call.url === '/api/v1/providers') return jsonResponse(providersPayload());
+      if (call.url === '/api/v1/tools') return jsonResponse(toolsPayload());
+      if (call.url.startsWith('/api/v1/knowledge-bases')) {
+        return jsonResponse({
+          data: { items: [], pagination: { page: 1, limit: 50, total: 0, totalPages: 1 } },
+        });
+      }
       if (call.method === 'POST' && call.url === '/api/v1/agents') {
         return jsonResponse({ data: created }, 201);
       }
@@ -158,6 +165,23 @@ describe('Agent create/edit/delete', () => {
     const modelSelect = screen.getByLabelText('Model') as HTMLSelectElement;
     expect(modelSelect.value).toBe('claude-sonnet-4-5');
     expect(screen.getByRole('option', { name: /claude-haiku-4-5/ })).toBeTruthy();
+
+    // Tools: the four safe built-ins are pre-selected for a new agent;
+    // unconfigured / org-disabled tools cannot be selected, with a reason.
+    const calculator = await screen.findByRole('checkbox', { name: /Calculator/ });
+    expect((calculator as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole('checkbox', { name: /Date & time/ }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole('checkbox', { name: /Knowledge search/ }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole('checkbox', { name: /Memory search/ }) as HTMLInputElement).checked).toBe(true);
+    const httpRequest = screen.getByRole('checkbox', { name: /HTTP request/ }) as HTMLInputElement;
+    expect(httpRequest.disabled).toBe(true);
+    expect(screen.getByText('Set HTTP_TOOL_API_KEY on the server to enable this tool.')).toBeTruthy();
+    const webSearch = screen.getByRole('checkbox', { name: /Web search/ }) as HTMLInputElement;
+    expect(webSearch.disabled).toBe(true);
+    expect(screen.getByText(/Disabled for this organization/)).toBeTruthy();
+    // Adjust the selection: drop date_time, add the sensitive web_fetch.
+    fireEvent.click(screen.getByRole('checkbox', { name: /Date & time/ }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /Web fetch/ }));
 
     // Client validation blocks an empty submit without any POST.
     fireEvent.click(screen.getByRole('button', { name: 'Create agent' }));
@@ -196,6 +220,7 @@ describe('Agent create/edit/delete', () => {
       status: 'active',
       memoryEnabled: true,
       knowledgeBaseIds: [],
+      toolNames: ['calculator', 'knowledge_search', 'memory_search', 'web_fetch'],
     });
   });
 
@@ -203,6 +228,12 @@ describe('Agent create/edit/delete', () => {
     seedSession();
     mockFetch((call) => {
       if (call.url === '/api/v1/providers') return jsonResponse(providersPayload());
+      if (call.url === '/api/v1/tools') return jsonResponse(toolsPayload());
+      if (call.url.startsWith('/api/v1/knowledge-bases')) {
+        return jsonResponse({
+          data: { items: [], pagination: { page: 1, limit: 50, total: 0, totalPages: 1 } },
+        });
+      }
       if (call.url.startsWith('/api/v1/agents')) return pageOf([]);
       throw new Error(`Unexpected fetch ${call.method} ${call.url}`);
     });
@@ -223,6 +254,12 @@ describe('Agent create/edit/delete', () => {
     let deleted = false;
     const { calls } = mockFetch((call) => {
       if (call.url === '/api/v1/providers') return jsonResponse(providersPayload());
+      if (call.url === '/api/v1/tools') return jsonResponse(toolsPayload());
+      if (call.url.startsWith('/api/v1/knowledge-bases')) {
+        return jsonResponse({
+          data: { items: [], pagination: { page: 1, limit: 50, total: 0, totalPages: 1 } },
+        });
+      }
       if (call.method === 'PATCH' && call.url === '/api/v1/agents/agent-1') {
         agent = { ...agent, ...(call.body as Partial<Agent>) };
         return jsonResponse({ data: agent });

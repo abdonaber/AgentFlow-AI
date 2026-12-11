@@ -1,10 +1,11 @@
 import { Types } from 'mongoose';
-import type { AgentStatus, DocumentStatus, MemorySource, MessageRole, MessageStatus, MessageSource, ProviderName, Role } from '@agentflow/shared';
+import type { AgentStatus, DocumentStatus, MemorySource, MessageRole, MessageStatus, MessageSource, ProviderName, Role, ToolCallRecord } from '@agentflow/shared';
 import {
   AgentModel, ConversationModel, DocumentChunkModel, KnowledgeBaseModel, KnowledgeDocumentModel,
   MembershipModel, MemoryModel, MessageModel, OrganizationModel, RefreshTokenModel, UserModel,
+  ToolApprovalModel, ToolSettingModel,
   type AgentDoc, type ConversationDoc, type DocumentChunkDoc, type KnowledgeBaseDoc,
-  type KnowledgeDocumentDoc, type MemoryDoc, type MessageDoc,
+  type KnowledgeDocumentDoc, type MemoryDoc, type MessageDoc, type ToolApprovalDoc, type ToolSettingDoc,
 } from './models.js';
 
 /**
@@ -192,7 +193,7 @@ export interface AgentRecord {
   id: string; organizationId: string; ownerId: string; name: string; description: string;
   instructions: string; provider: ProviderName; model: string; temperature: number;
   maxOutputTokens: number; status: AgentStatus; metadata: Record<string, unknown>;
-  memoryEnabled: boolean; knowledgeBaseIds: string[];
+  memoryEnabled: boolean; knowledgeBaseIds: string[]; toolNames: string[];
   createdAt: Date; updatedAt: Date;
 }
 export interface ConversationRecord {
@@ -204,7 +205,7 @@ export interface MessageRecord {
   role: MessageRole; content: string; status: MessageStatus;
   provider?: ProviderName; model?: string;
   usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
-  sources?: MessageSource[]; contextWarnings?: string[];
+  sources?: MessageSource[]; contextWarnings?: string[]; toolCalls?: ToolCallRecord[];
   createdAt: Date; updatedAt: Date;
 }
 
@@ -230,7 +231,7 @@ export interface ConversationRepository {
 }
 export interface MessageRepository {
   create(input: Omit<MessageRecord, 'id' | 'createdAt' | 'updatedAt'>): Promise<MessageRecord>;
-  update(organizationId: string, id: string, patch: Partial<Pick<MessageRecord, 'content' | 'status' | 'provider' | 'model' | 'usage' | 'sources' | 'contextWarnings'>>): Promise<MessageRecord | null>;
+  update(organizationId: string, id: string, patch: Partial<Pick<MessageRecord, 'content' | 'status' | 'provider' | 'model' | 'usage' | 'sources' | 'contextWarnings' | 'toolCalls'>>): Promise<MessageRecord | null>;
   /** Chronological (oldest first), capped at the most recent `limit`. */
   listByConversation(organizationId: string, conversationId: string, limit: number): Promise<MessageRecord[]>;
   deleteByConversation(organizationId: string, conversationId: string): Promise<number>;
@@ -246,6 +247,7 @@ const toAgent = (a: AgentDoc): AgentRecord => ({
   status: a.status, metadata: (a.metadata ?? {}) as Record<string, unknown>,
   memoryEnabled: a.memoryEnabled ?? true,
   knowledgeBaseIds: (a.knowledgeBaseIds ?? []).map(String),
+  toolNames: a.toolNames ?? ['calculator', 'date_time', 'knowledge_search', 'memory_search'],
   createdAt: a.createdAt, updatedAt: a.updatedAt,
 });
 const toConversation = (c: ConversationDoc): ConversationRecord => ({
@@ -257,7 +259,7 @@ const toMessage = (m: MessageDoc): MessageRecord => ({
   conversationId: String(m.conversationId), role: m.role, content: m.content, status: m.status,
   provider: m.provider, model: m.model,
   usage: m.usage ? { inputTokens: m.usage.inputTokens, outputTokens: m.usage.outputTokens, totalTokens: m.usage.totalTokens } : undefined,
-  sources: m.sources, contextWarnings: m.contextWarnings,
+  sources: m.sources, contextWarnings: m.contextWarnings, toolCalls: m.toolCalls,
   createdAt: m.createdAt, updatedAt: m.updatedAt,
 });
 
@@ -362,7 +364,7 @@ export class MongooseMessageRepository implements MessageRepository {
     });
     return toMessage(m);
   }
-  async update(organizationId: string, id: string, patch: Partial<Pick<MessageRecord, 'content' | 'status' | 'provider' | 'model' | 'usage' | 'sources' | 'contextWarnings'>>) {
+  async update(organizationId: string, id: string, patch: Partial<Pick<MessageRecord, 'content' | 'status' | 'provider' | 'model' | 'usage' | 'sources' | 'contextWarnings' | 'toolCalls'>>) {
     if (!isValidId(organizationId) || !isValidId(id)) return null;
     const m = await MessageModel.findOneAndUpdate(
       { _id: oid(id), organizationId: oid(organizationId) }, patch, { new: true },
@@ -667,5 +669,112 @@ export class MongooseDocumentChunkRepository implements DocumentChunkRepository 
       { $addFields: { score: { $meta: 'vectorSearchScore' } } },
     ]);
     return rows.map((r) => ({ chunk: toChunk(r), score: r.score }));
+  }
+}
+
+/* ------------------------------------------------------- tools (Phase 4) */
+export interface ToolSettingRecord {
+  id: string; organizationId: string; toolName: string; enabled: boolean;
+  updatedBy: string; createdAt: Date; updatedAt: Date;
+}
+export interface ToolSettingRepository {
+  listForOrganization(organizationId: string): Promise<ToolSettingRecord[]>;
+  upsert(organizationId: string, toolName: string, enabled: boolean, updatedBy: string): Promise<ToolSettingRecord>;
+}
+
+export type ToolApprovalStatus = 'pending' | 'approved' | 'rejected' | 'expired';
+export interface ToolApprovalRecord {
+  id: string; organizationId: string; conversationId: string; messageId: string;
+  agentId: string; userId: string; toolCallId: string; toolName: string;
+  args: Record<string, unknown>;
+  contextMessages: unknown[];
+  priorToolCalls: ToolCallRecord[];
+  status: ToolApprovalStatus; expiresAt: Date;
+  createdAt: Date; updatedAt: Date;
+}
+export interface ToolApprovalRepository {
+  create(input: Omit<ToolApprovalRecord, 'id' | 'createdAt' | 'updatedAt'>): Promise<ToolApprovalRecord>;
+  /** Owner-scoped within the tenant: other users' approvals read as missing. */
+  findOwned(organizationId: string, id: string, userId: string): Promise<ToolApprovalRecord | null>;
+  /** Atomically claim a pending approval for a decision. False = already decided/expired. */
+  claim(organizationId: string, id: string, userId: string, status: 'approved' | 'rejected'): Promise<ToolApprovalRecord | null>;
+  deleteByConversation(organizationId: string, conversationId: string): Promise<number>;
+  deleteByAgent(organizationId: string, agentId: string): Promise<number>;
+}
+
+const toToolSetting = (t: ToolSettingDoc): ToolSettingRecord => ({
+  id: String(t._id), organizationId: String(t.organizationId), toolName: t.toolName,
+  enabled: t.enabled, updatedBy: String(t.updatedBy),
+  createdAt: t.createdAt, updatedAt: t.updatedAt,
+});
+const toToolApproval = (t: ToolApprovalDoc): ToolApprovalRecord => ({
+  id: String(t._id), organizationId: String(t.organizationId),
+  conversationId: String(t.conversationId), messageId: String(t.messageId),
+  agentId: String(t.agentId), userId: String(t.userId),
+  toolCallId: t.toolCallId, toolName: t.toolName,
+  args: (t.args ?? {}) as Record<string, unknown>,
+  contextMessages: t.contextMessages ?? [],
+  priorToolCalls: t.priorToolCalls ?? [],
+  status: t.status, expiresAt: t.expiresAt,
+  createdAt: t.createdAt, updatedAt: t.updatedAt,
+});
+
+export class MongooseToolSettingRepository implements ToolSettingRepository {
+  async listForOrganization(organizationId: string) {
+    if (!isValidId(organizationId)) return [];
+    const rows = await ToolSettingModel.find({ organizationId: oid(organizationId) }).lean();
+    return rows.map((r) => toToolSetting(r as ToolSettingDoc));
+  }
+  async upsert(organizationId: string, toolName: string, enabled: boolean, updatedBy: string) {
+    const row = await ToolSettingModel.findOneAndUpdate(
+      { organizationId: oid(organizationId), toolName },
+      { enabled, updatedBy: oid(updatedBy) },
+      { new: true, upsert: true },
+    ).lean();
+    return toToolSetting(row as ToolSettingDoc);
+  }
+}
+
+export class MongooseToolApprovalRepository implements ToolApprovalRepository {
+  async create(input: Omit<ToolApprovalRecord, 'id' | 'createdAt' | 'updatedAt'>) {
+    const row = await ToolApprovalModel.create({
+      ...input,
+      organizationId: oid(input.organizationId), conversationId: oid(input.conversationId),
+      messageId: oid(input.messageId), agentId: oid(input.agentId), userId: oid(input.userId),
+    });
+    return toToolApproval(row);
+  }
+  async findOwned(organizationId: string, id: string, userId: string) {
+    if (![organizationId, id, userId].every(isValidId)) return null;
+    const row = await ToolApprovalModel.findOne({
+      _id: oid(id), organizationId: oid(organizationId), userId: oid(userId),
+    }).lean();
+    return row ? toToolApproval(row as ToolApprovalDoc) : null;
+  }
+  async claim(organizationId: string, id: string, userId: string, status: 'approved' | 'rejected') {
+    if (![organizationId, id, userId].every(isValidId)) return null;
+    const row = await ToolApprovalModel.findOneAndUpdate(
+      {
+        _id: oid(id), organizationId: oid(organizationId), userId: oid(userId),
+        status: 'pending', expiresAt: { $gt: new Date() },
+      },
+      { status },
+      { new: true },
+    ).lean();
+    return row ? toToolApproval(row as ToolApprovalDoc) : null;
+  }
+  async deleteByConversation(organizationId: string, conversationId: string) {
+    if (!isValidId(organizationId) || !isValidId(conversationId)) return 0;
+    const r = await ToolApprovalModel.deleteMany({
+      organizationId: oid(organizationId), conversationId: oid(conversationId),
+    });
+    return r.deletedCount;
+  }
+  async deleteByAgent(organizationId: string, agentId: string) {
+    if (!isValidId(organizationId) || !isValidId(agentId)) return 0;
+    const r = await ToolApprovalModel.deleteMany({
+      organizationId: oid(organizationId), agentId: oid(agentId),
+    });
+    return r.deletedCount;
   }
 }

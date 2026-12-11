@@ -198,8 +198,8 @@ export function Overview({ onNavigate }: OverviewProps) {
       </section>
 
       <p className="text-sm text-muted-foreground">
-        Counts and statuses above come from the live API. Workflows, Knowledge, Tools and Memory
-        are not built yet and show no invented data.
+        Counts and statuses above come from the live API. Workflows are not built yet and show no
+        invented data.
       </p>
     </div>
   );

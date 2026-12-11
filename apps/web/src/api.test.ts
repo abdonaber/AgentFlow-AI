@@ -1,6 +1,16 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, getSession, listAgents, login, setSession, streamMessage } from './lib/api';
+import {
+  ApiError,
+  decideToolApproval,
+  getSession,
+  listAgents,
+  listTools,
+  login,
+  setSession,
+  setToolEnabled,
+  streamMessage,
+} from './lib/api';
 import {
   authPayload,
   clearSession,
@@ -9,9 +19,11 @@ import {
   jsonResponse,
   makeAgent,
   makeMessage,
+  makeTool,
   mockFetch,
   seedSession,
   sseFrame,
+  toolsPayload,
 } from './test-utils';
 
 afterEach(() => {
@@ -173,10 +185,116 @@ describe('SSE streaming client', () => {
     expect((failure as ApiError).assistantMessage?.status).toBe('failed');
   });
 
+  it('delivers tool_call events and resolves approval_required with the approval', async () => {
+    seedSession();
+    const userMessage = makeMessage({ id: 'msg-user', content: 'Fetch it' });
+    const assistantMessage = makeMessage({
+      id: 'msg-assistant',
+      role: 'assistant',
+      content: 'Approval needed.',
+      status: 'incomplete',
+    });
+    let stream: ReturnType<typeof controllableSse> | undefined;
+    mockFetch((call) => {
+      stream = controllableSse(call.signal);
+      return stream.response;
+    });
+
+    const toolCalls: string[] = [];
+    const pending = streamMessage('conv-1', 'Fetch it', {
+      onToken: () => undefined,
+      onToolCall: (toolCall) => toolCalls.push(`${toolCall.name}:${toolCall.status}`),
+    });
+    await vi.waitFor(() => expect(stream).toBeDefined());
+
+    stream!.push(
+      sseFrame('tool_call', {
+        toolCall: {
+          id: 'tc-1',
+          name: 'calculator',
+          args: { expression: '1+1' },
+          status: 'completed',
+          resultSummary: '2',
+          durationMs: 4,
+          startedAt: '2026-01-03T00:00:00.000Z',
+        },
+      }),
+    );
+    stream!.push(
+      sseFrame('approval_required', {
+        approval: {
+          id: 'appr-1',
+          conversationId: 'conv-1',
+          messageId: 'msg-assistant',
+          toolName: 'web_fetch',
+          args: { url: 'https://example.com' },
+          expiresAt: '2026-01-03T00:05:00.000Z',
+        },
+        userMessage,
+        assistantMessage,
+      }),
+    );
+    // Deliberately do not close: approval_required is terminal on its own.
+
+    const done = await pending;
+    expect(toolCalls).toEqual(['calculator:completed']);
+    expect(done.approval?.id).toBe('appr-1');
+    expect(done.approval?.toolName).toBe('web_fetch');
+    expect(done.assistantMessage.id).toBe('msg-assistant');
+  });
+
   it('setSession(null) removes the persisted session', () => {
     seedSession();
     expect(window.localStorage.getItem('agentflow.session.v1')).not.toBeNull();
     setSession(null);
     expect(window.localStorage.getItem('agentflow.session.v1')).toBeNull();
+  });
+});
+
+describe('Tools API client (Phase 4)', () => {
+  it('lists tools, toggles org availability and decides approvals', async () => {
+    seedSession();
+    const disabled = makeTool({ orgEnabled: false });
+    const { calls } = mockFetch((call) => {
+      if (call.method === 'GET' && call.url === '/api/v1/tools') {
+        return jsonResponse(toolsPayload([makeTool()]));
+      }
+      if (call.method === 'PATCH' && call.url === '/api/v1/tools/calculator') {
+        return jsonResponse({ data: disabled });
+      }
+      if (
+        call.method === 'POST' &&
+        call.url === '/api/v1/conversations/conv-1/tool-approvals/appr-1'
+      ) {
+        return jsonResponse({
+          data: {
+            userMessage: makeMessage({ id: 'msg-user' }),
+            assistantMessage: makeMessage({
+              id: 'msg-assistant',
+              role: 'assistant',
+              content: 'Done.',
+            }),
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch ${call.method} ${call.url}`);
+    });
+
+    const tools = await listTools();
+    expect(tools.map((tool) => tool.name)).toEqual(['calculator']);
+    expect(tools[0]?.orgEnabled).toBe(true);
+
+    const updated = await setToolEnabled('calculator', false);
+    expect(updated.orgEnabled).toBe(false);
+    expect(calls.find((c) => c.method === 'PATCH')?.body).toEqual({ enabled: false });
+
+    const result = await decideToolApproval('conv-1', 'appr-1', 'reject');
+    expect(result.assistantMessage.content).toBe('Done.');
+    expect(result.approval).toBeUndefined();
+    expect(calls.at(-1)?.body).toEqual({ decision: 'reject' });
+    for (const call of calls) {
+      expect(call.headers.get('Authorization')).toBe('Bearer access-token-1');
+      expect(call.headers.get('X-Organization-Id')).toBe('org-1');
+    }
   });
 });

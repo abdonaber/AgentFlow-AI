@@ -34,6 +34,16 @@ const envSchema = z.object({
   VECTOR_SEARCH_INDEX: optionalString,
   MAX_UPLOAD_BYTES: z.coerce.number().int().min(1024).max(50 * 1024 * 1024).default(10 * 1024 * 1024),
   MAX_DOCUMENTS_PER_KB: z.coerce.number().int().min(1).max(10000).default(100),
+  // --- Tools (Phase 4) ---
+  /** Web search provider preference: tavily | brave (key decides by default). */
+  SEARCH_PROVIDER: z.preprocess(emptyToUndefined, z.enum(['tavily', 'brave']).optional()),
+  TAVILY_API_KEY: optionalString,
+  BRAVE_SEARCH_API_KEY: optionalString,
+  /** Comma-separated host allow-list for the HTTP tool (exact or *.domain).
+   *  Empty = any public host (private/reserved always blocked). */
+  HTTP_TOOL_ALLOWED_HOSTS: optionalString,
+  /** Per-tool execution deadline, milliseconds. */
+  TOOL_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120000).default(20000),
   /** Per-run LLM deadline (chat + streaming), milliseconds. */
   LLM_TIMEOUT_MS: z.coerce.number().int().min(1000).max(300000).default(60000),
   /** Optional override for the built web app directory (default: apps/web/dist). */
@@ -60,6 +70,13 @@ export interface AppConfig {
   vectorSearchIndex?: string;
   maxUploadBytes: number;
   maxDocumentsPerKb: number;
+  tools: {
+    searchProvider?: 'tavily' | 'brave';
+    tavilyApiKey?: string;
+    braveSearchApiKey?: string;
+    httpAllowedHosts: string[];
+    timeoutMs: number;
+  };
   webDistDir?: string;
 }
 
@@ -135,6 +152,14 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     vectorSearchIndex: e.VECTOR_SEARCH_INDEX,
     maxUploadBytes: e.MAX_UPLOAD_BYTES,
     maxDocumentsPerKb: e.MAX_DOCUMENTS_PER_KB,
+    tools: {
+      searchProvider: e.SEARCH_PROVIDER,
+      tavilyApiKey: e.TAVILY_API_KEY,
+      braveSearchApiKey: e.BRAVE_SEARCH_API_KEY,
+      httpAllowedHosts: (e.HTTP_TOOL_ALLOWED_HOSTS ?? '')
+        .split(',').map((h) => h.trim().toLowerCase()).filter(Boolean),
+      timeoutMs: e.TOOL_TIMEOUT_MS,
+    },
     webDistDir: e.WEB_DIST_DIR,
   };
 }

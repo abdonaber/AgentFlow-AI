@@ -19,7 +19,8 @@ import {
   MongooseAgentRepository, MongooseConversationRepository, MongooseDocumentChunkRepository,
   MongooseKnowledgeBaseRepository, MongooseKnowledgeDocumentRepository,
   MongooseMembershipRepository, MongooseMemoryRepository, MongooseMessageRepository,
-  MongooseOrganizationRepository, MongooseRefreshTokenStore, MongooseUserRepository,
+  MongooseOrganizationRepository, MongooseRefreshTokenStore, MongooseToolApprovalRepository,
+  MongooseToolSettingRepository, MongooseUserRepository,
 } from './repositories.js';
 
 async function main(): Promise<void> {
@@ -51,6 +52,8 @@ async function main(): Promise<void> {
     knowledgeBases: new MongooseKnowledgeBaseRepository(),
     knowledgeDocuments: new MongooseKnowledgeDocumentRepository(),
     documentChunks: new MongooseDocumentChunkRepository(),
+    toolSettings: new MongooseToolSettingRepository(),
+    toolApprovals: new MongooseToolApprovalRepository(),
     readiness: { mongo: mongoReady, redis: () => redisPing(redis) },
   });
 

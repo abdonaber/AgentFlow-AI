@@ -15,6 +15,8 @@ import type {
   ProviderInfo,
   Session,
   StreamDone,
+  ToolCallRecord,
+  ToolInfo,
 } from './types';
 
 /**
@@ -430,15 +432,20 @@ function parseSseBlock(block: string): SseEvent | null {
 
 export interface StreamHandlers {
   onToken: (delta: string) => void;
+  /** Live tool-call records as the agent invokes tools (Phase 4). */
+  onToolCall?: (toolCall: ToolCallRecord) => void;
   signal?: AbortSignal;
 }
 
 /**
  * POST a message and consume the SSE reply incrementally:
- * `token {delta}` events stream in, then a terminal `done
- * {userMessage, assistantMessage}` or `error {code, message,
- * assistantMessage?}`. Aborting `signal` cancels the fetch (Stop button /
- * leaving the conversation) and rejects with an AbortError.
+ * `token {delta}` and `tool_call {toolCall}` events stream in, then a
+ * terminal `done {userMessage, assistantMessage}`, `approval_required
+ * {approval, userMessage, assistantMessage}` (a sensitive tool call paused
+ * for the user's decision — resolves like `done`, with `approval` set), or
+ * `error {code, message, assistantMessage?}`. Aborting `signal` cancels the
+ * fetch (Stop button / leaving the conversation) and rejects with an
+ * AbortError.
  */
 export async function streamMessage(
   conversationId: string,
@@ -458,6 +465,7 @@ export async function streamMessage(
   const decoder = new TextDecoder();
   let buffer = '';
   let done: StreamDone | null = null;
+  let terminal = false;
 
   const handle = (block: string) => {
     const parsed = parseSseBlock(block);
@@ -470,8 +478,15 @@ export async function streamMessage(
     }
     if (parsed.event === 'token') {
       if (typeof payload.delta === 'string') handlers.onToken(payload.delta);
-    } else if (parsed.event === 'done') {
+    } else if (parsed.event === 'tool_call') {
+      if (payload.toolCall && typeof payload.toolCall === 'object') {
+        handlers.onToolCall?.(payload.toolCall as ToolCallRecord);
+      }
+    } else if (parsed.event === 'done' || parsed.event === 'approval_required') {
+      // approval_required is terminal too: the reply is paused until the
+      // user decides via decideToolApproval, so resolve — never error.
       done = payload as unknown as StreamDone;
+      terminal = true;
     } else if (parsed.event === 'error') {
       const error = new ApiError(
         0,
@@ -498,11 +513,17 @@ export async function streamMessage(
         const separator = buffer.slice(boundary).match(/^\r?\n\r?\n/)![0];
         buffer = buffer.slice(boundary + separator.length);
         handle(block);
+        if (terminal) break;
         boundary = buffer.search(/\r?\n\r?\n/);
+      }
+      if (terminal) {
+        // Terminal event received; don't wait for the server to close.
+        await reader.cancel().catch(() => undefined);
+        break;
       }
     }
     buffer += decoder.decode();
-    if (buffer.trim()) handle(buffer);
+    if (!terminal && buffer.trim()) handle(buffer);
   } catch (cause) {
     // Make sure the underlying connection is torn down on error/abort.
     await reader.cancel().catch(() => undefined);
@@ -595,4 +616,35 @@ export function deleteDocument(knowledgeBaseId: string, documentId: string): Pro
   return request<void>(
     `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents/${encodeURIComponent(documentId)}`,
     { method: 'DELETE' });
+}
+
+/* ------------------------------------------------------ tool calling (Phase 4) */
+
+export async function listTools(): Promise<ToolInfo[]> {
+  const data = await request<{ items: ToolInfo[] }>('/tools');
+  return data.items;
+}
+
+/** Enable/disable a tool for the whole organization (admins only; 403 else). */
+export function setToolEnabled(name: string, enabled: boolean): Promise<ToolInfo> {
+  return request<ToolInfo>(`/tools/${encodeURIComponent(name)}`, {
+    method: 'PATCH',
+    body: { enabled },
+  });
+}
+
+/**
+ * Approve or reject a paused sensitive tool call. Resolves with the updated
+ * messages; `approval` is set again if another sensitive call needs a
+ * decision right away.
+ */
+export function decideToolApproval(
+  conversationId: string,
+  approvalId: string,
+  decision: 'approve' | 'reject',
+): Promise<StreamDone> {
+  return request<StreamDone>(
+    `/conversations/${encodeURIComponent(conversationId)}/tool-approvals/${encodeURIComponent(approvalId)}`,
+    { method: 'POST', body: { decision } },
+  );
 }

@@ -5,6 +5,7 @@ import { ChatPanel } from './components/chat-panel';
 import {
   clearSession,
   controllableSse,
+  errorResponse,
   jsonResponse,
   makeAgent,
   makeConversation,
@@ -71,6 +72,72 @@ describe('Chat panel history', () => {
     expect(screen.getByText('Failed')).toBeTruthy();
     // Composer is ready to continue the resumed conversation.
     expect((screen.getByLabelText('Message Support assistant') as HTMLTextAreaElement).disabled).toBe(false);
+  });
+
+  it('shows the tool-call log inside assistant bubbles with status, duration and details', async () => {
+    seedSession();
+    const conversation = makeConversation();
+    const messages = [
+      makeMessage({ id: 'm1', content: 'What is 6 * 7, and fetch that page?' }),
+      makeMessage({
+        id: 'm2',
+        role: 'assistant',
+        content: 'The answer is 42. The page could not be fetched.',
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-5',
+        toolCalls: [
+          {
+            id: 'tc-1',
+            name: 'calculator',
+            args: { expression: '6*7' },
+            status: 'completed',
+            resultSummary: '42',
+            durationMs: 12,
+            startedAt: '2026-01-03T00:00:01.000Z',
+          },
+          {
+            id: 'tc-2',
+            name: 'web_fetch',
+            args: { url: 'https://example.com' },
+            status: 'failed',
+            error: 'Request timed out',
+            durationMs: 2500,
+            startedAt: '2026-01-03T00:00:02.000Z',
+          },
+          {
+            id: 'tc-3',
+            name: 'http_request',
+            args: { url: 'https://api.example.com' },
+            status: 'denied',
+            startedAt: '2026-01-03T00:00:03.000Z',
+          },
+        ],
+      }),
+    ];
+    mockFetch((call) => {
+      if (call.url.startsWith('/api/v1/agents/agent-1/conversations')) {
+        return conversationsPage([conversation]);
+      }
+      if (call.url === '/api/v1/conversations/conv-1') {
+        return conversationDetail(conversation, messages);
+      }
+      throw new Error(`Unexpected fetch ${call.method} ${call.url}`);
+    });
+
+    render(<ChatPanel agent={agent} providerConfigured />);
+    fireEvent.click(await screen.findByRole('button', { name: /^Refund question/ }));
+
+    expect(await screen.findByText('calculator')).toBeTruthy();
+    expect(screen.getByText('Completed')).toBeTruthy();
+    expect(screen.getByText('12 ms')).toBeTruthy();
+    expect(screen.getByText('Result')).toBeTruthy();
+    expect(screen.getByText('42')).toBeTruthy();
+    expect(screen.getByText('web_fetch')).toBeTruthy();
+    expect(screen.getByText('2.5 s')).toBeTruthy();
+    expect(screen.getByText('Error details')).toBeTruthy();
+    expect(screen.getByText('Request timed out')).toBeTruthy();
+    expect(screen.getByText('http_request')).toBeTruthy();
+    expect(screen.getByText('Denied')).toBeTruthy();
   });
 
   it('deletes a conversation after confirmation', async () => {
@@ -280,5 +347,209 @@ describe('Chat streaming', () => {
     await waitFor(() =>
       expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull(),
     );
+  });
+
+  it('streams tool calls live, pauses for approval, supports chained approvals and rejection', async () => {
+    seedSession();
+    const conversation = makeConversation({ id: 'conv-new', title: '' });
+    let stream: ControllableStream | undefined;
+    let approvalAttempts = 0;
+    const userMessage = makeMessage({
+      id: 'm-user',
+      conversationId: 'conv-new',
+      content: 'Fetch example.com then call the API',
+    });
+    const awaitingMessage = makeMessage({
+      id: 'm-assistant',
+      conversationId: 'conv-new',
+      role: 'assistant',
+      content: 'I need your approval to fetch that page.',
+      status: 'incomplete',
+      toolCalls: [
+        {
+          id: 'tc-1',
+          name: 'web_fetch',
+          args: { url: 'https://example.com' },
+          status: 'awaiting_approval',
+          approvalId: 'appr-1',
+          startedAt: '2026-01-03T00:00:01.000Z',
+        },
+      ],
+    });
+    const { calls } = mockFetch((call) => {
+      if (call.method === 'POST' && call.url === '/api/v1/agents/agent-1/conversations') {
+        return jsonResponse({ data: conversation }, 201);
+      }
+      if (call.url.startsWith('/api/v1/agents/agent-1/conversations')) {
+        return conversationsPage([conversation]);
+      }
+      if (call.method === 'POST' && call.url === '/api/v1/conversations/conv-new/messages/stream') {
+        stream = controllableSse(call.signal);
+        return stream.response;
+      }
+      if (
+        call.method === 'POST' &&
+        call.url === '/api/v1/conversations/conv-new/tool-approvals/appr-1'
+      ) {
+        approvalAttempts += 1;
+        if (approvalAttempts === 1) {
+          return errorResponse(500, 'INTERNAL', 'Decision could not be recorded');
+        }
+        expect(call.body).toEqual({ decision: 'approve' });
+        // Approving runs web_fetch, then a second sensitive call pauses.
+        return jsonResponse({
+          data: {
+            userMessage,
+            assistantMessage: makeMessage({
+              ...awaitingMessage,
+              content: 'Fetched. Now I need approval for the API call.',
+              toolCalls: [
+                {
+                  id: 'tc-1',
+                  name: 'web_fetch',
+                  args: { url: 'https://example.com' },
+                  status: 'completed',
+                  resultSummary: 'Example Domain',
+                  durationMs: 300,
+                  startedAt: '2026-01-03T00:00:01.000Z',
+                },
+                {
+                  id: 'tc-2',
+                  name: 'http_request',
+                  args: { url: 'https://api.example.com/items' },
+                  status: 'awaiting_approval',
+                  approvalId: 'appr-2',
+                  startedAt: '2026-01-03T00:00:05.000Z',
+                },
+              ],
+            }),
+            approval: {
+              id: 'appr-2',
+              conversationId: 'conv-new',
+              messageId: 'm-assistant',
+              toolName: 'http_request',
+              args: { url: 'https://api.example.com/items' },
+              expiresAt: '2026-01-03T00:10:00.000Z',
+            },
+          },
+        });
+      }
+      if (
+        call.method === 'POST' &&
+        call.url === '/api/v1/conversations/conv-new/tool-approvals/appr-2'
+      ) {
+        expect(call.body).toEqual({ decision: 'reject' });
+        return jsonResponse({
+          data: {
+            userMessage,
+            assistantMessage: makeMessage({
+              ...awaitingMessage,
+              content: 'Fetched the page; the API call was not run.',
+              status: 'complete',
+              toolCalls: [
+                {
+                  id: 'tc-1',
+                  name: 'web_fetch',
+                  args: { url: 'https://example.com' },
+                  status: 'completed',
+                  resultSummary: 'Example Domain',
+                  durationMs: 300,
+                  startedAt: '2026-01-03T00:00:01.000Z',
+                },
+                {
+                  id: 'tc-2',
+                  name: 'http_request',
+                  args: { url: 'https://api.example.com/items' },
+                  status: 'denied',
+                  startedAt: '2026-01-03T00:00:05.000Z',
+                },
+              ],
+            }),
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch ${call.method} ${call.url}`);
+    });
+
+    render(<ChatPanel agent={agent} providerConfigured />);
+    fireEvent.click(await screen.findByRole('button', { name: 'New conversation' }));
+    const composer = await screen.findByLabelText('Message Support assistant');
+    fireEvent.change(composer, { target: { value: 'Fetch example.com then call the API' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(stream).toBeDefined());
+
+    // A live tool_call event renders inside the streaming bubble.
+    await act(async () => {
+      stream!.push(
+        sseFrame('tool_call', {
+          toolCall: {
+            id: 'tc-0',
+            name: 'calculator',
+            args: { expression: '1+1' },
+            status: 'completed',
+            resultSummary: '2',
+            durationMs: 5,
+            startedAt: '2026-01-03T00:00:00.000Z',
+          },
+        }),
+      );
+    });
+    expect(await screen.findByText('calculator')).toBeTruthy();
+    expect(screen.getByText('Completed')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeTruthy();
+
+    // approval_required ends the stream (no error) and shows the card.
+    await act(async () => {
+      stream!.push(
+        sseFrame('approval_required', {
+          approval: {
+            id: 'appr-1',
+            conversationId: 'conv-new',
+            messageId: 'm-assistant',
+            toolName: 'web_fetch',
+            args: { url: 'https://example.com' },
+            expiresAt: '2026-01-03T00:05:00.000Z',
+          },
+          userMessage,
+          assistantMessage: awaitingMessage,
+        }),
+      );
+      stream!.close();
+    });
+
+    expect(await screen.findByText(/Approval required/)).toBeTruthy();
+    expect(screen.getByText(/"url": "https:\/\/example.com"/)).toBeTruthy();
+    expect(screen.getByText('Awaiting approval')).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull());
+    // The composer is blocked until the decision is made.
+    expect((composer as HTMLTextAreaElement).disabled).toBe(true);
+
+    // A failed decision keeps the card and surfaces the error for retry.
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    expect(await screen.findByRole('alert')).toHaveProperty(
+      'textContent',
+      'Decision could not be recorded',
+    );
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeTruthy();
+
+    // Approving succeeds and the chained approval replaces the card.
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    expect(await screen.findByText(/"url": "https:\/\/api.example.com\/items"/)).toBeTruthy();
+    expect(screen.getByText('Example Domain')).toBeTruthy();
+    expect(screen.getByText('300 ms')).toBeTruthy();
+
+    // Rejecting the chained call settles the message as denied, card gone.
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }));
+    expect(
+      await screen.findByText('Fetched the page; the API call was not run.'),
+    ).toBeTruthy();
+    expect(screen.getByText('Denied')).toBeTruthy();
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull(),
+    );
+    expect((composer as HTMLTextAreaElement).disabled).toBe(false);
+    expect(
+      calls.filter((c) => c.url.includes('/tool-approvals/')).map((c) => c.body),
+    ).toEqual([{ decision: 'approve' }, { decision: 'approve' }, { decision: 'reject' }]);
   });
 });
