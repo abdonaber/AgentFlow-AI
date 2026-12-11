@@ -531,6 +531,13 @@ export class InMemoryToolApprovals implements ToolApprovalRepository {
     const r = this.rows.get(id);
     return r && r.organizationId === organizationId && r.userId === userId ? r : null;
   }
+  async findPendingForConversation(organizationId: string, conversationId: string, userId: string) {
+    const rows = [...this.rows.values()].filter((r) =>
+      r.organizationId === organizationId && r.conversationId === conversationId
+      && r.userId === userId && r.status === 'pending'
+      && r.expiresAt.getTime() > Date.now());
+    return rows.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0] ?? null;
+  }
   async claim(organizationId: string, id: string, userId: string, status: 'approved' | 'rejected') {
     const r = await this.findOwned(organizationId, id, userId);
     if (!r || r.status !== 'pending' || r.expiresAt.getTime() <= Date.now()) return null;

@@ -689,6 +689,8 @@ export interface ToolApprovalRecord {
   args: Record<string, unknown>;
   contextMessages: unknown[];
   priorToolCalls: ToolCallRecord[];
+  /** Sibling calls after the sensitive one in the same model round. */
+  pendingToolCalls: Array<{ id: string; name: string; args: Record<string, unknown> }>;
   status: ToolApprovalStatus; expiresAt: Date;
   createdAt: Date; updatedAt: Date;
 }
@@ -696,6 +698,9 @@ export interface ToolApprovalRepository {
   create(input: Omit<ToolApprovalRecord, 'id' | 'createdAt' | 'updatedAt'>): Promise<ToolApprovalRecord>;
   /** Owner-scoped within the tenant: other users' approvals read as missing. */
   findOwned(organizationId: string, id: string, userId: string): Promise<ToolApprovalRecord | null>;
+  /** Latest unexpired pending approval for a conversation (owner-scoped),
+   *  so clients can restore the approval card after a reload. */
+  findPendingForConversation(organizationId: string, conversationId: string, userId: string): Promise<ToolApprovalRecord | null>;
   /** Atomically claim a pending approval for a decision. False = already decided/expired. */
   claim(organizationId: string, id: string, userId: string, status: 'approved' | 'rejected'): Promise<ToolApprovalRecord | null>;
   deleteByConversation(organizationId: string, conversationId: string): Promise<number>;
@@ -715,6 +720,7 @@ const toToolApproval = (t: ToolApprovalDoc): ToolApprovalRecord => ({
   args: (t.args ?? {}) as Record<string, unknown>,
   contextMessages: t.contextMessages ?? [],
   priorToolCalls: t.priorToolCalls ?? [],
+  pendingToolCalls: t.pendingToolCalls ?? [],
   status: t.status, expiresAt: t.expiresAt,
   createdAt: t.createdAt, updatedAt: t.updatedAt,
 });
@@ -749,6 +755,14 @@ export class MongooseToolApprovalRepository implements ToolApprovalRepository {
     const row = await ToolApprovalModel.findOne({
       _id: oid(id), organizationId: oid(organizationId), userId: oid(userId),
     }).lean();
+    return row ? toToolApproval(row as ToolApprovalDoc) : null;
+  }
+  async findPendingForConversation(organizationId: string, conversationId: string, userId: string) {
+    if (![organizationId, conversationId, userId].every(isValidId)) return null;
+    const row = await ToolApprovalModel.findOne({
+      organizationId: oid(organizationId), conversationId: oid(conversationId),
+      userId: oid(userId), status: 'pending', expiresAt: { $gt: new Date() },
+    }).sort({ createdAt: -1 }).lean();
     return row ? toToolApproval(row as ToolApprovalDoc) : null;
   }
   async claim(organizationId: string, id: string, userId: string, status: 'approved' | 'rejected') {

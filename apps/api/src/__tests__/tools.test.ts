@@ -498,6 +498,103 @@ describe('sensitive tool approval', () => {
       .set(a.headers).send({ decision: 'approve' }).expect(409);
   });
 
+  it('resolves sibling calls after a mid-batch approval before the next model round', async () => {
+    const { app, fake } = makeApp({
+      behavior: {
+        chatContent: 'all done',
+        toolCallScript: [[
+          { id: 'c1', name: 'calculator', args: { expression: '1+1' } },
+          { id: 'c2', name: 'http_request', args: { url: 'https://api.example.com/hook', method: 'POST', body: '{}' } },
+          { id: 'c3', name: 'calculator', args: { expression: '2+2' } },
+        ]],
+      },
+      toolDependencyOverrides: httpOverrides(),
+    });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const agent = await createAgent(app, a.headers, { toolNames: ['calculator', 'http_request'] });
+    const conv = await createConversation(app, a.headers, agent.id);
+    const res = await send(app, a.headers, conv.id, 'do all three').expect(200);
+    expect(res.body.data.approval).toMatchObject({ toolName: 'http_request' });
+    // c3 has not run yet: only c1 completed and c2 awaiting are recorded.
+    expect(res.body.data.assistantMessage.toolCalls.map(
+      (t: { id: string; status: string }) => `${t.id}:${t.status}`))
+      .toEqual(['c1:completed', 'c2:awaiting_approval']);
+
+    // The pending approval is restored when the conversation reloads.
+    const detail = await request(app).get(`/api/v1/conversations/${conv.id}`)
+      .set(a.headers).expect(200);
+    expect(detail.body.data.pendingApproval).toMatchObject({
+      id: res.body.data.approval.id, toolName: 'http_request',
+    });
+
+    const decided = await request(app)
+      .post(`/api/v1/conversations/${conv.id}/tool-approvals/${res.body.data.approval.id}`)
+      .set(a.headers).send({ decision: 'approve' }).expect(200);
+    expect(decided.body.data.assistantMessage.status).toBe('complete');
+    expect(decided.body.data.assistantMessage.toolCalls.map(
+      (t: { id: string; status: string }) => `${t.id}:${t.status}`))
+      .toEqual(['c1:completed', 'c2:completed', 'c3:completed']);
+    // The next model round saw a tool result for every call in the batch,
+    // in order — no unanswered tool calls in the history.
+    const lastCall = fake.calls[fake.calls.length - 1]!;
+    expect(lastCall.messages.filter((m) => m.role === 'tool')
+      .map((m) => (m as { toolCallId?: string }).toolCallId)).toEqual(['c1', 'c2', 'c3']);
+    // Decided approvals no longer restore.
+    const after = await request(app).get(`/api/v1/conversations/${conv.id}`)
+      .set(a.headers).expect(200);
+    expect(after.body.data.pendingApproval).toBeUndefined();
+  });
+
+  it('a second sensitive sibling pauses again with its own remaining calls', async () => {
+    const { app } = makeApp({
+      behavior: {
+        chatContent: 'both posted',
+        toolCallScript: [[
+          { id: 'c1', name: 'http_request', args: { url: 'https://api.example.com/a', method: 'POST', body: '{}' } },
+          { id: 'c2', name: 'http_request', args: { url: 'https://api.example.com/b', method: 'DELETE' } },
+          { id: 'c3', name: 'calculator', args: { expression: '3+3' } },
+        ]],
+      },
+      toolDependencyOverrides: httpOverrides(),
+    });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const agent = await createAgent(app, a.headers, { toolNames: ['calculator', 'http_request'] });
+    const conv = await createConversation(app, a.headers, agent.id);
+    const res = await send(app, a.headers, conv.id).expect(200);
+    const first = await request(app)
+      .post(`/api/v1/conversations/${conv.id}/tool-approvals/${res.body.data.approval.id}`)
+      .set(a.headers).send({ decision: 'approve' }).expect(200);
+    expect(first.body.data.approval).toMatchObject({ toolName: 'http_request' });
+    expect(first.body.data.assistantMessage.status).toBe('incomplete');
+    const second = await request(app)
+      .post(`/api/v1/conversations/${conv.id}/tool-approvals/${first.body.data.approval.id}`)
+      .set(a.headers).send({ decision: 'approve' }).expect(200);
+    expect(second.body.data.assistantMessage.status).toBe('complete');
+    expect(second.body.data.assistantMessage.toolCalls.map(
+      (t: { id: string; status: string }) => `${t.id}:${t.status}`))
+      .toEqual(['c1:completed', 'c2:completed', 'c3:completed']);
+  });
+
+  it('extracts long-term memory after an approved run completes', async () => {
+    const { app } = makeApp({ behavior: httpBehavior(), toolDependencyOverrides: httpOverrides() });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const agent = await createAgent(app, a.headers, { toolNames: ['http_request'] });
+    const conv = await createConversation(app, a.headers, agent.id);
+    const res = await send(app, a.headers, conv.id,
+      'Hi, my name is Abdallah. Please post it.').expect(200);
+    const before = await request(app).get(`/api/v1/agents/${agent.id}/memories`)
+      .set(a.headers).expect(200);
+    expect(before.body.data.items).toHaveLength(0);
+    await request(app)
+      .post(`/api/v1/conversations/${conv.id}/tool-approvals/${res.body.data.approval.id}`)
+      .set(a.headers).send({ decision: 'approve' }).expect(200);
+    const after = await request(app).get(`/api/v1/agents/${agent.id}/memories`)
+      .set(a.headers).expect(200);
+    expect(after.body.data.items.length).toBeGreaterThanOrEqual(1);
+    expect(after.body.data.items[0].source).toBe('extracted');
+    expect(after.body.data.items[0].content).toMatch(/Abdallah/);
+  });
+
   it('reject feeds a denial to the model and never executes', async () => {
     let executed = false;
     const overrides = httpOverrides();

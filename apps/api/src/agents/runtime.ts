@@ -189,6 +189,11 @@ interface LoopOutcome {
     priorToolCalls: ToolCallRecord[];
     /** Tool results for sibling calls executed before the pause. */
     siblingResults: ChatMessage[];
+    /** Sibling calls after the sensitive one in the same model round.
+     *  Persisted with the approval and resolved on resume, so the model
+     *  never sees an assistant tool-call message with unanswered calls
+     *  (OpenAI rejects such history). */
+    remainingCalls: ToolCall[];
   };
 }
 
@@ -271,6 +276,121 @@ export class AgentRuntime {
   }
 
   /**
+   * Resolve one batch of model tool calls in order: execute each allowed
+   * call (or record an explicit refusal/failure result) and append its
+   * tool message. A sensitive call pauses the batch: it and every call
+   * after it stay unresolved until the user decides, and the remaining
+   * calls are returned so they can be persisted with the approval and
+   * resolved on resume before the next model round.
+   */
+  private async processToolCalls(
+    prepared: PreparedRun, calls: ToolCall[], toolNames: string[],
+    state: {
+      messages: ChatMessage[]; records: ToolCallRecord[];
+      sources: MessageSource[]; executed: number;
+    },
+    callbacks: LoopCallbacks,
+  ): Promise<LoopOutcome['approval'] | null> {
+    const { agent, conversation, role } = prepared;
+    const organizationId = conversation.organizationId;
+    const { messages, records, sources } = state;
+    const siblingResults: ChatMessage[] = [];
+    for (let index = 0; index < calls.length; index += 1) {
+      const call = calls[index]!;
+      const startedAt = new Date();
+      const baseRecord: ToolCallRecord = {
+        id: call.id || `call-${records.length + 1}`,
+        name: call.name,
+        args: redactForLog(call.args ?? {}) as Record<string, unknown>,
+        status: 'failed',
+        startedAt: startedAt.toISOString(),
+      };
+      const finish = (record: ToolCallRecord, toolContent: string) => {
+        records.push(record);
+        callbacks.onToolCall?.(record);
+        const message: ChatMessage = {
+          role: 'tool', toolCallId: call.id, toolName: call.name, content: toolContent,
+        };
+        siblingResults.push(message);
+        messages.push(message);
+      };
+      if (state.executed >= MAX_TOOL_CALLS_PER_RUN) {
+        finish(
+          { ...baseRecord, error: 'Tool call limit for this run reached.' },
+          JSON.stringify({ error: 'Tool call limit for this run reached. Answer with what you have.' }),
+        );
+        continue;
+      }
+      if (!toolNames.includes(call.name)) {
+        finish(
+          { ...baseRecord, error: 'Tool is not enabled for this agent.' },
+          JSON.stringify({ error: `Tool "${call.name}" is not enabled for this agent.` }),
+        );
+        continue;
+      }
+      let preparedCall: PreparedToolCall;
+      try {
+        preparedCall = this.toolServices!.tools.registry.prepare(call.name, call.args ?? {}, {
+          organizationId, userId: conversation.ownerId, role, agent,
+          signal: callbacks.signal,
+        });
+      } catch (err) {
+        const message = err instanceof ToolError ? err.message : 'Invalid tool arguments.';
+        finish({ ...baseRecord, error: message }, JSON.stringify({ error: message }));
+        continue;
+      }
+      if (preparedCall.sensitive) {
+        const record: ToolCallRecord = {
+          ...baseRecord,
+          args: redactForLog(preparedCall.args) as Record<string, unknown>,
+          status: 'awaiting_approval',
+        };
+        callbacks.onToolCall?.(record);
+        return {
+          toolCall: call, prepared: preparedCall,
+          contextMessages: messages, priorToolCalls: records, siblingResults,
+          remainingCalls: calls.slice(index + 1),
+        };
+      }
+      state.executed += 1;
+      const t0 = Date.now();
+      try {
+        const output = await this.toolServices!.tools.registry.execute(preparedCall, {
+          organizationId, userId: conversation.ownerId, role, agent,
+          signal: callbacks.signal,
+        });
+        if (call.name === 'knowledge_search' && output && typeof output === 'object'
+          && Array.isArray((output as { sources?: unknown }).sources)) {
+          sources.push(...((output as { sources: MessageSource[] }).sources));
+        }
+        const serialized = JSON.stringify(output ?? null);
+        finish({
+          ...baseRecord,
+          args: redactForLog(preparedCall.args) as Record<string, unknown>,
+          status: 'completed',
+          resultSummary: serialized.slice(0, 500),
+          durationMs: Date.now() - t0,
+        }, serialized);
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError' && callbacks.signal?.aborted) {
+          records.push({
+            ...baseRecord, status: 'failed', error: 'Cancelled by user.',
+            durationMs: Date.now() - t0,
+          });
+          throw err;
+        }
+        const message = err instanceof ToolError ? err.message : `Tool "${call.name}" failed.`;
+        finish({
+          ...baseRecord,
+          args: redactForLog(preparedCall.args) as Record<string, unknown>,
+          status: 'failed', error: message, durationMs: Date.now() - t0,
+        }, JSON.stringify({ error: message }));
+      }
+    }
+    return null;
+  }
+
+  /**
    * The tool-calling loop: model -> (tool calls -> execute -> results ->
    * model)* within round/call bounds. Sensitive calls pause the loop and
    * return an approval request instead of executing. Tool failures are
@@ -311,103 +431,21 @@ export class AgentRuntime {
       if (!result.toolCalls.length || !this.toolServices) break;
 
       messages.push({ role: 'assistant', content: result.content, toolCalls: result.toolCalls });
-      const siblingResults: ChatMessage[] = [];
-      for (const call of result.toolCalls) {
-        const startedAt = new Date();
-        const baseRecord: ToolCallRecord = {
-          id: call.id || `call-${records.length + 1}`,
-          name: call.name,
-          args: redactForLog(call.args ?? {}) as Record<string, unknown>,
-          status: 'failed',
-          startedAt: startedAt.toISOString(),
+      const state = { messages, records, sources, executed };
+      const pause = await this.processToolCalls(
+        prepared, result.toolCalls, toolNames as string[], state, callbacks);
+      executed = state.executed;
+      if (pause) {
+        const record: ToolCallRecord = {
+          id: pause.toolCall.id || `call-${records.length + 1}`,
+          name: pause.prepared.name,
+          args: redactForLog(pause.prepared.args) as Record<string, unknown>,
+          status: 'awaiting_approval',
+          startedAt: new Date().toISOString(),
         };
-        const finish = (record: ToolCallRecord, toolContent: string) => {
-          records.push(record);
-          callbacks.onToolCall?.(record);
-          const message: ChatMessage = {
-            role: 'tool', toolCallId: call.id, toolName: call.name, content: toolContent,
-          };
-          siblingResults.push(message);
-          messages.push(message);
+        return {
+          content, usage, toolCalls: [...records, record], sources, approval: pause,
         };
-        if (executed >= MAX_TOOL_CALLS_PER_RUN) {
-          finish(
-            { ...baseRecord, error: 'Tool call limit for this run reached.' },
-            JSON.stringify({ error: 'Tool call limit for this run reached. Answer with what you have.' }),
-          );
-          continue;
-        }
-        if (!toolNames.includes(call.name as never)) {
-          // Model asked for a tool that is not enabled/attached/configured
-          // for this agent: refuse, never execute.
-          finish(
-            { ...baseRecord, error: 'Tool is not enabled for this agent.' },
-            JSON.stringify({ error: `Tool "${call.name}" is not enabled for this agent.` }),
-          );
-          continue;
-        }
-        let preparedCall: PreparedToolCall;
-        try {
-          preparedCall = this.toolServices.tools.registry.prepare(call.name, call.args ?? {}, {
-            organizationId, userId: conversation.ownerId, role, agent,
-            signal: callbacks.signal,
-          });
-        } catch (err) {
-          const message = err instanceof ToolError ? err.message : 'Invalid tool arguments.';
-          finish({ ...baseRecord, error: message }, JSON.stringify({ error: message }));
-          continue;
-        }
-        if (preparedCall.sensitive) {
-          // Pause BEFORE executing: the user must approve this exact call.
-          const record: ToolCallRecord = {
-            ...baseRecord,
-            args: redactForLog(preparedCall.args) as Record<string, unknown>,
-            status: 'awaiting_approval',
-          };
-          callbacks.onToolCall?.(record);
-          return {
-            content, usage, toolCalls: [...records, record], sources,
-            approval: {
-              toolCall: call, prepared: preparedCall,
-              contextMessages: messages, priorToolCalls: records, siblingResults,
-            },
-          };
-        }
-        executed += 1;
-        const t0 = Date.now();
-        try {
-          const output = await this.toolServices.tools.registry.execute(preparedCall, {
-            organizationId, userId: conversation.ownerId, role, agent,
-            signal: callbacks.signal,
-          });
-          if (call.name === 'knowledge_search' && output && typeof output === 'object'
-            && Array.isArray((output as { sources?: unknown }).sources)) {
-            sources.push(...((output as { sources: MessageSource[] }).sources));
-          }
-          const serialized = JSON.stringify(output ?? null);
-          finish({
-            ...baseRecord,
-            args: redactForLog(preparedCall.args) as Record<string, unknown>,
-            status: 'completed',
-            resultSummary: serialized.slice(0, 500),
-            durationMs: Date.now() - t0,
-          }, serialized);
-        } catch (err) {
-          if (err instanceof Error && err.name === 'AbortError' && callbacks.signal?.aborted) {
-            // Stop during tool execution: keep the log honest, then abort.
-            records.push({
-              ...baseRecord, status: 'failed', error: 'Cancelled by user.',
-              durationMs: Date.now() - t0,
-            });
-            throw err;
-          }
-          const message = err instanceof ToolError ? err.message : `Tool "${call.name}" failed.`;
-          finish({
-            ...baseRecord,
-            args: redactForLog(preparedCall.args) as Record<string, unknown>,
-            status: 'failed', error: message, durationMs: Date.now() - t0,
-          }, JSON.stringify({ error: message }));
-        }
       }
     }
     return { content, usage, toolCalls: records, sources };
@@ -491,6 +529,7 @@ export class AgentRuntime {
           args: outcome.approval.prepared.args,
           contextMessages: outcome.approval.contextMessages,
           priorToolCalls: outcome.approval.priorToolCalls,
+          pendingToolCalls: outcome.approval.remainingCalls,
           status: 'pending',
           expiresAt: new Date(Date.now() + TOOL_APPROVAL_TTL_MS),
         });
@@ -663,10 +702,46 @@ export class AgentRuntime {
       }
     }
 
-    const outcome = await this.runLoop(prepared, messages, { signal: options.signal }, {
-      priorToolCalls: records,
-      executedCalls: records.filter((r) => r.status === 'completed' || r.status === 'failed').length,
-    });
+    // Resolve sibling calls that followed the sensitive one in the same
+    // model round before the next model round: execute them now (a further
+    // sensitive call pauses again with its own remaining calls), so the
+    // history sent to the provider never has unanswered tool calls.
+    const remainingCalls: ToolCall[] = (claimed.pendingToolCalls ?? [])
+      .filter((c) => c && typeof c.name === 'string')
+      .map((c) => ({ id: c.id ?? '', name: c.name, args: c.args ?? {} }));
+    let outcome: LoopOutcome;
+    if (remainingCalls.length > 0) {
+      const toolNames = await this.toolServices.tools.resolveForAgent(organizationId, agent, role);
+      const state = {
+        messages, records, sources: [] as MessageSource[],
+        executed: records.filter((r) => r.status === 'completed' || r.status === 'failed').length,
+      };
+      const pause = await this.processToolCalls(
+        prepared, remainingCalls, toolNames as string[], state, { signal: options.signal });
+      if (pause) {
+        const record: ToolCallRecord = {
+          id: pause.toolCall.id || `call-${records.length + 1}`,
+          name: pause.prepared.name,
+          args: redactForLog(pause.prepared.args) as Record<string, unknown>,
+          status: 'awaiting_approval',
+          startedAt: new Date().toISOString(),
+        };
+        outcome = {
+          content: '', toolCalls: [...records, record],
+          sources: state.sources, approval: pause,
+        };
+      } else {
+        outcome = await this.runLoop(prepared, messages, { signal: options.signal }, {
+          priorToolCalls: records, executedCalls: state.executed,
+        });
+        outcome.sources = [...state.sources, ...outcome.sources];
+      }
+    } else {
+      outcome = await this.runLoop(prepared, messages, { signal: options.signal }, {
+        priorToolCalls: records,
+        executedCalls: records.filter((r) => r.status === 'completed' || r.status === 'failed').length,
+      });
+    }
     const history = await this.messages.listByConversation(organizationId, conversation.id, 500);
     const userRecord = [...history].reverse().find((m) => m.role === 'user');
     if (outcome.approval) {
@@ -678,6 +753,7 @@ export class AgentRuntime {
         args: outcome.approval.prepared.args,
         contextMessages: outcome.approval.contextMessages,
         priorToolCalls: outcome.approval.priorToolCalls,
+          pendingToolCalls: outcome.approval.remainingCalls,
         status: 'pending',
         expiresAt: new Date(Date.now() + TOOL_APPROVAL_TTL_MS),
       });
@@ -705,6 +781,13 @@ export class AgentRuntime {
       toolCalls: outcome.toolCalls.length ? outcome.toolCalls : undefined,
       sources: outcome.sources.length ? outcome.sources : undefined,
     });
+    // Same best-effort memory extraction as a normal completed run: the
+    // original user message is the extraction source.
+    if (this.contextServices && agent.memoryEnabled && userRecord) {
+      await this.contextServices.memory
+        .extractAndStore(organizationId, agent.id, conversation.ownerId, userRecord.content)
+        .catch(() => 0);
+    }
     await this.conversations.touch(organizationId, conversation.id);
     return {
       userMessage: toMessageSummary(userRecord!),

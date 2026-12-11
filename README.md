@@ -313,7 +313,7 @@ approval for non-GET, calculator, date/time, read-only allow-listed
 database query, knowledge search, memory search), bounded runtime tool
 loop with persisted call log and SSE tool events, and the console UI
 (Tools page, per-agent tool attachment, in-chat call log and approvals).
-191 tests pass locally (vitest, 17 files).
+195 tests pass locally (vitest, 17 files).
 Automated tests use TEST ONLY fakes with scripted tool calls; live
 Gemini tool calling was verified separately — see "Live verification
 status" above.

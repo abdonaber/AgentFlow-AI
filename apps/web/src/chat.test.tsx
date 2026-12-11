@@ -74,6 +74,63 @@ describe('Chat panel history', () => {
     expect((screen.getByLabelText('Message Support assistant') as HTMLTextAreaElement).disabled).toBe(false);
   });
 
+  it('restores a pending tool approval card when a conversation reloads', async () => {
+    seedSession();
+    const conversation = makeConversation();
+    const messages = [
+      makeMessage({ id: 'm1', content: 'Post to the webhook' }),
+      makeMessage({
+        id: 'm2', role: 'assistant', content: '', status: 'incomplete',
+        toolCalls: [{
+          id: 'tc-1', name: 'http_request',
+          args: { url: 'https://api.example.com/hook', method: 'POST' },
+          status: 'awaiting_approval', approvalId: 'appr-9',
+          startedAt: '2026-01-03T00:00:01.000Z',
+        }],
+      }),
+    ];
+    const { calls } = mockFetch((call) => {
+      if (call.url.startsWith('/api/v1/agents/agent-1/conversations')) {
+        return conversationsPage([conversation]);
+      }
+      if (call.url === '/api/v1/conversations/conv-1') {
+        return jsonResponse({
+          data: {
+            conversation, messages,
+            pendingApproval: {
+              id: 'appr-9', conversationId: 'conv-1', messageId: 'm2',
+              toolName: 'http_request',
+              args: { url: 'https://api.example.com/hook', method: 'POST' },
+              expiresAt: '2026-01-03T00:15:00.000Z',
+            },
+          },
+        });
+      }
+      if (call.method === 'POST' && call.url === '/api/v1/conversations/conv-1/tool-approvals/appr-9') {
+        return jsonResponse({
+          data: {
+            userMessage: messages[0],
+            assistantMessage: makeMessage({
+              id: 'm2', role: 'assistant', content: 'Posted.', status: 'complete',
+            }),
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch ${call.method} ${call.url}`);
+    });
+
+    render(<ChatPanel agent={agent} providerConfigured />);
+    fireEvent.click(await screen.findByRole('button', { name: /^Refund question/ }));
+
+    // The approval card (with both decisions) is back after reload.
+    expect(await screen.findByText(/Approval required/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    expect(await screen.findByText('Posted.')).toBeTruthy();
+    expect(calls.some((c) => c.url.includes('/tool-approvals/appr-9'))).toBe(true);
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull());
+  });
+
   it('shows the tool-call log inside assistant bubbles with status, duration and details', async () => {
     seedSession();
     const conversation = makeConversation();

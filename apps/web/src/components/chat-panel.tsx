@@ -139,6 +139,9 @@ export function ChatPanel({ agent, providerConfigured }: ChatPanelProps) {
       const detail = await getConversation(conversationId);
       if (activeIdRef.current !== conversationId) return;
       setMessages(detail.messages);
+      // Restore a still-pending sensitive-tool approval (e.g. after a
+      // page reload) so its Approve/Reject card comes back.
+      setPendingApproval(detail.pendingApproval ?? null);
       setMessagesState('ready');
     } catch (cause) {
       if (activeIdRef.current !== conversationId) return;
@@ -338,7 +341,10 @@ export function ChatPanel({ agent, providerConfigured }: ChatPanelProps) {
           // reload fails, keep the local partial and mark it incomplete.
           try {
             const detail = await getConversation(conversationId);
-            if (activeIdRef.current === conversationId) setMessages(detail.messages);
+            if (activeIdRef.current === conversationId) {
+              setMessages(detail.messages);
+              setPendingApproval(detail.pendingApproval ?? null);
+            }
           } catch {
             if (activeIdRef.current === conversationId) {
               setMessages((current) =>

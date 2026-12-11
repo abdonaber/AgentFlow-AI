@@ -193,7 +193,7 @@ export function createApp(deps: AppDeps): Express {
         ? (orgId, agentId) => deps.toolApprovals!.deleteByAgent(orgId, agentId)
         : undefined,
     }),
-    conversations: new ConversationService(deps.agents, deps.conversations, deps.messages),
+    conversations: new ConversationService(deps.agents, deps.conversations, deps.messages, deps.toolApprovals),
     runtime: new AgentRuntime(
       deps.agents, deps.conversations, deps.messages,
       deps.providerFactory ?? createDefaultProviderFactory(config),

@@ -233,6 +233,9 @@ export interface ToolApprovalDoc {
   contextMessages: unknown[];
   /** Tool-call records accumulated before the pause. */
   priorToolCalls: ToolCallRecord[];
+  /** Sibling calls from the same model round after the sensitive one,
+   *  resolved on resume so no tool call is left unanswered. */
+  pendingToolCalls: Array<{ id: string; name: string; args: Record<string, unknown> }>;
   status: 'pending' | 'approved' | 'rejected' | 'expired';
   expiresAt: Date;
   createdAt: Date; updatedAt: Date;
@@ -257,6 +260,7 @@ const toolApprovalSchema = new Schema<ToolApprovalDoc>({
   args: { type: Schema.Types.Mixed, default: {} },
   contextMessages: { type: [Schema.Types.Mixed], default: [] },
   priorToolCalls: { type: Schema.Types.Mixed, default: [] },
+  pendingToolCalls: { type: Schema.Types.Mixed, default: [] },
   status: { type: String, enum: ['pending', 'approved', 'rejected', 'expired'], required: true, default: 'pending' },
   expiresAt: { type: Date, required: true },
 }, { timestamps: true });

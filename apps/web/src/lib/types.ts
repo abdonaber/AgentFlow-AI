@@ -175,6 +175,9 @@ export interface Message {
 export interface ConversationDetail {
   conversation: Conversation;
   messages: Message[];
+  /** Sensitive tool call still awaiting the user's decision, restored
+   *  after reload / conversation switch (Phase 4). */
+  pendingApproval?: ToolApprovalInfo;
 }
 
 export interface StreamDone {
