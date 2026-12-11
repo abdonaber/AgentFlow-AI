@@ -65,11 +65,13 @@ heartbeat comments, client disconnect aborts the provider request).
 User messages are persisted before the run; assistant replies are always
 persisted as complete/incomplete/failed. Cross-tenant resources read as
 404; only an agent's owner or an org admin/owner can modify/delete it.
-Full endpoint and authorization details: `apps/api/README.md`. No real
-provider call has been exercised yet (no real keys in this repo); runtime
-and streaming are tested against an injected fake provider marked
-TEST ONLY, while signal/timeout forwarding into LangChain is unit-tested
-against a stub chat model.
+Full endpoint and authorization details: `apps/api/README.md`. Automated
+tests run the runtime and streaming against an injected fake provider
+marked TEST ONLY, and signal/timeout forwarding into LangChain is
+unit-tested against a stub chat model; a separate live verification with a
+real Google Gemini API key (held in secure storage, never in this repo)
+has exercised the real provider path — see "Live verification status"
+below.
 
 ## Local development
 
@@ -114,6 +116,36 @@ verifies data written before the restart survives. Host ports are
 configurable via `AGENTFLOW_API_PORT` / `AGENTFLOW_MONGO_PORT` /
 `AGENTFLOW_REDIS_PORT` (defaults 4000/27017/6379).
 
+### Live verification status
+
+Automated tests use mocks/fakes where needed (an injected fake provider
+marked TEST ONLY for runtime/streaming, a stub chat model for
+signal/timeout forwarding, mocked `fetch` in web tests). Separately, a
+live verification was run with a real Google Gemini API key held in
+secure storage (never committed, printed, or logged), using model
+`gemini-2.5-flash` through the application's own provider adapter and
+runtime. It proved:
+
+- a real connection to Google Gemini and a real model reply, persisted
+  as a `complete` assistant message;
+- real SSE streaming: the reply arrived incrementally as `token` events
+  (12 streaming chunks in the final re-test after the model-catalog fix),
+  followed by a `done` event;
+- Stop/cancellation: interrupting a long generation halted the stream
+  and the partial reply was persisted honestly as `incomplete`;
+- conversation persistence: messages were re-fetched in order after a
+  reload-equivalent request, and continuing the conversation used the
+  prior context correctly.
+
+Transparency limits: that local live run had no MongoDB/Redis/Docker
+available, so the app ran on in-memory repositories; real MongoDB and
+Redis were therefore not exercised in that run. The Docker Compose CI
+jobs (`docker-smoke`, `compose-smoke`) do run against real MongoDB
+(replica set) and Redis, but CI evidence is not a substitute for testing
+against actual production services. Claude and OpenAI have not been
+live-verified with real keys yet, so not every external integration has
+been exercised for real.
+
 ## Engineering decisions (ADR summary)
 
 1. **Bun workspaces monorepo** — one lockfile, fast installs, proven in
@@ -146,13 +178,15 @@ timeout, classified safe provider errors), SSE streaming with heartbeat
 and client-cancel propagation, providers catalog endpoint, stricter rate
 limits on creation/runs, and the console UI for all of it (sign-in /
 sign-up, agents list/form/detail, streaming chat with Stop, previous
-conversations, settings). 117 tests pass locally (vitest, 12 files);
-runtime/streaming are tested against an injected fake provider marked
-TEST ONLY — no live provider call has been exercised yet.
+conversations, settings). 117 tests pass locally (vitest, 12 files).
+Automated tests use an injected fake provider marked TEST ONLY where a
+provider is needed; live Gemini verification was done separately with a
+real API key (see "Live verification status" above).
 
-Next phases: live provider verification with real keys, RAG ingestion +
-vector search, memory, real tool calling, workflow builder/execution,
-invitations and billing, Arabic localization.
+Next phases: live verification of the remaining providers (Claude,
+OpenAI) with real keys, RAG ingestion + vector search, memory, real tool
+calling, workflow builder/execution, invitations and billing, Arabic
+localization.
 
 ## Security notes
 
