@@ -36,6 +36,8 @@ export const API_ERROR_CODES = {
   PROVIDER_INVALID_REQUEST: 'PROVIDER_INVALID_REQUEST',
   UNSUPPORTED_MODEL: 'UNSUPPORTED_MODEL',
   EMBEDDING_NOT_CONFIGURED: 'EMBEDDING_NOT_CONFIGURED',
+  TOOL_NOT_CONFIGURED: 'TOOL_NOT_CONFIGURED',
+  TOOL_APPROVAL_REQUIRED: 'TOOL_APPROVAL_REQUIRED',
   UNSUPPORTED_FILE_TYPE: 'UNSUPPORTED_FILE_TYPE',
   FILE_TOO_LARGE: 'FILE_TOO_LARGE',
 } as const;
@@ -95,6 +97,22 @@ export interface MembershipSummary {
 export interface MemberSummary extends MembershipSummary { user: UserSummary }
 export interface AuthTokens { accessToken: string; refreshToken: string; tokenType: 'Bearer'; expiresIn: number }
 
+/* ------------------------------------------------------ tools (Phase 4) */
+/** Built-in tool names (registry in apps/api). Agent toolNames and
+ *  organization tool settings may only reference these. */
+export const TOOL_NAMES = [
+  'web_search', 'http_request', 'calculator', 'date_time',
+  'mongodb_query', 'knowledge_search', 'memory_search',
+] as const;
+export type ToolName = (typeof TOOL_NAMES)[number];
+export const toolNameSchema = z.enum(TOOL_NAMES);
+/** Safe, read-only tools a new agent gets by default. External-effect tools
+ *  (web_search, http_request, mongodb_query) are opt-in per agent and can
+ *  also be disabled organization-wide by an admin. */
+export const DEFAULT_AGENT_TOOLS: readonly ToolName[] = [
+  'calculator', 'date_time', 'knowledge_search', 'memory_search',
+];
+
 /* ------------------------------------------------- agents (Phase 2) */
 export const PROVIDER_NAMES = ['anthropic', 'openai', 'google'] as const;
 export type ProviderName = (typeof PROVIDER_NAMES)[number];
@@ -132,6 +150,7 @@ const agentFields = {
   metadata: agentMetadataSchema,
   memoryEnabled: z.boolean(),
   knowledgeBaseIds: z.array(z.string().trim().min(1).max(64)).max(20),
+  toolNames: z.array(z.string().trim().min(1).max(64)).max(20),
 };
 
 export const createAgentSchema = z.object({
@@ -146,6 +165,7 @@ export const createAgentSchema = z.object({
   metadata: agentFields.metadata.default({}),
   memoryEnabled: agentFields.memoryEnabled.default(true),
   knowledgeBaseIds: agentFields.knowledgeBaseIds.default([]),
+  toolNames: agentFields.toolNames.default([...DEFAULT_AGENT_TOOLS]),
 });
 export type CreateAgentInput = z.infer<typeof createAgentSchema>;
 
@@ -161,6 +181,7 @@ export const updateAgentSchema = z.object({
   metadata: agentFields.metadata.optional(),
   memoryEnabled: agentFields.memoryEnabled.optional(),
   knowledgeBaseIds: agentFields.knowledgeBaseIds.optional(),
+  toolNames: agentFields.toolNames.optional(),
 }).refine((v) => Object.values(v).some((x) => x !== undefined), 'At least one field must be provided');
 export type UpdateAgentInput = z.infer<typeof updateAgentSchema>;
 
@@ -200,6 +221,7 @@ export interface Agent {
   metadata: Record<string, unknown>;
   memoryEnabled: boolean;
   knowledgeBaseIds: string[];
+  toolNames: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -232,6 +254,7 @@ export interface Message {
   usage?: MessageUsage;
   sources?: MessageSource[];
   contextWarnings?: string[];
+  toolCalls?: ToolCallRecord[];
   createdAt: string;
 }
 export interface ProviderInfo {
@@ -245,10 +268,14 @@ export interface ProviderInfo {
 /** Wire format: `event: token\ndata: {"delta":"..."}\n\n` etc. Heartbeats
  *  are SSE comments (`: heartbeat`) and carry no event. */
 export interface StreamTokenEvent { delta: string }
-export interface StreamDoneEvent { userMessage: Message; assistantMessage: Message }
+export interface StreamDoneEvent { userMessage: Message; assistantMessage: Message; approval?: ToolApprovalInfo }
+export interface StreamToolCallEvent { toolCall: ToolCallRecord }
+export interface StreamApprovalEvent { approval: ToolApprovalInfo; userMessage: Message; assistantMessage: Message }
 export interface StreamErrorEvent { code: string; message: string; assistantMessage?: Message }
 export type AgentStreamEvent =
   | { event: 'token'; data: StreamTokenEvent }
+  | { event: 'tool_call'; data: StreamToolCallEvent }
+  | { event: 'approval_required'; data: StreamApprovalEvent }
   | { event: 'done'; data: StreamDoneEvent }
   | { event: 'error'; data: StreamErrorEvent };
 
@@ -307,3 +334,57 @@ export interface KnowledgeDocument {
   createdAt: string;
   updatedAt: string;
 }
+
+/* ------------------------------------------------------ tools (Phase 4) */
+/** Built-in tool names (registry in apps/api). Agent toolNames and
+ *  organization tool settings may only reference these. */
+export interface ToolInfo {
+  name: ToolName;
+  title: string;
+  description: string;
+  category: string;
+  /** JSON Schema of the tool inputs (what the model sees). */
+  parameters: Record<string, unknown>;
+  outputDescription: string;
+  /** Organization-level switch (admin-controlled). */
+  orgEnabled: boolean;
+  /** False when a required service/key is not configured on the server. */
+  configured: boolean;
+  configurationHint?: string;
+  /** Calls may have external effects and can require user approval. */
+  sensitive: boolean;
+  defaultEnabledForAgent: boolean;
+  minRole: Role;
+}
+export const updateToolSettingSchema = z.object({ enabled: z.boolean() });
+export type UpdateToolSettingInput = z.infer<typeof updateToolSettingSchema>;
+
+export const TOOL_CALL_STATUSES = [
+  'completed', 'failed', 'awaiting_approval', 'denied',
+] as const;
+export type ToolCallStatus = (typeof TOOL_CALL_STATUSES)[number];
+/** One executed (or pending/denied) tool call, persisted on the assistant
+ *  message. Args are size-bounded and secret-redacted before storage. */
+export interface ToolCallRecord {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  status: ToolCallStatus;
+  resultSummary?: string;
+  error?: string;
+  durationMs?: number;
+  startedAt: string;
+  approvalId?: string;
+}
+export interface ToolApprovalInfo {
+  id: string;
+  conversationId: string;
+  messageId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  expiresAt: string;
+}
+export const toolApprovalDecisionSchema = z.object({
+  decision: z.enum(['approve', 'reject']),
+});
+export type ToolApprovalDecisionInput = z.infer<typeof toolApprovalDecisionSchema>;

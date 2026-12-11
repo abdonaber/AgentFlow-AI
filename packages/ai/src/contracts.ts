@@ -3,7 +3,10 @@
  *
  * Phase 3 implements Memory + RAG in apps/api (MongoDB persistence, Atlas
  * $vectorSearch when configured, documented in-app cosine fallback) on top
- * of these shapes. The Tools registry remains a contract for a later phase.
+ * of these shapes. Phase 4 implements tool calling: this package advertises
+ * tools to the model (ToolSpec via ChatOptions.tools, bindTools in
+ * providers.ts) and surfaces requested calls; the registry, persistence and
+ * execution live in apps/api on top of the ToolDefinition contract below.
  */
 import type { EmbeddingResult } from './types.js';
 
@@ -19,11 +22,12 @@ export interface ToolContext {
 export interface ToolDefinition<Args = Record<string, unknown>> {
   name: string;
   description: string;
-  /** JSON-schema-like description of Args, for model tool-calling (later phase). */
+  /** JSON Schema of Args; advertised to the model as a ToolSpec (types.ts). */
   parameters?: Record<string, unknown>;
   execute(args: Args, context: ToolContext): Promise<unknown>;
 }
-/** NEXT PHASE: persistent, tenant-scoped tool registry. Not implemented yet. */
+/** Persistent, tenant-scoped tool registry — implemented in apps/api
+ *  (Phase 4); this package only defines the contract. */
 export interface ToolRegistry {
   register(tool: ToolDefinition): void;
   get(name: string): ToolDefinition | undefined;

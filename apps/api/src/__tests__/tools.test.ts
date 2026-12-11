@@ -1,0 +1,688 @@
+import request from 'supertest';
+import { describe, expect, it } from 'vitest';
+import { createApp } from '../app.js';
+import { evaluateExpression } from '../tools/calculator.js';
+import { isPublicIp, safeHttpRequest, SafeHttpError } from '../tools/http.js';
+import { ToolsRegistry, ToolError, type ToolDependencies } from '../tools/registry.js';
+import {
+  makeDeps, makeFakeEmbedder, makeFakeProviderFactory, testConfig,
+  type FakeProviderBehavior,
+} from './helpers.js';
+
+/**
+ * Phase 4 tests. The LLM provider and embedder are TEST ONLY fakes with
+ * scripted tool calls: they prove registry/policy/execution plumbing,
+ * isolation and honest failure handling — never a live integration.
+ * Live Gemini tool calling is verified separately (README).
+ */
+function makeApp(opts: {
+  behavior?: FakeProviderBehavior;
+  env?: Record<string, string | undefined>;
+  toolDependencyOverrides?: Partial<ToolDependencies>;
+} = {}) {
+  const deps = makeDeps(testConfig(opts.env));
+  const fake = makeFakeProviderFactory(opts.behavior);
+  const app = createApp({
+    ...deps,
+    readiness: { mongo: () => true, redis: () => true },
+    providerFactory: fake.factory,
+    embedder: makeFakeEmbedder(),
+    toolDependencyOverrides: opts.toolDependencyOverrides,
+  });
+  return { app, deps, fake };
+}
+type App = ReturnType<typeof makeApp>['app'];
+
+async function registerUser(app: App, email: string, org: string) {
+  const res = await request(app).post('/api/v1/auth/register')
+    .send({ name: 'User', email, password: 'long-enough-123', organizationName: org }).expect(201);
+  const { tokens, organization, user } = res.body.data;
+  return {
+    tokens, organization, user,
+    headers: { authorization: `Bearer ${tokens.accessToken}`, 'x-organization-id': organization.id },
+  };
+}
+async function createAgent(app: App, headers: Record<string, string>, extra: Record<string, unknown> = {}) {
+  const res = await request(app).post('/api/v1/agents').set(headers)
+    .send({ name: 'Bot', provider: 'google', model: 'gemini-2.5-flash', ...extra }).expect(201);
+  return res.body.data;
+}
+async function createConversation(app: App, headers: Record<string, string>, agentId: string) {
+  const res = await request(app).post(`/api/v1/agents/${agentId}/conversations`)
+    .set(headers).send({}).expect(201);
+  return res.body.data;
+}
+function send(app: App, headers: Record<string, string>, conversationId: string, content = 'hi') {
+  return request(app).post(`/api/v1/conversations/${conversationId}/messages`)
+    .set(headers).send({ content });
+}
+
+/* ------------------------------------------------------------ calculator */
+describe('calculator (safe parser, no eval)', () => {
+  it('evaluates arithmetic, precedence, functions and constants', () => {
+    expect(evaluateExpression('2 + 3 * 4')).toBe(14);
+    expect(evaluateExpression('(2 + 3) * 4')).toBe(20);
+    expect(evaluateExpression('2^3^2')).toBe(512);
+    expect(evaluateExpression('sqrt(144) + max(1, 9, 3)')).toBe(21);
+    expect(evaluateExpression('-5 + abs(-2)')).toBe(-3);
+    expect(evaluateExpression('10 % 3')).toBe(1);
+    expect(evaluateExpression('pi')).toBeCloseTo(Math.PI);
+  });
+  it('rejects code, identifiers, division by zero and deep nesting', () => {
+    for (const bad of [
+      'process.exit(1)', 'constructor', '1;2', 'x + 1', 'eval(1)',
+      '1/0', '', '((1)', '1 +', 'foo(1)', '('.repeat(40) + '1' + ')'.repeat(40),
+    ]) {
+      expect(() => evaluateExpression(bad), bad).toThrow();
+    }
+  });
+});
+
+/* ------------------------------------------------------------------ SSRF */
+describe('SSRF protection', () => {
+  it('classifies public vs private/reserved IPs (v4, v6, mapped)', () => {
+    for (const ip of ['8.8.8.8', '1.1.1.1', '93.184.216.34', '2606:4700:4700::1111']) {
+      expect(isPublicIp(ip), ip).toBe(true);
+    }
+    for (const ip of [
+      '127.0.0.1', '10.0.0.5', '172.16.0.1', '192.168.1.1', '169.254.169.254',
+      '100.64.0.1', '0.0.0.0', '224.0.0.1', '255.255.255.255', '192.0.2.1',
+      '::1', '::', 'fe80::1', 'fc00::1', 'fd12::1', 'ff02::1',
+      '::ffff:127.0.0.1', '::ffff:10.0.0.1', '2002:7f00:1::1', '2001:db8::1',
+    ]) {
+      expect(isPublicIp(ip), ip).toBe(false);
+    }
+  });
+
+  const okTransport = async () => ({
+    status: 200, headers: { 'content-type': 'text/plain' }, body: 'ok', truncated: false,
+  });
+
+  it('blocks literal private IPs, metadata hosts, credentials and odd ports', async () => {
+    const base = { method: 'GET', timeoutMs: 1000, transport: okTransport };
+    for (const url of [
+      'http://127.0.0.1/admin', 'http://169.254.169.254/latest/meta-data/',
+      'https://metadata.google.internal/', 'http://localhost:4000/',
+      'https://user:pass@example.com/', 'ftp://example.com/',
+      'https://example.com:8443/', 'http://[::1]/', 'http://10.1.2.3/',
+    ]) {
+      await expect(safeHttpRequest(url, base), url).rejects.toBeInstanceOf(SafeHttpError);
+    }
+  });
+
+  it('blocks DNS names resolving to private addresses (rebinding/mixed)', async () => {
+    await expect(safeHttpRequest('https://evil.example.com/', {
+      method: 'GET', timeoutMs: 1000, transport: okTransport,
+      resolve: async () => [{ address: '93.184.216.34', family: 4 }, { address: '127.0.0.1', family: 4 }],
+    })).rejects.toMatchObject({ code: 'blocked_url' });
+  });
+
+  it('connects to the validated IP and revalidates redirects', async () => {
+    const seen: string[] = [];
+    const result = await safeHttpRequest('https://example.com/start', {
+      method: 'GET', timeoutMs: 1000,
+      resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+      transport: async (req) => {
+        seen.push(`${req.url.hostname}->${req.ip}`);
+        if (req.url.pathname === '/start') {
+          return { status: 302, headers: { location: 'https://example.com/final' }, body: '', truncated: false };
+        }
+        return { status: 200, headers: {}, body: 'done', truncated: false };
+      },
+    });
+    expect(result.body).toBe('done');
+    expect(result.redirects).toBe(1);
+    expect(seen).toEqual(['example.com->93.184.216.34', 'example.com->93.184.216.34']);
+
+    // Redirect into the internal network is blocked on the second hop.
+    await expect(safeHttpRequest('https://example.com/start', {
+      method: 'GET', timeoutMs: 1000,
+      resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+      transport: async () => ({
+        status: 302, headers: { location: 'http://169.254.169.254/latest/meta-data/' },
+        body: '', truncated: false,
+      }),
+    })).rejects.toMatchObject({ code: 'blocked_url' });
+  });
+
+  it('enforces the host allow-list when configured', async () => {
+    await expect(safeHttpRequest('https://other.example.net/', {
+      method: 'GET', timeoutMs: 1000, transport: okTransport,
+      allowedHosts: ['api.example.com', '*.trusted.example.com'],
+      resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+    })).rejects.toMatchObject({ code: 'blocked_url' });
+    const ok = await safeHttpRequest('https://sub.trusted.example.com/', {
+      method: 'GET', timeoutMs: 1000, transport: okTransport,
+      allowedHosts: ['*.trusted.example.com'],
+      resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+    });
+    expect(ok.status).toBe(200);
+  });
+});
+
+/* --------------------------------------------------------- registry unit */
+describe('tools registry', () => {
+  function registry(overrides: Partial<ToolDependencies> = {}) {
+    const deps = makeDeps();
+    return new ToolsRegistry({
+      agents: deps.agents, knowledgeBases: deps.knowledgeBases, memories: deps.memories,
+      search: {}, httpAllowedHosts: [], timeoutMs: 1000, ...overrides,
+    });
+  }
+  const ctx = (deps: ReturnType<typeof makeDeps>, role: 'owner' | 'admin' | 'member' = 'member') => ({
+    organizationId: 'org-1', userId: 'user-1', role,
+    agent: {
+      id: 'agent-1', organizationId: 'org-1', ownerId: 'user-1', name: 'Bot',
+      description: '', instructions: '', provider: 'google' as const, model: 'gemini-2.5-flash',
+      temperature: 0.7, maxOutputTokens: 1024, status: 'active' as const, metadata: {},
+      memoryEnabled: true, knowledgeBaseIds: [], toolNames: [],
+      createdAt: new Date(), updatedAt: new Date(),
+    },
+    deps,
+  });
+
+  it('catalog lists all seven tools with schemas and honest configured flags', () => {
+    const catalog = registry().catalog();
+    expect(catalog.map((t) => t.name)).toEqual([
+      'web_search', 'http_request', 'calculator', 'date_time',
+      'mongodb_query', 'knowledge_search', 'memory_search',
+    ]);
+    const web = catalog.find((t) => t.name === 'web_search')!;
+    expect(web.configured).toBe(false);
+    expect(web.configurationHint).toContain('TAVILY_API_KEY');
+    expect(catalog.find((t) => t.name === 'http_request')!.sensitive).toBe(true);
+    for (const tool of catalog) {
+      expect(tool.parameters).toMatchObject({ type: 'object' });
+      expect(tool.outputDescription.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('prepare validates args, rejects operators and unknown tools', () => {
+    const deps = makeDeps();
+    const reg = registry();
+    const c = ctx(deps);
+    expect(reg.prepare('calculator', { expression: '1+1' }, c).sensitive).toBe(false);
+    expect(reg.prepare('http_request', { url: 'https://example.com', method: 'POST' }, c).sensitive).toBe(true);
+    expect(reg.prepare('http_request', { url: 'https://example.com' }, c).sensitive).toBe(false);
+    expect(() => reg.prepare('nope', {}, c)).toThrow(ToolError);
+    expect(() => reg.prepare('calculator', { expression: 42 }, c)).toThrow(/Invalid arguments/);
+    expect(() => reg.prepare('calculator', { expression: '1', extra: true }, c)).toThrow(/Invalid arguments/);
+    expect(() => reg.prepare('mongodb_query', { collection: 'agents', filter: { $where: '1' } }, c))
+      .toThrow(/not allowed/);
+    expect(() => reg.prepare('mongodb_query', { collection: 'users' }, c)).toThrow(/Invalid arguments/);
+    expect(() => reg.prepare('web_search', { query: 'x' }, c)).toThrow(/not configured|TAVILY/);
+    expect(() => reg.prepare('http_request', {
+      url: 'https://example.com', headers: { authorization: 'Bearer x' },
+    }, c)).toThrow(/Invalid arguments/);
+  });
+
+  it('date_time now/add/diff/format with timezone validation', async () => {
+    const deps = makeDeps();
+    const reg = registry();
+    const c = ctx(deps);
+    const now = await reg.execute(reg.prepare('date_time', { operation: 'now', timezone: 'Asia/Dubai' }, c), c) as { timezone: string };
+    expect(now.timezone).toBe('Asia/Dubai');
+    const added = await reg.execute(reg.prepare('date_time', {
+      operation: 'add', iso: '2026-12-11T00:00:00Z', amount: 2, unit: 'days',
+    }, c), c) as { iso: string };
+    expect(added.iso).toBe('2026-12-13T00:00:00.000Z');
+    const diff = await reg.execute(reg.prepare('date_time', {
+      operation: 'diff', iso: '2026-12-11T00:00:00Z', otherIso: '2026-12-12T12:00:00Z',
+    }, c), c) as { diffHours: number };
+    expect(diff.diffHours).toBe(36);
+    await expect(reg.execute(reg.prepare('date_time', {
+      operation: 'now', timezone: 'Not/AZone',
+    }, c), c)).rejects.toThrow(/timezone/);
+  });
+
+  it('web search uses the configured provider and never fakes results', async () => {
+    const deps = makeDeps();
+    const c = ctx(deps);
+    const reg = registry({
+      search: { tavilyApiKey: 'test-key' },
+      fetchFn: (async (url: string, init?: RequestInit) => {
+        expect(String(url)).toBe('https://api.tavily.com/search');
+        expect(JSON.parse(String(init?.body)).query).toBe('agentflow');
+        return new Response(JSON.stringify({
+          results: [{ title: 'T', url: 'https://example.com/a', content: 'snippet' }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as typeof fetch,
+    });
+    const out = await reg.execute(reg.prepare('web_search', { query: 'agentflow' }, c), c) as {
+      results: Array<{ url: string }>;
+    };
+    expect(out.results[0]!.url).toBe('https://example.com/a');
+
+    const failing = registry({
+      search: { braveApiKey: 'test-key' },
+      fetchFn: (async () => new Response('secret body', { status: 401 })) as typeof fetch,
+    });
+    await expect(failing.execute(failing.prepare('web_search', { query: 'x' }, c), c))
+      .rejects.toThrow(/HTTP 401/);
+  });
+
+  it('tool timeout is enforced', async () => {
+    const deps = makeDeps();
+    const c = ctx(deps);
+    const reg = registry({
+      timeoutMs: 50,
+      httpResolve: async () => [{ address: '93.184.216.34', family: 4 }],
+      httpTransport: () => new Promise(() => undefined), // never settles
+    });
+    await expect(reg.execute(
+      reg.prepare('http_request', { url: 'https://example.com/slow' }, c), c,
+    )).rejects.toThrow(/execution limit/);
+  });
+});
+
+/* ------------------------------------------------------------ HTTP flows */
+describe('tool calling in runtime', () => {
+  it('model calls calculator, result returns to model, log persisted', async () => {
+    const { app, fake } = makeApp({
+      behavior: {
+        chatContent: 'The answer is 42.',
+        toolCallScript: [[{ id: 'c1', name: 'calculator', args: { expression: '6 * 7' } }]],
+      },
+    });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const agent = await createAgent(app, a.headers);
+    expect(agent.toolNames).toEqual(['calculator', 'date_time', 'knowledge_search', 'memory_search']);
+    const conv = await createConversation(app, a.headers, agent.id);
+    const res = await send(app, a.headers, conv.id, 'what is 6*7?').expect(200);
+    expect(res.body.data.assistantMessage.content).toBe('The answer is 42.');
+    expect(res.body.data.assistantMessage.toolCalls).toMatchObject([
+      { name: 'calculator', status: 'completed', args: { expression: '6 * 7' } },
+    ]);
+    // Second model round received the tool result.
+    const secondRound = fake.calls[1]!.messages;
+    expect(secondRound.some((m) => m.role === 'tool' && m.content.includes('42'))).toBe(true);
+    // Tools offered to the model were exactly the agent defaults.
+    // All four defaults are offered (memory/knowledge services are wired).
+    expect(fake.calls[0]!.options?.tools?.map((t) => t.name).sort())
+      .toEqual(['calculator', 'date_time', 'knowledge_search', 'memory_search']);
+  });
+
+  it('multiple tool calls across rounds within limits', async () => {
+    const { app } = makeApp({
+      behavior: {
+        chatContent: 'done',
+        toolCallScript: [
+          [{ id: 'c1', name: 'calculator', args: { expression: '1+1' } }],
+          [{ id: 'c2', name: 'date_time', args: { operation: 'now', timezone: 'UTC' } }],
+        ],
+      },
+    });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const agent = await createAgent(app, a.headers);
+    const conv = await createConversation(app, a.headers, agent.id);
+    const res = await send(app, a.headers, conv.id).expect(200);
+    expect(res.body.data.assistantMessage.toolCalls.map((t: { name: string }) => t.name))
+      .toEqual(['calculator', 'date_time']);
+    expect(res.body.data.assistantMessage.toolCalls.every(
+      (t: { status: string }) => t.status === 'completed')).toBe(true);
+  });
+
+  it('refuses tools not attached to the agent or disabled org-wide', async () => {
+    const { app } = makeApp({
+      behavior: {
+        chatContent: 'ok',
+        toolCallScript: [[{ id: 'c1', name: 'http_request', args: { url: 'https://example.com' } }]],
+      },
+    });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const agent = await createAgent(app, a.headers); // http_request not attached
+    const conv = await createConversation(app, a.headers, agent.id);
+    const res = await send(app, a.headers, conv.id).expect(200);
+    expect(res.body.data.assistantMessage.toolCalls[0]).toMatchObject({
+      name: 'http_request', status: 'failed',
+    });
+    expect(res.body.data.assistantMessage.toolCalls[0].error).toContain('not enabled');
+  });
+
+  it('org admin can disable a tool; members cannot; other org unaffected', async () => {
+    const { app } = makeApp({
+      behavior: {
+        chatContent: 'ok',
+        toolCallScript: [[{ id: 'c1', name: 'calculator', args: { expression: '1+1' } }]],
+      },
+    });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const list = await request(app).get('/api/v1/tools').set(a.headers).expect(200);
+    expect(list.body.data.items).toHaveLength(7);
+    expect(list.body.data.items.find((t: { name: string }) => t.name === 'web_search'))
+      .toMatchObject({ configured: false, orgEnabled: true });
+
+    const disabled = await request(app).patch('/api/v1/tools/calculator')
+      .set(a.headers).send({ enabled: false }).expect(200);
+    expect(disabled.body.data.orgEnabled).toBe(false);
+
+    const agent = await createAgent(app, a.headers);
+    const conv = await createConversation(app, a.headers, agent.id);
+    const res = await send(app, a.headers, conv.id).expect(200);
+    expect(res.body.data.assistantMessage.toolCalls[0].status).toBe('failed');
+
+    // A second organization still has calculator enabled.
+    const b = await registerUser(app, 'b@example.com', 'Org B');
+    const listB = await request(app).get('/api/v1/tools').set(b.headers).expect(200);
+    expect(listB.body.data.items.find((t: { name: string }) => t.name === 'calculator').orgEnabled)
+      .toBe(true);
+    await request(app).patch('/api/v1/tools/nope').set(b.headers)
+      .send({ enabled: false }).expect(404);
+  });
+
+  it('agent toolNames validated against registry', async () => {
+    const { app } = makeApp();
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    await request(app).post('/api/v1/agents').set(a.headers)
+      .send({
+        name: 'Bot', provider: 'google', model: 'gemini-2.5-flash',
+        toolNames: ['calculator', 'shell'],
+      }).expect(422);
+    const agent = await createAgent(app, a.headers, { toolNames: ['http_request', 'http_request'] });
+    expect(agent.toolNames).toEqual(['http_request']);
+  });
+
+  it('mongodb_query is tenant-scoped and read-only allow-listed', async () => {
+    const { app } = makeApp({
+      behavior: {
+        chatContent: 'ok',
+        toolCallScript: [[{ id: 'c1', name: 'mongodb_query', args: { collection: 'agents', limit: 10 } }]],
+      },
+    });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const b = await registerUser(app, 'b@example.com', 'Org B');
+    await createAgent(app, b.headers, { name: 'Secret B Agent' });
+    const agent = await createAgent(app, a.headers, { toolNames: ['mongodb_query'] });
+    const conv = await createConversation(app, a.headers, agent.id);
+    const res = await send(app, a.headers, conv.id).expect(200);
+    const summary = res.body.data.assistantMessage.toolCalls[0].resultSummary as string;
+    expect(summary).toContain('Bot');
+    expect(summary).not.toContain('Secret B Agent');
+  });
+
+  it('knowledge_search and memory_search tools return scoped results', async () => {
+    const { app } = makeApp({
+      behavior: {
+        chatContent: 'ok',
+        toolCallScript: [[
+          { id: 'c1', name: 'memory_search', args: { query: 'name' } },
+          { id: 'c2', name: 'knowledge_search', args: { query: 'policy' } },
+        ]],
+      },
+    });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const kb = (await request(app).post('/api/v1/knowledge-bases').set(a.headers)
+      .send({ name: 'Docs', description: '' }).expect(201)).body.data;
+    await request(app).post(`/api/v1/knowledge-bases/${kb.id}/documents`)
+      .set({ ...a.headers, 'x-file-name': 'policy.txt', 'content-type': 'application/octet-stream' })
+      .send(Buffer.from('The refund policy allows returns within 30 days.'))
+      .expect(202);
+    // wait for async ingestion
+    for (let i = 0; i < 50; i += 1) {
+      const docs = await request(app).get(`/api/v1/knowledge-bases/${kb.id}/documents`)
+        .set(a.headers).expect(200);
+      if (docs.body.data.items[0]?.status === 'completed') break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const agent = await createAgent(app, a.headers, { knowledgeBaseIds: [kb.id] });
+    await request(app).post(`/api/v1/agents/${agent.id}/memories`).set(a.headers)
+      .send({ content: 'My name is Abdallah' }).expect(201);
+    const conv = await createConversation(app, a.headers, agent.id);
+    const res = await send(app, a.headers, conv.id, 'policy and name?').expect(200);
+    const calls = res.body.data.assistantMessage.toolCalls;
+    expect(calls.map((t: { status: string }) => t.status)).toEqual(['completed', 'completed']);
+    expect(calls[0].resultSummary).toContain('Abdallah');
+    expect(calls[1].resultSummary).toContain('policy.txt');
+    expect(res.body.data.assistantMessage.sources?.[0]?.filename).toBe('policy.txt');
+  });
+
+  it('tool failure is returned to the model and logged, run still completes', async () => {
+    const { app, fake } = makeApp({
+      behavior: {
+        chatContent: 'recovered',
+        toolCallScript: [[{ id: 'c1', name: 'calculator', args: { expression: '1/0' } }]],
+      },
+    });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const agent = await createAgent(app, a.headers);
+    const conv = await createConversation(app, a.headers, agent.id);
+    const res = await send(app, a.headers, conv.id).expect(200);
+    expect(res.body.data.assistantMessage.content).toBe('recovered');
+    expect(res.body.data.assistantMessage.toolCalls[0]).toMatchObject({ status: 'failed' });
+    expect(fake.calls[1]!.messages.some(
+      (m) => m.role === 'tool' && m.content.includes('Division by zero'))).toBe(true);
+  });
+});
+
+/* -------------------------------------------------------------- approval */
+describe('sensitive tool approval', () => {
+  const httpBehavior = (): FakeProviderBehavior => ({
+    chatContent: 'posted',
+    toolCallScript: [[{
+      id: 'c1', name: 'http_request',
+      args: { url: 'https://api.example.com/hook', method: 'POST', body: '{"x":1}' },
+    }]],
+  });
+  const httpOverrides = (): Partial<ToolDependencies> => ({
+    httpResolve: async () => [{ address: '93.184.216.34', family: 4 }],
+    httpTransport: async (req) => ({
+      status: 201, headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ received: req.body }), truncated: false,
+    }),
+  });
+
+  it('pauses before executing, approves and resumes to completion', async () => {
+    const { app } = makeApp({ behavior: httpBehavior(), toolDependencyOverrides: httpOverrides() });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const agent = await createAgent(app, a.headers, { toolNames: ['http_request'] });
+    const conv = await createConversation(app, a.headers, agent.id);
+    const res = await send(app, a.headers, conv.id, 'post it').expect(200);
+    expect(res.body.data.approval).toMatchObject({ toolName: 'http_request' });
+    expect(res.body.data.assistantMessage.status).toBe('incomplete');
+    expect(res.body.data.assistantMessage.toolCalls[0].status).toBe('awaiting_approval');
+
+    const approvalId = res.body.data.approval.id;
+    const decided = await request(app)
+      .post(`/api/v1/conversations/${conv.id}/tool-approvals/${approvalId}`)
+      .set(a.headers).send({ decision: 'approve' }).expect(200);
+    expect(decided.body.data.assistantMessage.status).toBe('complete');
+    expect(decided.body.data.assistantMessage.content).toBe('posted');
+    expect(decided.body.data.assistantMessage.toolCalls[0]).toMatchObject({
+      name: 'http_request', status: 'completed',
+    });
+    expect(decided.body.data.assistantMessage.toolCalls[0].resultSummary).toContain('201');
+
+    // Single-use: deciding again conflicts.
+    await request(app)
+      .post(`/api/v1/conversations/${conv.id}/tool-approvals/${approvalId}`)
+      .set(a.headers).send({ decision: 'approve' }).expect(409);
+  });
+
+  it('resolves sibling calls after a mid-batch approval before the next model round', async () => {
+    const { app, fake } = makeApp({
+      behavior: {
+        chatContent: 'all done',
+        toolCallScript: [[
+          { id: 'c1', name: 'calculator', args: { expression: '1+1' } },
+          { id: 'c2', name: 'http_request', args: { url: 'https://api.example.com/hook', method: 'POST', body: '{}' } },
+          { id: 'c3', name: 'calculator', args: { expression: '2+2' } },
+        ]],
+      },
+      toolDependencyOverrides: httpOverrides(),
+    });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const agent = await createAgent(app, a.headers, { toolNames: ['calculator', 'http_request'] });
+    const conv = await createConversation(app, a.headers, agent.id);
+    const res = await send(app, a.headers, conv.id, 'do all three').expect(200);
+    expect(res.body.data.approval).toMatchObject({ toolName: 'http_request' });
+    // c3 has not run yet: only c1 completed and c2 awaiting are recorded.
+    expect(res.body.data.assistantMessage.toolCalls.map(
+      (t: { id: string; status: string }) => `${t.id}:${t.status}`))
+      .toEqual(['c1:completed', 'c2:awaiting_approval']);
+
+    // The pending approval is restored when the conversation reloads.
+    const detail = await request(app).get(`/api/v1/conversations/${conv.id}`)
+      .set(a.headers).expect(200);
+    expect(detail.body.data.pendingApproval).toMatchObject({
+      id: res.body.data.approval.id, toolName: 'http_request',
+    });
+
+    const decided = await request(app)
+      .post(`/api/v1/conversations/${conv.id}/tool-approvals/${res.body.data.approval.id}`)
+      .set(a.headers).send({ decision: 'approve' }).expect(200);
+    expect(decided.body.data.assistantMessage.status).toBe('complete');
+    expect(decided.body.data.assistantMessage.toolCalls.map(
+      (t: { id: string; status: string }) => `${t.id}:${t.status}`))
+      .toEqual(['c1:completed', 'c2:completed', 'c3:completed']);
+    // The next model round saw a tool result for every call in the batch,
+    // in order — no unanswered tool calls in the history.
+    const lastCall = fake.calls[fake.calls.length - 1]!;
+    expect(lastCall.messages.filter((m) => m.role === 'tool')
+      .map((m) => (m as { toolCallId?: string }).toolCallId)).toEqual(['c1', 'c2', 'c3']);
+    // Decided approvals no longer restore.
+    const after = await request(app).get(`/api/v1/conversations/${conv.id}`)
+      .set(a.headers).expect(200);
+    expect(after.body.data.pendingApproval).toBeUndefined();
+  });
+
+  it('a second sensitive sibling pauses again with its own remaining calls', async () => {
+    const { app } = makeApp({
+      behavior: {
+        chatContent: 'both posted',
+        toolCallScript: [[
+          { id: 'c1', name: 'http_request', args: { url: 'https://api.example.com/a', method: 'POST', body: '{}' } },
+          { id: 'c2', name: 'http_request', args: { url: 'https://api.example.com/b', method: 'DELETE' } },
+          { id: 'c3', name: 'calculator', args: { expression: '3+3' } },
+        ]],
+      },
+      toolDependencyOverrides: httpOverrides(),
+    });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const agent = await createAgent(app, a.headers, { toolNames: ['calculator', 'http_request'] });
+    const conv = await createConversation(app, a.headers, agent.id);
+    const res = await send(app, a.headers, conv.id).expect(200);
+    const first = await request(app)
+      .post(`/api/v1/conversations/${conv.id}/tool-approvals/${res.body.data.approval.id}`)
+      .set(a.headers).send({ decision: 'approve' }).expect(200);
+    expect(first.body.data.approval).toMatchObject({ toolName: 'http_request' });
+    expect(first.body.data.assistantMessage.status).toBe('incomplete');
+    const second = await request(app)
+      .post(`/api/v1/conversations/${conv.id}/tool-approvals/${first.body.data.approval.id}`)
+      .set(a.headers).send({ decision: 'approve' }).expect(200);
+    expect(second.body.data.assistantMessage.status).toBe('complete');
+    expect(second.body.data.assistantMessage.toolCalls.map(
+      (t: { id: string; status: string }) => `${t.id}:${t.status}`))
+      .toEqual(['c1:completed', 'c2:completed', 'c3:completed']);
+  });
+
+  it('extracts long-term memory after an approved run completes', async () => {
+    const { app } = makeApp({ behavior: httpBehavior(), toolDependencyOverrides: httpOverrides() });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const agent = await createAgent(app, a.headers, { toolNames: ['http_request'] });
+    const conv = await createConversation(app, a.headers, agent.id);
+    const res = await send(app, a.headers, conv.id,
+      'Hi, my name is Abdallah. Please post it.').expect(200);
+    const before = await request(app).get(`/api/v1/agents/${agent.id}/memories`)
+      .set(a.headers).expect(200);
+    expect(before.body.data.items).toHaveLength(0);
+    await request(app)
+      .post(`/api/v1/conversations/${conv.id}/tool-approvals/${res.body.data.approval.id}`)
+      .set(a.headers).send({ decision: 'approve' }).expect(200);
+    const after = await request(app).get(`/api/v1/agents/${agent.id}/memories`)
+      .set(a.headers).expect(200);
+    expect(after.body.data.items.length).toBeGreaterThanOrEqual(1);
+    expect(after.body.data.items[0].source).toBe('extracted');
+    expect(after.body.data.items[0].content).toMatch(/Abdallah/);
+  });
+
+  it('reject feeds a denial to the model and never executes', async () => {
+    let executed = false;
+    const overrides = httpOverrides();
+    const transport = overrides.httpTransport!;
+    overrides.httpTransport = async (req) => { executed = true; return transport(req); };
+    const { app } = makeApp({ behavior: httpBehavior(), toolDependencyOverrides: overrides });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const agent = await createAgent(app, a.headers, { toolNames: ['http_request'] });
+    const conv = await createConversation(app, a.headers, agent.id);
+    const res = await send(app, a.headers, conv.id).expect(200);
+    const decided = await request(app)
+      .post(`/api/v1/conversations/${conv.id}/tool-approvals/${res.body.data.approval.id}`)
+      .set(a.headers).send({ decision: 'reject' }).expect(200);
+    expect(executed).toBe(false);
+    expect(decided.body.data.assistantMessage.toolCalls[0].status).toBe('denied');
+    expect(decided.body.data.assistantMessage.status).toBe('complete');
+  });
+
+  it('another user cannot decide someone else\'s approval', async () => {
+    const { app } = makeApp({ behavior: httpBehavior(), toolDependencyOverrides: httpOverrides() });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const b = await registerUser(app, 'b@example.com', 'Org B');
+    const agent = await createAgent(app, a.headers, { toolNames: ['http_request'] });
+    const conv = await createConversation(app, a.headers, agent.id);
+    const res = await send(app, a.headers, conv.id).expect(200);
+    await request(app)
+      .post(`/api/v1/conversations/${conv.id}/tool-approvals/${res.body.data.approval.id}`)
+      .set(b.headers).send({ decision: 'approve' }).expect(404);
+  });
+
+  it('GET http_request executes without approval but SSRF still blocks', async () => {
+    const { app } = makeApp({
+      behavior: {
+        chatContent: 'ok',
+        toolCallScript: [[{
+          id: 'c1', name: 'http_request',
+          args: { url: 'http://169.254.169.254/latest/meta-data/' },
+        }]],
+      },
+      toolDependencyOverrides: httpOverrides(),
+    });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const agent = await createAgent(app, a.headers, { toolNames: ['http_request'] });
+    const conv = await createConversation(app, a.headers, agent.id);
+    const res = await send(app, a.headers, conv.id).expect(200);
+    expect(res.body.data.approval).toBeUndefined();
+    expect(res.body.data.assistantMessage.toolCalls[0].status).toBe('failed');
+    expect(res.body.data.assistantMessage.toolCalls[0].error).toContain('blocked');
+  });
+});
+
+/* ------------------------------------------------------------- streaming */
+describe('streaming with tools', () => {
+  it('streams tool_call events then tokens and done', async () => {
+    const { app } = makeApp({
+      behavior: {
+        tokens: ['Answer', ' 42'],
+        toolCallScript: [[{ id: 'c1', name: 'calculator', args: { expression: '6*7' } }]],
+      },
+    });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const agent = await createAgent(app, a.headers);
+    const conv = await createConversation(app, a.headers, agent.id);
+    const res = await request(app).post(`/api/v1/conversations/${conv.id}/messages/stream`)
+      .set(a.headers).send({ content: '6*7?' }).expect(200);
+    expect(res.text).toContain('event: tool_call');
+    expect(res.text).toContain('"name":"calculator"');
+    expect(res.text).toContain('event: token');
+    expect(res.text).toContain('event: done');
+    expect(res.text.indexOf('event: tool_call')).toBeLessThan(res.text.indexOf('event: done'));
+  });
+
+  it('streams approval_required as terminal event', async () => {
+    const { app } = makeApp({
+      behavior: {
+        chatContent: 'posted',
+        toolCallScript: [[{
+          id: 'c1', name: 'http_request',
+          args: { url: 'https://api.example.com/hook', method: 'DELETE' },
+        }]],
+      },
+    });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const agent = await createAgent(app, a.headers, { toolNames: ['http_request'] });
+    const conv = await createConversation(app, a.headers, agent.id);
+    const res = await request(app).post(`/api/v1/conversations/${conv.id}/messages/stream`)
+      .set(a.headers).send({ content: 'delete it' }).expect(200);
+    expect(res.text).toContain('event: approval_required');
+    expect(res.text).not.toContain('event: done');
+  });
+});

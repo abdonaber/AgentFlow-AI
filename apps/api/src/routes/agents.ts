@@ -116,8 +116,9 @@ export function conversationsRouter(deps: AgentRouteDeps): Router {
 
   router.post('/:id/messages', deps.runLimiter, validateBody(sendMessageSchema),
     asyncHandler(async (req, res) => {
+      const t = tenantOf(req);
       const prepared = await deps.runtime.prepare(
-        tenantOf(req).organizationId, req.params.id!, userOf(req),
+        t.organizationId, req.params.id!, userOf(req), t.role,
       );
       const controller = new AbortController();
       res.on('close', () => { if (!res.writableEnded) controller.abort(); });
@@ -136,8 +137,9 @@ export function conversationsRouter(deps: AgentRouteDeps): Router {
     asyncHandler(async (req, res) => {
       // All pre-run checks happen before SSE headers, so auth/tenant/
       // disabled/unconfigured failures are ordinary JSON errors.
+      const t = tenantOf(req);
       const prepared = await deps.runtime.prepare(
-        tenantOf(req).organizationId, req.params.id!, userOf(req),
+        t.organizationId, req.params.id!, userOf(req), t.role,
       );
       res.status(200);
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -156,9 +158,21 @@ export function conversationsRouter(deps: AgentRouteDeps): Router {
       try {
         const result = await deps.runtime.execute(
           prepared, (req.body as SendMessageInput).content,
-          { signal: controller.signal, onToken: (delta) => sseWrite(res, 'token', { delta }) },
+          {
+            signal: controller.signal,
+            onToken: (delta) => sseWrite(res, 'token', { delta }),
+            onToolCall: (toolCall) => sseWrite(res, 'tool_call', { toolCall }),
+          },
         );
-        sseWrite(res, 'done', result);
+        if (result.approval) {
+          sseWrite(res, 'approval_required', {
+            approval: result.approval,
+            userMessage: result.userMessage,
+            assistantMessage: result.assistantMessage,
+          });
+        } else {
+          sseWrite(res, 'done', result);
+        }
       } catch (err) {
         if (err instanceof RunAbortedError) {
           // Client is gone; assistant reply already saved as incomplete.

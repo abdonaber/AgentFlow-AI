@@ -4,7 +4,15 @@
  */
 import { vi } from 'vitest';
 import { setSession } from './lib/api';
-import type { Agent, Conversation, Message, ProviderInfo, Session } from './lib/types';
+import {
+  DEFAULT_AGENT_TOOL_NAMES,
+  type Agent,
+  type Conversation,
+  type Message,
+  type ProviderInfo,
+  type Session,
+  type ToolInfo,
+} from './lib/types';
 
 export const TEST_USER = {
   id: 'user-1',
@@ -96,6 +104,7 @@ export function makeAgent(overrides: Partial<Agent> = {}): Agent {
     metadata: {},
     memoryEnabled: true,
     knowledgeBaseIds: [],
+    toolNames: [...DEFAULT_AGENT_TOOL_NAMES],
     createdAt: '2026-01-02T00:00:00.000Z',
     updatedAt: '2026-01-02T00:00:00.000Z',
     ...overrides,
@@ -150,6 +159,114 @@ export const TEST_PROVIDERS: ProviderInfo[] = [
 
 export function providersPayload() {
   return { data: { providers: TEST_PROVIDERS } };
+}
+
+export function makeTool(overrides: Partial<ToolInfo> = {}): ToolInfo {
+  return {
+    name: 'calculator',
+    title: 'Calculator',
+    description: 'Evaluate arithmetic expressions safely.',
+    category: 'utility',
+    parameters: {
+      type: 'object',
+      properties: {
+        expression: { type: 'string', description: 'The expression to evaluate' },
+      },
+      required: ['expression'],
+    },
+    outputDescription: 'The numeric result as text.',
+    orgEnabled: true,
+    configured: true,
+    sensitive: false,
+    defaultEnabledForAgent: true,
+    minRole: 'member',
+    ...overrides,
+  };
+}
+
+export const TEST_TOOLS: ToolInfo[] = [
+  makeTool(),
+  makeTool({
+    name: 'date_time',
+    title: 'Date & time',
+    description: 'Get the current date and time.',
+    parameters: { type: 'object', properties: {} },
+    outputDescription: 'The current timestamp.',
+  }),
+  makeTool({
+    name: 'knowledge_search',
+    title: 'Knowledge search',
+    description: 'Search the linked knowledge bases.',
+    category: 'retrieval',
+    parameters: {
+      type: 'object',
+      properties: { query: { type: 'string', description: 'Search query' } },
+      required: ['query'],
+    },
+    outputDescription: 'Matching document chunks with sources.',
+  }),
+  makeTool({
+    name: 'memory_search',
+    title: 'Memory search',
+    description: 'Search long-term memories about the user.',
+    category: 'retrieval',
+    parameters: {
+      type: 'object',
+      properties: { query: { type: 'string', description: 'Search query' } },
+      required: ['query'],
+    },
+    outputDescription: 'Relevant remembered facts.',
+  }),
+  makeTool({
+    name: 'web_fetch',
+    title: 'Web fetch',
+    description: 'Fetch a public web page.',
+    category: 'network',
+    parameters: {
+      type: 'object',
+      properties: { url: { type: 'string', description: 'Page URL' } },
+      required: ['url'],
+    },
+    outputDescription: 'The page text.',
+    sensitive: true,
+    defaultEnabledForAgent: false,
+    minRole: 'admin',
+  }),
+  makeTool({
+    name: 'http_request',
+    title: 'HTTP request',
+    description: 'Call an external HTTP API.',
+    category: 'network',
+    parameters: {
+      type: 'object',
+      properties: { url: { type: 'string', description: 'Endpoint URL' } },
+      required: ['url'],
+    },
+    outputDescription: 'The response body.',
+    configured: false,
+    configurationHint: 'Set HTTP_TOOL_API_KEY on the server to enable this tool.',
+    sensitive: true,
+    defaultEnabledForAgent: false,
+    minRole: 'admin',
+  }),
+  makeTool({
+    name: 'web_search',
+    title: 'Web search',
+    description: 'Search the public web.',
+    category: 'network',
+    parameters: {
+      type: 'object',
+      properties: { query: { type: 'string', description: 'Search query' } },
+      required: ['query'],
+    },
+    outputDescription: 'Search result snippets.',
+    orgEnabled: false,
+    defaultEnabledForAgent: false,
+  }),
+];
+
+export function toolsPayload(tools: ToolInfo[] = TEST_TOOLS) {
+  return { data: { items: tools } };
 }
 
 export interface FetchCall {

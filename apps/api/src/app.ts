@@ -18,8 +18,11 @@ import { AgentRuntime, createDefaultProviderFactory, type ProviderFactory } from
 import type {
   AgentRepository, ConversationRepository, DocumentChunkRepository, KnowledgeBaseRepository,
   KnowledgeDocumentRepository, MembershipRepository, MemoryRepository, MessageRepository,
-  OrganizationRepository, UserRepository,
+  OrganizationRepository, ToolApprovalRepository, ToolSettingRepository, UserRepository,
 } from './repositories.js';
+import { ToolsRegistry, type ToolDependencies } from './tools/registry.js';
+import { ToolsService } from './tools/service.js';
+import { toolApprovalsRouter, toolsRouter } from './routes/tools.js';
 import { agentsRouter, conversationsRouter, providersRouter, type AgentRouteDeps } from './routes/agents.js';
 import { createEmbedder, type Embedder } from '@agentflow/ai';
 import { KnowledgeService, MemoryService } from './knowledge/service.js';
@@ -50,6 +53,12 @@ export interface AppDeps {
   knowledgeBases?: KnowledgeBaseRepository;
   knowledgeDocuments?: KnowledgeDocumentRepository;
   documentChunks?: DocumentChunkRepository;
+  /** Phase 4 repositories. When omitted, tools routes are not mounted and
+   *  the runtime runs exactly as Phase 3. */
+  toolSettings?: ToolSettingRepository;
+  toolApprovals?: ToolApprovalRepository;
+  /** TEST ONLY overrides for tool dependencies (fetch/DNS/transport). */
+  toolDependencyOverrides?: Partial<ToolDependencies>;
   /** TEST ONLY embedder injection; production builds one from config keys. */
   embedder?: Embedder | null;
   /** Defaults to providers actually configured in config.llm (names only). */
@@ -149,6 +158,24 @@ export function createApp(deps: AppDeps): Express {
     })
     : undefined;
 
+  const toolsService = deps.toolSettings
+    ? new ToolsService(new ToolsRegistry({
+      memory: memoryService,
+      knowledge: knowledgeService,
+      agents: deps.agents,
+      knowledgeBases: deps.knowledgeBases,
+      memories: deps.memories,
+      search: {
+        provider: config.tools.searchProvider,
+        tavilyApiKey: config.tools.tavilyApiKey,
+        braveApiKey: config.tools.braveSearchApiKey,
+      },
+      httpAllowedHosts: config.tools.httpAllowedHosts,
+      timeoutMs: config.tools.timeoutMs,
+      ...deps.toolDependencyOverrides,
+    }), deps.toolSettings)
+    : undefined;
+
   const agentRouteDeps: AgentRouteDeps = {
     tokens: deps.tokenService,
     memberships: deps.memberships,
@@ -159,14 +186,23 @@ export function createApp(deps: AppDeps): Express {
       deleteMemoriesByAgent: deps.memories
         ? (orgId, agentId) => deps.memories!.deleteByAgent(orgId, agentId)
         : undefined,
+      assertToolNamesValid: toolsService
+        ? (toolNames) => toolsService.assertToolNamesValid(toolNames)
+        : undefined,
+      deleteApprovalsByAgent: deps.toolApprovals
+        ? (orgId, agentId) => deps.toolApprovals!.deleteByAgent(orgId, agentId)
+        : undefined,
     }),
-    conversations: new ConversationService(deps.agents, deps.conversations, deps.messages),
+    conversations: new ConversationService(deps.agents, deps.conversations, deps.messages, deps.toolApprovals),
     runtime: new AgentRuntime(
       deps.agents, deps.conversations, deps.messages,
       deps.providerFactory ?? createDefaultProviderFactory(config),
       config.llmTimeoutMs,
       memoryService && knowledgeService
         ? { memory: memoryService, knowledge: knowledgeService }
+        : undefined,
+      toolsService && deps.toolApprovals
+        ? { tools: toolsService, approvals: deps.toolApprovals }
         : undefined,
     ),
     config,
@@ -190,6 +226,14 @@ export function createApp(deps: AppDeps): Express {
     app.use('/api/v1/agents/:agentId/memories', memoriesRouter(knowledgeRouteDeps));
   }
   app.use('/api/v1/conversations', conversationsRouter(agentRouteDeps));
+  if (toolsService) {
+    const toolRouteDeps = {
+      tokens: deps.tokenService, memberships: deps.memberships,
+      tools: toolsService, runtime: agentRouteDeps.runtime, runLimiter,
+    };
+    app.use('/api/v1/tools', toolsRouter(toolRouteDeps));
+    app.use('/api/v1/conversations/:id/tool-approvals', toolApprovalsRouter(toolRouteDeps));
+  }
   // Supported providers + configured flags + model allow-lists; never keys.
   app.use('/api/v1/providers', providersRouter(agentRouteDeps));
   app.use('/api', (_req, _res, next) => next(ApiError.notFound('API route not found')));

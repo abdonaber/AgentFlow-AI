@@ -1,7 +1,7 @@
 import mongoose, { Schema, Types } from 'mongoose';
 import {
   AGENT_STATUSES, DOCUMENT_STATUSES, MEMORY_SOURCES, MESSAGE_ROLES, MESSAGE_STATUSES, PROVIDER_NAMES, ROLES,
-  type AgentStatus, type DocumentStatus, type MemorySource, type MessageRole, type MessageStatus, type MessageSource, type ProviderName, type Role,
+  type AgentStatus, type DocumentStatus, type MemorySource, type MessageRole, type MessageStatus, type MessageSource, type ProviderName, type Role, type ToolCallRecord,
 } from '@agentflow/shared';
 
 export interface UserDoc {
@@ -67,7 +67,7 @@ export interface AgentDoc {
   name: string; description: string; instructions: string;
   provider: ProviderName; model: string; temperature: number; maxOutputTokens: number;
   status: AgentStatus; metadata: Record<string, unknown>;
-  memoryEnabled: boolean; knowledgeBaseIds: Types.ObjectId[];
+  memoryEnabled: boolean; knowledgeBaseIds: Types.ObjectId[]; toolNames: string[];
   createdAt: Date; updatedAt: Date;
 }
 export interface ConversationDoc {
@@ -79,7 +79,7 @@ export interface MessageDoc {
   conversationId: Types.ObjectId; role: MessageRole; content: string; status: MessageStatus;
   provider?: ProviderName; model?: string;
   usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
-  sources?: MessageSource[]; contextWarnings?: string[];
+  sources?: MessageSource[]; contextWarnings?: string[]; toolCalls?: ToolCallRecord[];
   createdAt: Date; updatedAt: Date;
 }
 
@@ -97,6 +97,7 @@ const agentSchema = new Schema<AgentDoc>({
   metadata: { type: Schema.Types.Mixed, default: {} },
   memoryEnabled: { type: Boolean, default: true },
   knowledgeBaseIds: { type: [Schema.Types.ObjectId], ref: 'KnowledgeBase', default: [] },
+  toolNames: { type: [String], default: ['calculator', 'date_time', 'knowledge_search', 'memory_search'] },
 }, { timestamps: true });
 // Tenant-first compound indexes: every agent query is organization-scoped.
 agentSchema.index({ organizationId: 1, createdAt: -1 });
@@ -130,6 +131,7 @@ const messageSchema = new Schema<MessageDoc>({
   },
   sources: { type: [Schema.Types.Mixed], default: undefined },
   contextWarnings: { type: [String], default: undefined },
+  toolCalls: { type: [Schema.Types.Mixed], default: undefined },
 }, { timestamps: true });
 messageSchema.index({ organizationId: 1, conversationId: 1, createdAt: 1 });
 messageSchema.index({ organizationId: 1, agentId: 1 });
@@ -215,3 +217,55 @@ export const MemoryModel = (mongoose.models.Memory as mongoose.Model<MemoryDoc>)
 export const KnowledgeBaseModel = (mongoose.models.KnowledgeBase as mongoose.Model<KnowledgeBaseDoc>) || mongoose.model<KnowledgeBaseDoc>('KnowledgeBase', knowledgeBaseSchema);
 export const KnowledgeDocumentModel = (mongoose.models.KnowledgeDocument as mongoose.Model<KnowledgeDocumentDoc>) || mongoose.model<KnowledgeDocumentDoc>('KnowledgeDocument', knowledgeDocumentSchema);
 export const DocumentChunkModel = (mongoose.models.DocumentChunk as mongoose.Model<DocumentChunkDoc>) || mongoose.model<DocumentChunkDoc>('DocumentChunk', documentChunkSchema);
+
+/* ------------------------------------------------------- tools (Phase 4) */
+export interface ToolSettingDoc {
+  _id: Types.ObjectId; organizationId: Types.ObjectId; toolName: string;
+  enabled: boolean; updatedBy: Types.ObjectId;
+  createdAt: Date; updatedAt: Date;
+}
+export interface ToolApprovalDoc {
+  _id: Types.ObjectId; organizationId: Types.ObjectId; conversationId: Types.ObjectId;
+  messageId: Types.ObjectId; agentId: Types.ObjectId; userId: Types.ObjectId;
+  toolCallId: string; toolName: string;
+  args: Record<string, unknown>;
+  /** Serialized model context at the pause point, for honest resumption. */
+  contextMessages: unknown[];
+  /** Tool-call records accumulated before the pause. */
+  priorToolCalls: ToolCallRecord[];
+  /** Sibling calls from the same model round after the sensitive one,
+   *  resolved on resume so no tool call is left unanswered. */
+  pendingToolCalls: Array<{ id: string; name: string; args: Record<string, unknown> }>;
+  status: 'pending' | 'approved' | 'rejected' | 'expired';
+  expiresAt: Date;
+  createdAt: Date; updatedAt: Date;
+}
+
+const toolSettingSchema = new Schema<ToolSettingDoc>({
+  organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true },
+  toolName: { type: String, required: true, maxlength: 64 },
+  enabled: { type: Boolean, required: true, default: true },
+  updatedBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+}, { timestamps: true });
+toolSettingSchema.index({ organizationId: 1, toolName: 1 }, { unique: true });
+
+const toolApprovalSchema = new Schema<ToolApprovalDoc>({
+  organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true },
+  conversationId: { type: Schema.Types.ObjectId, ref: 'Conversation', required: true },
+  messageId: { type: Schema.Types.ObjectId, ref: 'Message', required: true },
+  agentId: { type: Schema.Types.ObjectId, ref: 'Agent', required: true },
+  userId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+  toolCallId: { type: String, required: true, maxlength: 128 },
+  toolName: { type: String, required: true, maxlength: 64 },
+  args: { type: Schema.Types.Mixed, default: {} },
+  contextMessages: { type: [Schema.Types.Mixed], default: [] },
+  priorToolCalls: { type: Schema.Types.Mixed, default: [] },
+  pendingToolCalls: { type: Schema.Types.Mixed, default: [] },
+  status: { type: String, enum: ['pending', 'approved', 'rejected', 'expired'], required: true, default: 'pending' },
+  expiresAt: { type: Date, required: true },
+}, { timestamps: true });
+toolApprovalSchema.index({ organizationId: 1, conversationId: 1, status: 1 });
+toolApprovalSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+export const ToolSettingModel = (mongoose.models.ToolSetting as mongoose.Model<ToolSettingDoc>) || mongoose.model<ToolSettingDoc>('ToolSetting', toolSettingSchema);
+export const ToolApprovalModel = (mongoose.models.ToolApproval as mongoose.Model<ToolApprovalDoc>) || mongoose.model<ToolApprovalDoc>('ToolApproval', toolApprovalSchema);

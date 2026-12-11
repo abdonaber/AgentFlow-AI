@@ -91,6 +91,7 @@ export interface Agent {
   metadata: Record<string, unknown>;
   memoryEnabled: boolean;
   knowledgeBaseIds: string[];
+  toolNames: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -106,7 +107,16 @@ export interface AgentInput {
   status: AgentStatus;
   memoryEnabled: boolean;
   knowledgeBaseIds: string[];
+  toolNames: string[];
 }
+
+/** Safe built-in tools pre-selected for a newly created agent (Phase 4). */
+export const DEFAULT_AGENT_TOOL_NAMES: string[] = [
+  'calculator',
+  'date_time',
+  'knowledge_search',
+  'memory_search',
+];
 
 export interface AgentListParams {
   search?: string;
@@ -158,17 +168,68 @@ export interface Message {
   usage?: Record<string, unknown> | null;
   sources?: MessageSource[];
   contextWarnings?: string[];
+  toolCalls?: ToolCallRecord[];
   createdAt: string;
 }
 
 export interface ConversationDetail {
   conversation: Conversation;
   messages: Message[];
+  /** Sensitive tool call still awaiting the user's decision, restored
+   *  after reload / conversation switch (Phase 4). */
+  pendingApproval?: ToolApprovalInfo;
 }
 
 export interface StreamDone {
   userMessage: Message;
   assistantMessage: Message;
+  /** Present when the reply paused on a sensitive tool call (Phase 4). */
+  approval?: ToolApprovalInfo;
+}
+
+/* ------------------------------------------------------ tool calling (Phase 4) */
+
+export interface ToolInfo {
+  name: string;
+  title: string;
+  description: string;
+  category: string;
+  /** JSON Schema describing the tool's inputs. */
+  parameters: Record<string, unknown>;
+  outputDescription: string;
+  /** Whether an organization admin has enabled this tool for the org. */
+  orgEnabled: boolean;
+  /** Whether the server has the configuration (keys etc.) this tool needs. */
+  configured: boolean;
+  configurationHint?: string;
+  /** Sensitive tools require explicit user approval before each call. */
+  sensitive: boolean;
+  defaultEnabledForAgent: boolean;
+  minRole: Role;
+}
+
+export type ToolCallStatus = 'completed' | 'failed' | 'awaiting_approval' | 'denied';
+
+export interface ToolCallRecord {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  status: ToolCallStatus;
+  resultSummary?: string;
+  error?: string;
+  durationMs?: number;
+  startedAt: string;
+  approvalId?: string;
+}
+
+/** A sensitive tool call paused until the user approves or rejects it. */
+export interface ToolApprovalInfo {
+  id: string;
+  conversationId: string;
+  messageId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  expiresAt: string;
 }
 
 /* ------------------------------------------------------ memory + RAG (Phase 3) */

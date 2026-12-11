@@ -2,13 +2,15 @@ import { isSupportedModel, isValidTemperature, SUPPORTED_MODELS, TEMPERATURE_RAN
 import {
   API_ERROR_CODES, DEFAULT_CONVERSATION_TITLE, hasRoleAtLeast, paginate,
   type Agent, type Conversation, type CreateAgentInput, type ListAgentsQuery, type Message,
+  type ToolApprovalInfo,
   type Paginated, type Role, type UpdateAgentInput,
 } from '@agentflow/shared';
 import { ApiError } from '../errors.js';
 import type {
   AgentRecord, AgentRepository, ConversationRecord, ConversationRepository,
-  MessageRecord, MessageRepository,
+  MessageRecord, MessageRepository, ToolApprovalRepository,
 } from '../repositories.js';
+import { redactForLog } from '../tools/registry.js';
 
 /** Most recent messages returned by GET /conversations/:id. */
 export const MAX_CONVERSATION_MESSAGES = 500;
@@ -20,6 +22,7 @@ export function toAgentSummary(a: AgentRecord): Agent {
     model: a.model, temperature: a.temperature, maxOutputTokens: a.maxOutputTokens,
     status: a.status, metadata: a.metadata,
     memoryEnabled: a.memoryEnabled ?? true, knowledgeBaseIds: a.knowledgeBaseIds ?? [],
+    toolNames: a.toolNames ?? ['calculator', 'date_time', 'knowledge_search', 'memory_search'],
     createdAt: a.createdAt.toISOString(), updatedAt: a.updatedAt.toISOString(),
   };
 }
@@ -38,6 +41,7 @@ export function toMessageSummary(m: MessageRecord): Message {
     ...(m.usage ? { usage: m.usage } : {}),
     ...(m.sources?.length ? { sources: m.sources } : {}),
     ...(m.contextWarnings?.length ? { contextWarnings: m.contextWarnings } : {}),
+    ...(m.toolCalls?.length ? { toolCalls: m.toolCalls } : {}),
     createdAt: m.createdAt.toISOString(),
   };
 }
@@ -73,6 +77,9 @@ export class AgentService {
     private readonly hooks?: {
       assertKnowledgeBasesExist?: (organizationId: string, ids: string[]) => Promise<void>;
       deleteMemoriesByAgent?: (organizationId: string, agentId: string) => Promise<number>;
+      /** Phase 4: validate + dedupe tool names against the registry. */
+      assertToolNamesValid?: (toolNames: string[]) => string[];
+      deleteApprovalsByAgent?: (organizationId: string, agentId: string) => Promise<number>;
     },
   ) {}
 
@@ -82,7 +89,10 @@ export class AgentService {
     if (input.knowledgeBaseIds.length > 0) {
       await this.hooks?.assertKnowledgeBasesExist?.(organizationId, input.knowledgeBaseIds);
     }
-    const record = await this.agents.create({ organizationId, ownerId, ...input });
+    const toolNames = this.hooks?.assertToolNamesValid
+      ? this.hooks.assertToolNamesValid(input.toolNames)
+      : input.toolNames;
+    const record = await this.agents.create({ organizationId, ownerId, ...input, toolNames });
     return toAgentSummary(record);
   }
 
@@ -116,7 +126,10 @@ export class AgentService {
     if (input.knowledgeBaseIds && input.knowledgeBaseIds.length > 0) {
       await this.hooks?.assertKnowledgeBasesExist?.(organizationId, input.knowledgeBaseIds);
     }
-    const updated = await this.agents.update(organizationId, id, input);
+    const patch = input.toolNames && this.hooks?.assertToolNamesValid
+      ? { ...input, toolNames: this.hooks.assertToolNamesValid(input.toolNames) }
+      : input;
+    const updated = await this.agents.update(organizationId, id, patch);
     if (!updated) throw ApiError.notFound('Agent not found');
     return toAgentSummary(updated);
   }
@@ -128,6 +141,7 @@ export class AgentService {
     await this.messages.deleteByAgent(organizationId, id);
     await this.conversations.deleteByAgent(organizationId, id);
     await this.hooks?.deleteMemoriesByAgent?.(organizationId, id);
+    await this.hooks?.deleteApprovalsByAgent?.(organizationId, id);
     await this.agents.delete(organizationId, id);
   }
 }
@@ -141,6 +155,8 @@ export class ConversationService {
     private readonly agents: AgentRepository,
     private readonly conversations: ConversationRepository,
     private readonly messages: MessageRepository,
+    /** Phase 4: restore a pending tool approval when a thread reloads. */
+    private readonly approvals?: ToolApprovalRepository,
   ) {}
 
   async create(organizationId: string, agentId: string, ownerId: string, title?: string): Promise<Conversation> {
@@ -170,7 +186,20 @@ export class ConversationService {
   async getWithMessages(organizationId: string, id: string, ownerId: string) {
     const conversation = await this.getOwnedRecord(organizationId, id, ownerId);
     const messages = await this.messages.listByConversation(organizationId, id, MAX_CONVERSATION_MESSAGES);
-    return { conversation: toConversationSummary(conversation), messages: messages.map(toMessageSummary) };
+    const pending = this.approvals
+      ? await this.approvals.findPendingForConversation(organizationId, id, ownerId)
+      : null;
+    const pendingApproval: ToolApprovalInfo | undefined = pending ? {
+      id: pending.id, conversationId: pending.conversationId,
+      messageId: pending.messageId, toolName: pending.toolName,
+      args: redactForLog(pending.args) as Record<string, unknown>,
+      expiresAt: pending.expiresAt.toISOString(),
+    } : undefined;
+    return {
+      conversation: toConversationSummary(conversation),
+      messages: messages.map(toMessageSummary),
+      ...(pendingApproval ? { pendingApproval } : {}),
+    };
   }
 
   async delete(organizationId: string, id: string, ownerId: string): Promise<void> {

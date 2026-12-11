@@ -83,13 +83,9 @@ export const SECTIONS: Section[] = [
     icon: Wrench,
     tagline: 'Connect agents to external systems',
     description:
-      'Tools give agents hands: APIs, databases and services they can call during a run, under your control.',
-    status: 'Coming in a later phase',
-    upcoming: [
-      'Register HTTP/API tools with typed inputs',
-      'Attach tools to individual agents',
-      'Approve or restrict sensitive tool calls',
-    ],
+      'Built-in tools agents can call during a reply: enable or disable them for the organization, attach them to individual agents, and approve sensitive calls before they run.',
+    status: 'Available',
+    upcoming: [],
   },
   {
     id: 'memory',

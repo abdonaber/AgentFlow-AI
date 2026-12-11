@@ -1,11 +1,13 @@
 import { ChatAnthropic } from '@langchain/anthropic';
 import { ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings } from '@langchain/google-genai';
-import { AIMessage, HumanMessage, SystemMessage, ToolMessage, type BaseMessage } from '@langchain/core/messages';
+import { AIMessage, HumanMessage, SystemMessage, ToolMessage, type AIMessageChunk, type BaseMessage } from '@langchain/core/messages';
+import type { ToolDefinition } from '@langchain/core/language_models/base';
 import { ChatOpenAI, OpenAIEmbeddings } from '@langchain/openai';
 import {
   MissingProviderKeyError, PROVIDER_NAMES, ProviderError, UnknownProviderError, UnsupportedModelError,
-  type ChatMessage, type ChatOptions, type ChatResult, type EmbeddingResult, type ProviderErrorCode,
-  type LlmProvider, type LlmProvidersConfig, type ProviderConfig, type ProviderName, type ToolCall,
+  type ChatMessage, type ChatOptions, type ChatResult, type ChatStreamChunk, type EmbeddingResult,
+  type ProviderErrorCode, type LlmProvider, type LlmProvidersConfig, type ProviderConfig,
+  type ProviderName, type ToolCall, type ToolSpec,
 } from './types.js';
 
 /**
@@ -126,11 +128,21 @@ function withDeadline(options?: ChatOptions): { signal?: AbortSignal; timedOut: 
 }
 
 function toLangChainMessages(messages: ChatMessage[]): BaseMessage[] {
+  // Tool name by call id, for tool messages that omit toolName: Google
+  // rejects a tool response without a name (Anthropic/OpenAI ignore it).
+  const toolNameByCallId = new Map<string, string>();
+  for (const m of messages) {
+    if (m.role === 'assistant') for (const t of m.toolCalls ?? []) toolNameByCallId.set(t.id, t.name);
+  }
   return messages.map((m) => {
     switch (m.role) {
       case 'system': return new SystemMessage(m.content);
       case 'user': return new HumanMessage(m.content);
-      case 'tool': return new ToolMessage({ content: m.content, tool_call_id: m.toolCallId ?? '' });
+      case 'tool': return new ToolMessage({
+        content: m.content,
+        tool_call_id: m.toolCallId ?? '',
+        name: m.toolName ?? (m.toolCallId ? toolNameByCallId.get(m.toolCallId) : undefined),
+      });
       case 'assistant':
         return new AIMessage({
           content: m.content,
@@ -138,6 +150,31 @@ function toLangChainMessages(messages: ChatMessage[]): BaseMessage[] {
         });
     }
   });
+}
+
+/** ToolSpec -> LangChain ToolDefinition (the OpenAI-style function shape all
+ *  three vendor adapters accept in bindTools and convert internally:
+ *  Anthropic input_schema, Google functionDeclarations). */
+function toToolDefinitions(tools: ToolSpec[]): ToolDefinition[] {
+  return tools.map((t) => ({
+    type: 'function',
+    function: { name: t.name, description: t.description, parameters: t.parameters },
+  }));
+}
+
+/** Aggregated tool-call args are a JSON string; empty means no arguments.
+ *  Unparseable JSON (truncated stream) yields {} rather than throwing after
+ *  text already streamed — argument validation is the executor's job, and
+ *  chat() likewise surfaces only LangChain-parsed tool_calls. */
+function parseToolArgs(argsJson: string): Record<string, unknown> {
+  if (!argsJson.trim()) return {};
+  try {
+    const parsed: unknown = JSON.parse(argsJson);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown> : {};
+  } catch {
+    return {};
+  }
 }
 
 function contentToString(content: unknown): string {
@@ -153,11 +190,15 @@ function contentToString(content: unknown): string {
 }
 
 /** Structural subset of a LangChain chat model used by the adapter.
- *  Exported so tests can verify signal/timeout forwarding with a stub. */
+ *  Exported so tests can verify signal/timeout forwarding with a stub.
+ *  All three real vendor models implement bindTools; it stays optional here
+ *  so a model without it fails loudly (invalid_request) instead of the
+ *  adapter silently dropping requested tools. */
 export interface ChatModelLike {
   invoke(messages: BaseMessage[], config?: { signal?: AbortSignal }): Promise<AIMessage>;
-  stream(messages: BaseMessage[], config?: { signal?: AbortSignal }): Promise<AsyncIterable<AIMessage>>;
+  stream(messages: BaseMessage[], config?: { signal?: AbortSignal }): Promise<AsyncIterable<AIMessageChunk>>;
   bind?(kwargs: Record<string, unknown>): ChatModelLike;
+  bindTools?(tools: ToolDefinition[], kwargs?: Record<string, unknown>): ChatModelLike;
 }
 
 /**
@@ -176,14 +217,22 @@ export class LangChainChatProvider implements LlmProvider {
   ) {}
 
   private withOptions(options?: ChatOptions): ChatModelLike {
-    if (!options || (options.temperature === undefined && options.maxTokens === undefined)) return this.chatModel;
-    if (!this.chatModel.bind) return this.chatModel;
     const kwargs: Record<string, unknown> = {};
-    if (options.temperature !== undefined && supportsTemperature(this.name, this.model)) {
+    if (options?.temperature !== undefined && supportsTemperature(this.name, this.model)) {
       kwargs.temperature = options.temperature;
     }
-    if (options.maxTokens !== undefined) kwargs[this.maxTokensKey] = options.maxTokens;
-    if (Object.keys(kwargs).length === 0) return this.chatModel;
+    if (options?.maxTokens !== undefined) kwargs[this.maxTokensKey] = options.maxTokens;
+    if (options?.tools && options.tools.length > 0) {
+      if (!this.chatModel.bindTools) throw new ProviderError(this.name, 'invalid_request');
+      // One binding carrying both tools and call kwargs: every vendor
+      // adapter documents call options as bindTools' second argument
+      // (bindTools is withConfig({tools, ...kwargs}) underneath), and the
+      // Runnable it returns has no bindTools of its own — so bind-then-
+      // bindTools is not an available order, and bindTools-then-bind would
+      // need a second binding layer for the same kwargs.
+      return this.chatModel.bindTools(toToolDefinitions(options.tools), kwargs);
+    }
+    if (Object.keys(kwargs).length === 0 || !this.chatModel.bind) return this.chatModel;
     return this.chatModel.bind(kwargs);
   }
 
@@ -225,8 +274,23 @@ export class LangChainChatProvider implements LlmProvider {
   }
 
   async *stream(messages: ChatMessage[], options?: ChatOptions): AsyncIterable<string> {
+    for await (const chunk of this.streamChat(messages, options)) {
+      if (chunk.type === 'text') yield chunk.delta;
+    }
+  }
+
+  /**
+   * Streaming turn: text deltas as they arrive, then a single tool_calls
+   * event at the end if the model requested any. Vendor tool-call fragments
+   * (tool_call_chunks: partial id/name/args-JSON per index — the shape all
+   * three adapters emit) are aggregated here, never surfaced piecemeal.
+   * Cancellation/timeout semantics match stream(): caller abort rejects
+   * with AbortError, deadline with ProviderError 'timeout', and neither
+   * waits on a stalled vendor iterator.
+   */
+  async *streamChat(messages: ChatMessage[], options?: ChatOptions): AsyncIterable<ChatStreamChunk> {
     const deadline = withDeadline(options);
-    let iterator: AsyncIterator<AIMessage> | undefined;
+    let iterator: AsyncIterator<AIMessageChunk> | undefined;
     try {
       const chunks = await this.withOptions(options).stream(toLangChainMessages(messages), { signal: deadline.signal });
       iterator = chunks[Symbol.asyncIterator]();
@@ -238,14 +302,38 @@ export class LangChainChatProvider implements LlmProvider {
         else deadline.signal?.addEventListener('abort', fail, { once: true });
       });
       aborted.catch(() => undefined); // raced below; avoid unhandled rejection
+      const partials = new Map<number, { id: string; name: string; argsJson: string }>();
       for (;;) {
         const next = deadline.signal
           ? await Promise.race([iterator.next(), aborted])
           : await iterator.next();
         if (next.done) break;
         const text = contentToString(next.value.content);
-        if (text) yield text;
+        if (text) yield { type: 'text', delta: text };
+        for (const fragment of next.value.tool_call_chunks ?? []) {
+          // Providers set index per parallel call; without it, a fragment
+          // carrying a new id starts a new call, anything else continues
+          // the most recent one.
+          let index = fragment.index;
+          if (index === undefined) {
+            const startsNew = fragment.id !== undefined && fragment.id !== ''
+              && ![...partials.values()].some((p) => p.id === fragment.id);
+            index = startsNew || partials.size === 0 ? partials.size : partials.size - 1;
+          }
+          const partial = partials.get(index) ?? { id: '', name: '', argsJson: '' };
+          // Plain concatenation, matching LangChain's collapseToolCallChunks:
+          // id/name/args arrive as substrings (usually whole in fragment 1).
+          if (fragment.id) partial.id += fragment.id;
+          if (fragment.name) partial.name += fragment.name;
+          if (fragment.args) partial.argsJson += fragment.args;
+          partials.set(index, partial);
+        }
       }
+      const toolCalls: ToolCall[] = [...partials.entries()]
+        .sort(([a], [b]) => a - b)
+        .filter(([, p]) => p.name)
+        .map(([, p]) => ({ id: p.id, name: p.name, args: parseToolArgs(p.argsJson) }));
+      if (toolCalls.length > 0) yield { type: 'tool_calls', toolCalls };
     } catch (err) {
       throw this.translate(err, deadline, options);
     } finally {

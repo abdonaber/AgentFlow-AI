@@ -18,17 +18,45 @@ export type LlmProvidersConfig = Partial<Record<ProviderName, ProviderConfig>>;
 
 export type ChatRole = 'system' | 'user' | 'assistant' | 'tool';
 export interface ToolCall { id: string; name: string; args: Record<string, unknown> }
+/**
+ * A tool the model may call, described provider-agnostically. `parameters`
+ * is a JSON Schema object (typically `{type:'object', properties, required}`).
+ * Execution is the caller's job (apps/api, Phase 4); this package only
+ * advertises tools to the model and surfaces the calls it requests.
+ *
+ * Support: every provider/model in SUPPORTED_MODELS supports tool calling
+ * through LangChain's `bindTools` — verified against the installed
+ * @langchain/anthropic, @langchain/openai and @langchain/google-genai type
+ * definitions and runtime (all three implement `bindTools(tools, kwargs)`
+ * accepting the OpenAI-style ToolDefinition shape). Live verification is
+ * per-provider and tracked separately; do not read this as "tested live"
+ * for any provider that has not actually been exercised against its API.
+ */
+export interface ToolSpec {
+  name: string;
+  description: string;
+  /** JSON Schema for the tool arguments. */
+  parameters: Record<string, unknown>;
+}
 export interface ChatMessage {
   role: ChatRole;
   content: string;
   /** For role:'tool' — id of the ToolCall this message answers. */
   toolCallId?: string;
+  /** For role:'tool' — name of the tool that produced this result. Google
+   *  requires a name on every tool response; when omitted the adapter
+   *  infers it from the matching assistant tool call, if present. */
+  toolName?: string;
   /** For role:'assistant' — tool calls requested by the model. */
   toolCalls?: ToolCall[];
 }
 export interface ChatOptions {
   temperature?: number;
   maxTokens?: number;
+  /** Tools the model may call this turn. Empty/omitted = no tool calling.
+   *  Requesting tools from a model without bindTools support is an
+   *  invalid_request ProviderError, never a silent no-op. */
+  tools?: ToolSpec[];
   /** Caller cancellation (e.g. HTTP client disconnect). Forwarded to the
    *  vendor SDK; aborting rejects with an AbortError, not a ProviderError. */
   signal?: AbortSignal;
@@ -52,12 +80,26 @@ export interface EmbeddingResult {
   dimensions: number;
 }
 
+/**
+ * One streamed piece of a chat turn: incremental text, or — once, at the
+ * end of the turn, after all text — the complete tool calls the model
+ * requested (partial tool-call fragments are aggregated by the adapter,
+ * never surfaced piecemeal).
+ */
+export type ChatStreamChunk =
+  | { type: 'text'; delta: string }
+  | { type: 'tool_calls'; toolCalls: ToolCall[] };
+
 export interface LlmProvider {
   readonly name: ProviderName;
   readonly model: string;
   chat(messages: ChatMessage[], options?: ChatOptions): Promise<ChatResult>;
-  /** Optional: not every adapter/provider supports streaming. */
+  /** Optional: not every adapter/provider supports streaming. Text only;
+   *  tool calls requested during the turn are not surfaced here. */
   stream?(messages: ChatMessage[], options?: ChatOptions): AsyncIterable<string>;
+  /** Optional: streaming with tool calls. Same cancellation/timeout
+   *  semantics as stream(). */
+  streamChat?(messages: ChatMessage[], options?: ChatOptions): AsyncIterable<ChatStreamChunk>;
   /** Optional: Anthropic/Google chat adapters here expose no embeddings. */
   embed?(texts: string[]): Promise<EmbeddingResult>;
 }

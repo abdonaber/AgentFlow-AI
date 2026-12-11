@@ -105,9 +105,12 @@ export function makeDeps(config: AppConfig = testConfig()) {
   const knowledgeBases = new InMemoryKnowledgeBases();
   const knowledgeDocuments = new InMemoryKnowledgeDocuments();
   const documentChunks = new InMemoryDocumentChunks();
+  const toolSettings = new InMemoryToolSettings();
+  const toolApprovals = new InMemoryToolApprovals();
   return {
     config, users, memberships, organizations, refreshTokens, tokenService, authService,
     agents, conversations, messages, memories, knowledgeBases, knowledgeDocuments, documentChunks,
+    toolSettings, toolApprovals,
   };
 }
 
@@ -226,6 +229,10 @@ export class InMemoryMessages implements MessageRepository {
 export interface FakeProviderBehavior {
   tokens?: string[];
   chatContent?: string;
+  /** TEST ONLY scripted tool calls: each inner array is returned (as
+   *  toolCalls) on successive model rounds that offer tools; after the
+   *  script is exhausted the fake answers with chatContent/tokens. */
+  toolCallScript?: Array<Array<{ id: string; name: string; args: Record<string, unknown> }>>;
   /** Thrown by chat, and by stream after `streamErrorAfter` tokens. */
   error?: Error;
   streamErrorAfter?: number;
@@ -244,6 +251,13 @@ export function makeFakeProviderFactory(behavior: FakeProviderBehavior = {}) {
       const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
     }, { once: true });
   });
+  let scriptRound = 0;
+  const nextToolCalls = (options?: ChatOptions) => {
+    if (!options?.tools?.length || !behavior.toolCallScript) return [];
+    const calls = behavior.toolCallScript[scriptRound] ?? [];
+    scriptRound += 1;
+    return calls;
+  };
   const factory: ProviderFactory = (provider, model) => {
     const tokens = behavior.tokens ?? ['Hello', ' from', ' fake'];
     const fake: LlmProvider = {
@@ -254,8 +268,10 @@ export function makeFakeProviderFactory(behavior: FakeProviderBehavior = {}) {
         else if (behavior.delayMs) await wait(behavior.delayMs, options?.signal);
         if (options?.signal?.aborted) { const e = new Error('aborted'); e.name = 'AbortError'; throw e; }
         if (behavior.error) throw behavior.error;
+        const toolCalls = nextToolCalls(options);
         return {
-          content: behavior.chatContent ?? tokens.join(''), provider, model, toolCalls: [],
+          content: toolCalls.length ? '' : behavior.chatContent ?? tokens.join(''),
+          provider, model, toolCalls,
           usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
         };
       },
@@ -272,6 +288,23 @@ export function makeFakeProviderFactory(behavior: FakeProviderBehavior = {}) {
         }
         if (behavior.error && i >= (behavior.streamErrorAfter ?? 0) && (behavior.streamErrorAfter ?? 0) >= tokens.length) {
           throw behavior.error;
+        }
+      },
+      async *streamChat(messages, options) {
+        calls.push({ provider, model, messages, options });
+        const toolCalls = nextToolCalls(options);
+        if (toolCalls.length) {
+          yield { type: 'tool_calls' as const, toolCalls };
+          return;
+        }
+        let i = 0;
+        for (const token of tokens) {
+          if (behavior.hangUntilAbort && i > 0) await wait(60000, options?.signal);
+          else if (behavior.delayMs) await wait(behavior.delayMs, options?.signal);
+          if (options?.signal?.aborted) { const e = new Error('aborted'); e.name = 'AbortError'; throw e; }
+          if (behavior.error && i >= (behavior.streamErrorAfter ?? 0)) throw behavior.error;
+          yield { type: 'text' as const, delta: token };
+          i += 1;
         }
       },
     };
@@ -461,4 +494,69 @@ export function makeFakeEmbedder(options: { fail?: boolean } = {}): Embedder & {
       return { embeddings, provider: 'google' as const, model: 'test-only-embedder', dimensions: dims };
     },
   };
+}
+
+/* ------------------------------------- Phase 4 in-memory repos (TEST ONLY) */
+import type {
+  ToolApprovalRecord, ToolApprovalRepository, ToolSettingRecord, ToolSettingRepository,
+} from '../repositories.js';
+
+export class InMemoryToolSettings implements ToolSettingRepository {
+  rows = new Map<string, ToolSettingRecord>();
+  async listForOrganization(organizationId: string) {
+    return [...this.rows.values()].filter((r) => r.organizationId === organizationId);
+  }
+  async upsert(organizationId: string, toolName: string, enabled: boolean, updatedBy: string) {
+    const key = `${organizationId}:${toolName}`;
+    const existing = this.rows.get(key);
+    const record: ToolSettingRecord = existing
+      ? { ...existing, enabled, updatedBy, updatedAt: now() }
+      : {
+        id: randomUUID(), organizationId, toolName, enabled, updatedBy,
+        createdAt: now(), updatedAt: now(),
+      };
+    this.rows.set(key, record);
+    return record;
+  }
+}
+
+export class InMemoryToolApprovals implements ToolApprovalRepository {
+  rows = new Map<string, ToolApprovalRecord>();
+  async create(input: Omit<ToolApprovalRecord, 'id' | 'createdAt' | 'updatedAt'>) {
+    const r: ToolApprovalRecord = { id: randomUUID(), createdAt: now(), updatedAt: now(), ...input };
+    this.rows.set(r.id, r);
+    return r;
+  }
+  async findOwned(organizationId: string, id: string, userId: string) {
+    const r = this.rows.get(id);
+    return r && r.organizationId === organizationId && r.userId === userId ? r : null;
+  }
+  async findPendingForConversation(organizationId: string, conversationId: string, userId: string) {
+    const rows = [...this.rows.values()].filter((r) =>
+      r.organizationId === organizationId && r.conversationId === conversationId
+      && r.userId === userId && r.status === 'pending'
+      && r.expiresAt.getTime() > Date.now());
+    return rows.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0] ?? null;
+  }
+  async claim(organizationId: string, id: string, userId: string, status: 'approved' | 'rejected') {
+    const r = await this.findOwned(organizationId, id, userId);
+    if (!r || r.status !== 'pending' || r.expiresAt.getTime() <= Date.now()) return null;
+    r.status = status;
+    r.updatedAt = now();
+    return r;
+  }
+  async deleteByConversation(organizationId: string, conversationId: string) {
+    const ids = [...this.rows.values()]
+      .filter((r) => r.organizationId === organizationId && r.conversationId === conversationId)
+      .map((r) => r.id);
+    ids.forEach((id) => this.rows.delete(id));
+    return ids.length;
+  }
+  async deleteByAgent(organizationId: string, agentId: string) {
+    const ids = [...this.rows.values()]
+      .filter((r) => r.organizationId === organizationId && r.agentId === agentId)
+      .map((r) => r.id);
+    ids.forEach((id) => this.rows.delete(id));
+    return ids.length;
+  }
 }

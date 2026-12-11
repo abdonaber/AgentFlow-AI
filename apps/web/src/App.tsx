@@ -11,6 +11,7 @@ import { MemoryPage } from './pages/memory-page';
 import { Overview } from './pages/overview';
 import { SectionPage } from './pages/section-page';
 import { SettingsPage } from './pages/settings-page';
+import { ToolsPage } from './pages/tools-page';
 import { SECTIONS, getSection, type SectionId } from './sections';
 
 /**
@@ -215,11 +216,13 @@ function Shell() {
           {activeSection === 'agents' && <AgentsPage />}
           {activeSection === 'knowledge' && <KnowledgePage />}
           {activeSection === 'memory' && <MemoryPage />}
+          {activeSection === 'tools' && <ToolsPage />}
           {activeSection === 'settings' && <SettingsPage />}
           {activeSection !== 'overview' &&
             activeSection !== 'agents' &&
             activeSection !== 'knowledge' &&
             activeSection !== 'memory' &&
+            activeSection !== 'tools' &&
             activeSection !== 'settings' && (
               <SectionPage section={getSection(activeSection)} />
             )}
