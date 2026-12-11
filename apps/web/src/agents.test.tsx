@@ -194,6 +194,8 @@ describe('Agent create/edit/delete', () => {
       temperature: 0.4,
       maxOutputTokens: 2048,
       status: 'active',
+      memoryEnabled: true,
+      knowledgeBaseIds: [],
     });
   });
 

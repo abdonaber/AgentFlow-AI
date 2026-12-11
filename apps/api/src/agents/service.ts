@@ -19,6 +19,7 @@ export function toAgentSummary(a: AgentRecord): Agent {
     description: a.description, instructions: a.instructions, provider: a.provider,
     model: a.model, temperature: a.temperature, maxOutputTokens: a.maxOutputTokens,
     status: a.status, metadata: a.metadata,
+    memoryEnabled: a.memoryEnabled ?? true, knowledgeBaseIds: a.knowledgeBaseIds ?? [],
     createdAt: a.createdAt.toISOString(), updatedAt: a.updatedAt.toISOString(),
   };
 }
@@ -35,6 +36,8 @@ export function toMessageSummary(m: MessageRecord): Message {
     ...(m.provider ? { provider: m.provider } : {}),
     ...(m.model ? { model: m.model } : {}),
     ...(m.usage ? { usage: m.usage } : {}),
+    ...(m.sources?.length ? { sources: m.sources } : {}),
+    ...(m.contextWarnings?.length ? { contextWarnings: m.contextWarnings } : {}),
     createdAt: m.createdAt.toISOString(),
   };
 }
@@ -66,11 +69,19 @@ export class AgentService {
     private readonly agents: AgentRepository,
     private readonly conversations: ConversationRepository,
     private readonly messages: MessageRepository,
+    /** Phase 3 hooks (optional): validate KB links, cascade memory delete. */
+    private readonly hooks?: {
+      assertKnowledgeBasesExist?: (organizationId: string, ids: string[]) => Promise<void>;
+      deleteMemoriesByAgent?: (organizationId: string, agentId: string) => Promise<number>;
+    },
   ) {}
 
   async create(organizationId: string, ownerId: string, input: CreateAgentInput): Promise<Agent> {
     assertSupportedModel(input.provider, input.model);
     assertValidTemperature(input.provider, input.temperature);
+    if (input.knowledgeBaseIds.length > 0) {
+      await this.hooks?.assertKnowledgeBasesExist?.(organizationId, input.knowledgeBaseIds);
+    }
     const record = await this.agents.create({ organizationId, ownerId, ...input });
     return toAgentSummary(record);
   }
@@ -102,6 +113,9 @@ export class AgentService {
     const model = input.model ?? existing.model;
     assertSupportedModel(provider, model);
     assertValidTemperature(provider, input.temperature ?? existing.temperature);
+    if (input.knowledgeBaseIds && input.knowledgeBaseIds.length > 0) {
+      await this.hooks?.assertKnowledgeBasesExist?.(organizationId, input.knowledgeBaseIds);
+    }
     const updated = await this.agents.update(organizationId, id, input);
     if (!updated) throw ApiError.notFound('Agent not found');
     return toAgentSummary(updated);
@@ -113,6 +127,7 @@ export class AgentService {
     this.assertCanModify(existing, userId, role);
     await this.messages.deleteByAgent(organizationId, id);
     await this.conversations.deleteByAgent(organizationId, id);
+    await this.hooks?.deleteMemoriesByAgent?.(organizationId, id);
     await this.agents.delete(organizationId, id);
   }
 }

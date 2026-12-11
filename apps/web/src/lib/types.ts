@@ -89,6 +89,8 @@ export interface Agent {
   maxOutputTokens: number;
   status: AgentStatus;
   metadata: Record<string, unknown>;
+  memoryEnabled: boolean;
+  knowledgeBaseIds: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -102,6 +104,8 @@ export interface AgentInput {
   temperature: number;
   maxOutputTokens: number;
   status: AgentStatus;
+  memoryEnabled: boolean;
+  knowledgeBaseIds: string[];
 }
 
 export interface AgentListParams {
@@ -134,6 +138,15 @@ export interface Conversation {
 export type MessageRole = 'user' | 'assistant';
 export type MessageStatus = 'complete' | 'incomplete' | 'failed';
 
+export interface MessageSource {
+  documentId: string;
+  knowledgeBaseId: string;
+  filename: string;
+  chunkIndex: number;
+  score: number;
+  snippet: string;
+}
+
 export interface Message {
   id: string;
   conversationId: string;
@@ -143,6 +156,8 @@ export interface Message {
   provider?: ProviderName;
   model?: string;
   usage?: Record<string, unknown> | null;
+  sources?: MessageSource[];
+  contextWarnings?: string[];
   createdAt: string;
 }
 
@@ -154,4 +169,44 @@ export interface ConversationDetail {
 export interface StreamDone {
   userMessage: Message;
   assistantMessage: Message;
+}
+
+/* ------------------------------------------------------ memory + RAG (Phase 3) */
+export interface MemoryEntry {
+  id: string;
+  organizationId: string;
+  agentId: string;
+  userId: string;
+  content: string;
+  source: 'manual' | 'extracted';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface KnowledgeBase {
+  id: string;
+  organizationId: string;
+  ownerId: string;
+  name: string;
+  description: string;
+  documentCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type DocumentStatus = 'pending' | 'processing' | 'completed' | 'failed';
+
+export interface KnowledgeDocument {
+  id: string;
+  organizationId: string;
+  knowledgeBaseId: string;
+  ownerId: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  status: DocumentStatus;
+  error?: string;
+  chunkCount: number;
+  createdAt: string;
+  updatedAt: string;
 }

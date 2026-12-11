@@ -1,8 +1,10 @@
 import { Types } from 'mongoose';
-import type { AgentStatus, MessageRole, MessageStatus, ProviderName, Role } from '@agentflow/shared';
+import type { AgentStatus, DocumentStatus, MemorySource, MessageRole, MessageStatus, MessageSource, ProviderName, Role } from '@agentflow/shared';
 import {
-  AgentModel, ConversationModel, MembershipModel, MessageModel, OrganizationModel, RefreshTokenModel, UserModel,
-  type AgentDoc, type ConversationDoc, type MessageDoc,
+  AgentModel, ConversationModel, DocumentChunkModel, KnowledgeBaseModel, KnowledgeDocumentModel,
+  MembershipModel, MemoryModel, MessageModel, OrganizationModel, RefreshTokenModel, UserModel,
+  type AgentDoc, type ConversationDoc, type DocumentChunkDoc, type KnowledgeBaseDoc,
+  type KnowledgeDocumentDoc, type MemoryDoc, type MessageDoc,
 } from './models.js';
 
 /**
@@ -190,6 +192,7 @@ export interface AgentRecord {
   id: string; organizationId: string; ownerId: string; name: string; description: string;
   instructions: string; provider: ProviderName; model: string; temperature: number;
   maxOutputTokens: number; status: AgentStatus; metadata: Record<string, unknown>;
+  memoryEnabled: boolean; knowledgeBaseIds: string[];
   createdAt: Date; updatedAt: Date;
 }
 export interface ConversationRecord {
@@ -201,6 +204,7 @@ export interface MessageRecord {
   role: MessageRole; content: string; status: MessageStatus;
   provider?: ProviderName; model?: string;
   usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
+  sources?: MessageSource[]; contextWarnings?: string[];
   createdAt: Date; updatedAt: Date;
 }
 
@@ -226,7 +230,7 @@ export interface ConversationRepository {
 }
 export interface MessageRepository {
   create(input: Omit<MessageRecord, 'id' | 'createdAt' | 'updatedAt'>): Promise<MessageRecord>;
-  update(organizationId: string, id: string, patch: Partial<Pick<MessageRecord, 'content' | 'status' | 'provider' | 'model' | 'usage'>>): Promise<MessageRecord | null>;
+  update(organizationId: string, id: string, patch: Partial<Pick<MessageRecord, 'content' | 'status' | 'provider' | 'model' | 'usage' | 'sources' | 'contextWarnings'>>): Promise<MessageRecord | null>;
   /** Chronological (oldest first), capped at the most recent `limit`. */
   listByConversation(organizationId: string, conversationId: string, limit: number): Promise<MessageRecord[]>;
   deleteByConversation(organizationId: string, conversationId: string): Promise<number>;
@@ -240,6 +244,8 @@ const toAgent = (a: AgentDoc): AgentRecord => ({
   name: a.name, description: a.description ?? '', instructions: a.instructions ?? '',
   provider: a.provider, model: a.model, temperature: a.temperature, maxOutputTokens: a.maxOutputTokens,
   status: a.status, metadata: (a.metadata ?? {}) as Record<string, unknown>,
+  memoryEnabled: a.memoryEnabled ?? true,
+  knowledgeBaseIds: (a.knowledgeBaseIds ?? []).map(String),
   createdAt: a.createdAt, updatedAt: a.updatedAt,
 });
 const toConversation = (c: ConversationDoc): ConversationRecord => ({
@@ -251,6 +257,7 @@ const toMessage = (m: MessageDoc): MessageRecord => ({
   conversationId: String(m.conversationId), role: m.role, content: m.content, status: m.status,
   provider: m.provider, model: m.model,
   usage: m.usage ? { inputTokens: m.usage.inputTokens, outputTokens: m.usage.outputTokens, totalTokens: m.usage.totalTokens } : undefined,
+  sources: m.sources, contextWarnings: m.contextWarnings,
   createdAt: m.createdAt, updatedAt: m.updatedAt,
 });
 
@@ -258,6 +265,7 @@ export class MongooseAgentRepository implements AgentRepository {
   async create(input: Omit<AgentRecord, 'id' | 'createdAt' | 'updatedAt'>) {
     const a = await AgentModel.create({
       ...input, organizationId: oid(input.organizationId), ownerId: oid(input.ownerId),
+      knowledgeBaseIds: (input.knowledgeBaseIds ?? []).filter(isValidId).map(oid),
     });
     return toAgent(a);
   }
@@ -283,8 +291,12 @@ export class MongooseAgentRepository implements AgentRepository {
   }
   async update(organizationId: string, id: string, patch: Partial<Omit<AgentRecord, 'id' | 'organizationId' | 'ownerId' | 'createdAt' | 'updatedAt'>>) {
     if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const mongoPatch: Record<string, unknown> = { ...patch };
+    if (patch.knowledgeBaseIds) {
+      mongoPatch.knowledgeBaseIds = patch.knowledgeBaseIds.filter(isValidId).map(oid);
+    }
     const a = await AgentModel.findOneAndUpdate(
-      { _id: oid(id), organizationId: oid(organizationId) }, patch, { new: true },
+      { _id: oid(id), organizationId: oid(organizationId) }, mongoPatch, { new: true },
     ).lean();
     return a ? toAgent(a as AgentDoc) : null;
   }
@@ -350,7 +362,7 @@ export class MongooseMessageRepository implements MessageRepository {
     });
     return toMessage(m);
   }
-  async update(organizationId: string, id: string, patch: Partial<Pick<MessageRecord, 'content' | 'status' | 'provider' | 'model' | 'usage'>>) {
+  async update(organizationId: string, id: string, patch: Partial<Pick<MessageRecord, 'content' | 'status' | 'provider' | 'model' | 'usage' | 'sources' | 'contextWarnings'>>) {
     if (!isValidId(organizationId) || !isValidId(id)) return null;
     const m = await MessageModel.findOneAndUpdate(
       { _id: oid(id), organizationId: oid(organizationId) }, patch, { new: true },
@@ -373,5 +385,287 @@ export class MongooseMessageRepository implements MessageRepository {
     if (!isValidId(organizationId) || !isValidId(agentId)) return 0;
     const r = await MessageModel.deleteMany({ organizationId: oid(organizationId), agentId: oid(agentId) });
     return r.deletedCount;
+  }
+}
+
+/* ------------------------------------------- memory + RAG (Phase 3) */
+export interface MemoryRecord {
+  id: string; organizationId: string; agentId: string; userId: string;
+  content: string; source: MemorySource;
+  embedding?: number[]; embeddingModel?: string;
+  createdAt: Date; updatedAt: Date;
+}
+export interface MemoryRepository {
+  create(input: Omit<MemoryRecord, 'id' | 'createdAt' | 'updatedAt'>): Promise<MemoryRecord>;
+  /** Strictly scoped to org + agent + user: nobody else's memory is visible. */
+  listForAgentUser(organizationId: string, agentId: string, userId: string, limit: number): Promise<MemoryRecord[]>;
+  countForAgentUser(organizationId: string, agentId: string, userId: string): Promise<number>;
+  delete(organizationId: string, id: string, userId: string): Promise<boolean>;
+  deleteByAgent(organizationId: string, agentId: string): Promise<number>;
+}
+
+export interface KnowledgeBaseRecord {
+  id: string; organizationId: string; ownerId: string; name: string; description: string;
+  createdAt: Date; updatedAt: Date;
+}
+export interface KnowledgeBaseRepository {
+  create(input: Omit<KnowledgeBaseRecord, 'id' | 'createdAt' | 'updatedAt'>): Promise<KnowledgeBaseRecord>;
+  findById(organizationId: string, id: string): Promise<KnowledgeBaseRecord | null>;
+  list(organizationId: string, page: number, limit: number): Promise<{ items: KnowledgeBaseRecord[]; total: number }>;
+  update(organizationId: string, id: string, patch: Partial<Pick<KnowledgeBaseRecord, 'name' | 'description'>>): Promise<KnowledgeBaseRecord | null>;
+  delete(organizationId: string, id: string): Promise<boolean>;
+}
+
+export interface KnowledgeDocumentRecord {
+  id: string; organizationId: string; knowledgeBaseId: string; ownerId: string;
+  filename: string; mimeType: string; sizeBytes: number;
+  status: DocumentStatus; error?: string; chunkCount: number;
+  extractedText?: string;
+  createdAt: Date; updatedAt: Date;
+}
+export interface KnowledgeDocumentRepository {
+  create(input: Omit<KnowledgeDocumentRecord, 'id' | 'createdAt' | 'updatedAt'>): Promise<KnowledgeDocumentRecord>;
+  findById(organizationId: string, knowledgeBaseId: string, id: string): Promise<KnowledgeDocumentRecord | null>;
+  listForKnowledgeBase(organizationId: string, knowledgeBaseId: string, page: number, limit: number): Promise<{ items: KnowledgeDocumentRecord[]; total: number }>;
+  countForKnowledgeBase(organizationId: string, knowledgeBaseId: string): Promise<number>;
+  countsByKnowledgeBase(organizationId: string, knowledgeBaseIds: string[]): Promise<Map<string, number>>;
+  update(organizationId: string, id: string, patch: Partial<Pick<KnowledgeDocumentRecord, 'status' | 'error' | 'chunkCount' | 'extractedText'>>): Promise<KnowledgeDocumentRecord | null>;
+  delete(organizationId: string, knowledgeBaseId: string, id: string): Promise<boolean>;
+  deleteByKnowledgeBase(organizationId: string, knowledgeBaseId: string): Promise<number>;
+}
+
+export interface DocumentChunkRecord {
+  id: string; organizationId: string; knowledgeBaseId: string; documentId: string;
+  filename: string; chunkIndex: number; content: string;
+  embedding: number[]; embeddingModel: string;
+  createdAt: Date; updatedAt: Date;
+}
+export interface ChunkSearchHit { chunk: DocumentChunkRecord; score: number }
+export interface DocumentChunkRepository {
+  replaceForDocument(organizationId: string, documentId: string, chunks: Array<Omit<DocumentChunkRecord, 'id' | 'createdAt' | 'updatedAt'>>): Promise<void>;
+  deleteByDocument(organizationId: string, documentId: string): Promise<number>;
+  deleteByKnowledgeBase(organizationId: string, knowledgeBaseId: string): Promise<number>;
+  /** All chunks in scope (bounded) for the documented in-app cosine fallback. */
+  listForSearch(organizationId: string, knowledgeBaseIds: string[], limit: number): Promise<DocumentChunkRecord[]>;
+  /** MongoDB Atlas $vectorSearch. Throws when the index/cluster does not
+   *  support it; callers fall back explicitly and warn, never silently. */
+  searchAtlas(organizationId: string, knowledgeBaseIds: string[], queryVector: number[], topK: number, indexName: string): Promise<ChunkSearchHit[]>;
+}
+
+const toMemory = (m: MemoryDoc): MemoryRecord => ({
+  id: String(m._id), organizationId: String(m.organizationId), agentId: String(m.agentId),
+  userId: String(m.userId), content: m.content, source: m.source,
+  embedding: m.embedding, embeddingModel: m.embeddingModel,
+  createdAt: m.createdAt, updatedAt: m.updatedAt,
+});
+const toKnowledgeBase = (k: KnowledgeBaseDoc): KnowledgeBaseRecord => ({
+  id: String(k._id), organizationId: String(k.organizationId), ownerId: String(k.ownerId),
+  name: k.name, description: k.description ?? '', createdAt: k.createdAt, updatedAt: k.updatedAt,
+});
+const toKnowledgeDocument = (d: KnowledgeDocumentDoc): KnowledgeDocumentRecord => ({
+  id: String(d._id), organizationId: String(d.organizationId),
+  knowledgeBaseId: String(d.knowledgeBaseId), ownerId: String(d.ownerId),
+  filename: d.filename, mimeType: d.mimeType, sizeBytes: d.sizeBytes,
+  status: d.status, error: d.error, chunkCount: d.chunkCount,
+  extractedText: d.extractedText, createdAt: d.createdAt, updatedAt: d.updatedAt,
+});
+const toChunk = (c: DocumentChunkDoc): DocumentChunkRecord => ({
+  id: String(c._id), organizationId: String(c.organizationId),
+  knowledgeBaseId: String(c.knowledgeBaseId), documentId: String(c.documentId),
+  filename: c.filename, chunkIndex: c.chunkIndex, content: c.content,
+  embedding: c.embedding, embeddingModel: c.embeddingModel,
+  createdAt: c.createdAt, updatedAt: c.updatedAt,
+});
+
+export class MongooseMemoryRepository implements MemoryRepository {
+  async create(input: Omit<MemoryRecord, 'id' | 'createdAt' | 'updatedAt'>) {
+    const m = await MemoryModel.create({
+      ...input, organizationId: oid(input.organizationId),
+      agentId: oid(input.agentId), userId: oid(input.userId),
+    });
+    return toMemory(m);
+  }
+  async listForAgentUser(organizationId: string, agentId: string, userId: string, limit: number) {
+    if (![organizationId, agentId, userId].every(isValidId)) return [];
+    const rows = await MemoryModel.find({
+      organizationId: oid(organizationId), agentId: oid(agentId), userId: oid(userId),
+    }).sort({ createdAt: -1 }).limit(limit).lean();
+    return rows.map((r) => toMemory(r as MemoryDoc));
+  }
+  async countForAgentUser(organizationId: string, agentId: string, userId: string) {
+    if (![organizationId, agentId, userId].every(isValidId)) return 0;
+    return MemoryModel.countDocuments({
+      organizationId: oid(organizationId), agentId: oid(agentId), userId: oid(userId),
+    });
+  }
+  async delete(organizationId: string, id: string, userId: string) {
+    if (![organizationId, id, userId].every(isValidId)) return false;
+    const r = await MemoryModel.deleteOne({
+      _id: oid(id), organizationId: oid(organizationId), userId: oid(userId),
+    });
+    return r.deletedCount > 0;
+  }
+  async deleteByAgent(organizationId: string, agentId: string) {
+    if (!isValidId(organizationId) || !isValidId(agentId)) return 0;
+    const r = await MemoryModel.deleteMany({ organizationId: oid(organizationId), agentId: oid(agentId) });
+    return r.deletedCount;
+  }
+}
+
+export class MongooseKnowledgeBaseRepository implements KnowledgeBaseRepository {
+  async create(input: Omit<KnowledgeBaseRecord, 'id' | 'createdAt' | 'updatedAt'>) {
+    const k = await KnowledgeBaseModel.create({
+      ...input, organizationId: oid(input.organizationId), ownerId: oid(input.ownerId),
+    });
+    return toKnowledgeBase(k);
+  }
+  async findById(organizationId: string, id: string) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const k = await KnowledgeBaseModel.findOne({ _id: oid(id), organizationId: oid(organizationId) }).lean();
+    return k ? toKnowledgeBase(k as KnowledgeBaseDoc) : null;
+  }
+  async list(organizationId: string, page: number, limit: number) {
+    if (!isValidId(organizationId)) return { items: [], total: 0 };
+    const filter = { organizationId: oid(organizationId) };
+    const [total, rows] = await Promise.all([
+      KnowledgeBaseModel.countDocuments(filter),
+      KnowledgeBaseModel.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+    ]);
+    return { items: rows.map((r) => toKnowledgeBase(r as KnowledgeBaseDoc)), total };
+  }
+  async update(organizationId: string, id: string, patch: Partial<Pick<KnowledgeBaseRecord, 'name' | 'description'>>) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const k = await KnowledgeBaseModel.findOneAndUpdate(
+      { _id: oid(id), organizationId: oid(organizationId) }, patch, { new: true },
+    ).lean();
+    return k ? toKnowledgeBase(k as KnowledgeBaseDoc) : null;
+  }
+  async delete(organizationId: string, id: string) {
+    if (!isValidId(organizationId) || !isValidId(id)) return false;
+    const r = await KnowledgeBaseModel.deleteOne({ _id: oid(id), organizationId: oid(organizationId) });
+    return r.deletedCount > 0;
+  }
+}
+
+export class MongooseKnowledgeDocumentRepository implements KnowledgeDocumentRepository {
+  async create(input: Omit<KnowledgeDocumentRecord, 'id' | 'createdAt' | 'updatedAt'>) {
+    const d = await KnowledgeDocumentModel.create({
+      ...input, organizationId: oid(input.organizationId),
+      knowledgeBaseId: oid(input.knowledgeBaseId), ownerId: oid(input.ownerId),
+    });
+    return toKnowledgeDocument(d);
+  }
+  async findById(organizationId: string, knowledgeBaseId: string, id: string) {
+    if (![organizationId, knowledgeBaseId, id].every(isValidId)) return null;
+    const d = await KnowledgeDocumentModel.findOne({
+      _id: oid(id), organizationId: oid(organizationId), knowledgeBaseId: oid(knowledgeBaseId),
+    }).select('+extractedText').lean();
+    return d ? toKnowledgeDocument(d as KnowledgeDocumentDoc) : null;
+  }
+  async listForKnowledgeBase(organizationId: string, knowledgeBaseId: string, page: number, limit: number) {
+    if (!isValidId(organizationId) || !isValidId(knowledgeBaseId)) return { items: [], total: 0 };
+    const filter = { organizationId: oid(organizationId), knowledgeBaseId: oid(knowledgeBaseId) };
+    const [total, rows] = await Promise.all([
+      KnowledgeDocumentModel.countDocuments(filter),
+      KnowledgeDocumentModel.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+    ]);
+    return { items: rows.map((r) => toKnowledgeDocument(r as KnowledgeDocumentDoc)), total };
+  }
+  async countForKnowledgeBase(organizationId: string, knowledgeBaseId: string) {
+    if (!isValidId(organizationId) || !isValidId(knowledgeBaseId)) return 0;
+    return KnowledgeDocumentModel.countDocuments({
+      organizationId: oid(organizationId), knowledgeBaseId: oid(knowledgeBaseId),
+    });
+  }
+  async countsByKnowledgeBase(organizationId: string, knowledgeBaseIds: string[]) {
+    const counts = new Map<string, number>();
+    if (!isValidId(organizationId)) return counts;
+    const ids = knowledgeBaseIds.filter(isValidId);
+    if (ids.length === 0) return counts;
+    const rows = await KnowledgeDocumentModel.aggregate<{ _id: unknown; count: number }>([
+      { $match: { organizationId: oid(organizationId), knowledgeBaseId: { $in: ids.map(oid) } } },
+      { $group: { _id: '$knowledgeBaseId', count: { $sum: 1 } } },
+    ]);
+    for (const row of rows) counts.set(String(row._id), row.count);
+    return counts;
+  }
+  async update(organizationId: string, id: string, patch: Partial<Pick<KnowledgeDocumentRecord, 'status' | 'error' | 'chunkCount' | 'extractedText'>>) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const d = await KnowledgeDocumentModel.findOneAndUpdate(
+      { _id: oid(id), organizationId: oid(organizationId) }, patch, { new: true },
+    ).lean();
+    return d ? toKnowledgeDocument(d as KnowledgeDocumentDoc) : null;
+  }
+  async delete(organizationId: string, knowledgeBaseId: string, id: string) {
+    if (![organizationId, knowledgeBaseId, id].every(isValidId)) return false;
+    const r = await KnowledgeDocumentModel.deleteOne({
+      _id: oid(id), organizationId: oid(organizationId), knowledgeBaseId: oid(knowledgeBaseId),
+    });
+    return r.deletedCount > 0;
+  }
+  async deleteByKnowledgeBase(organizationId: string, knowledgeBaseId: string) {
+    if (!isValidId(organizationId) || !isValidId(knowledgeBaseId)) return 0;
+    const r = await KnowledgeDocumentModel.deleteMany({
+      organizationId: oid(organizationId), knowledgeBaseId: oid(knowledgeBaseId),
+    });
+    return r.deletedCount;
+  }
+}
+
+export class MongooseDocumentChunkRepository implements DocumentChunkRepository {
+  async replaceForDocument(organizationId: string, documentId: string, chunks: Array<Omit<DocumentChunkRecord, 'id' | 'createdAt' | 'updatedAt'>>) {
+    await this.deleteByDocument(organizationId, documentId);
+    if (chunks.length === 0) return;
+    await DocumentChunkModel.insertMany(chunks.map((c) => ({
+      ...c, organizationId: oid(c.organizationId),
+      knowledgeBaseId: oid(c.knowledgeBaseId), documentId: oid(c.documentId),
+    })));
+  }
+  async deleteByDocument(organizationId: string, documentId: string) {
+    if (!isValidId(organizationId) || !isValidId(documentId)) return 0;
+    const r = await DocumentChunkModel.deleteMany({
+      organizationId: oid(organizationId), documentId: oid(documentId),
+    });
+    return r.deletedCount;
+  }
+  async deleteByKnowledgeBase(organizationId: string, knowledgeBaseId: string) {
+    if (!isValidId(organizationId) || !isValidId(knowledgeBaseId)) return 0;
+    const r = await DocumentChunkModel.deleteMany({
+      organizationId: oid(organizationId), knowledgeBaseId: oid(knowledgeBaseId),
+    });
+    return r.deletedCount;
+  }
+  async listForSearch(organizationId: string, knowledgeBaseIds: string[], limit: number) {
+    if (!isValidId(organizationId)) return [];
+    const ids = knowledgeBaseIds.filter(isValidId);
+    if (ids.length === 0) return [];
+    const rows = await DocumentChunkModel.find({
+      organizationId: oid(organizationId), knowledgeBaseId: { $in: ids.map(oid) },
+    }).limit(limit).lean();
+    return rows.map((r) => toChunk(r as DocumentChunkDoc));
+  }
+  async searchAtlas(organizationId: string, knowledgeBaseIds: string[], queryVector: number[], topK: number, indexName: string) {
+    if (!isValidId(organizationId)) return [];
+    const ids = knowledgeBaseIds.filter(isValidId);
+    if (ids.length === 0) return [];
+    // Atlas Vector Search: the index must define `embedding` as a vector
+    // field and organizationId/knowledgeBaseId as filter fields (README).
+    const rows = await DocumentChunkModel.aggregate<DocumentChunkDoc & { score: number }>([
+      {
+        $vectorSearch: {
+          index: indexName,
+          path: 'embedding',
+          queryVector,
+          numCandidates: Math.max(topK * 20, 100),
+          limit: topK,
+          filter: {
+            organizationId: oid(organizationId),
+            knowledgeBaseId: { $in: ids.map(oid) },
+          },
+        },
+      },
+      { $addFields: { score: { $meta: 'vectorSearchScore' } } },
+    ]);
+    return rows.map((r) => ({ chunk: toChunk(r), score: r.score }));
   }
 }

@@ -16,9 +16,10 @@ import { connectMongo, disconnectMongo, mongoReady } from './db/mongo.js';
 import { closeRedis, createRedis, redisPing, waitRedisReady } from './db/redis.js';
 import { createLogger } from './logger.js';
 import {
-  MongooseAgentRepository, MongooseConversationRepository, MongooseMembershipRepository,
-  MongooseMessageRepository, MongooseOrganizationRepository,
-  MongooseRefreshTokenStore, MongooseUserRepository,
+  MongooseAgentRepository, MongooseConversationRepository, MongooseDocumentChunkRepository,
+  MongooseKnowledgeBaseRepository, MongooseKnowledgeDocumentRepository,
+  MongooseMembershipRepository, MongooseMemoryRepository, MongooseMessageRepository,
+  MongooseOrganizationRepository, MongooseRefreshTokenStore, MongooseUserRepository,
 } from './repositories.js';
 
 async function main(): Promise<void> {
@@ -46,6 +47,10 @@ async function main(): Promise<void> {
     agents: new MongooseAgentRepository(),
     conversations: new MongooseConversationRepository(),
     messages: new MongooseMessageRepository(),
+    memories: new MongooseMemoryRepository(),
+    knowledgeBases: new MongooseKnowledgeBaseRepository(),
+    knowledgeDocuments: new MongooseKnowledgeDocumentRepository(),
+    documentChunks: new MongooseDocumentChunkRepository(),
     readiness: { mongo: mongoReady, redis: () => redisPing(redis) },
   });
 

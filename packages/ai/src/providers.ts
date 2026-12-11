@@ -1,5 +1,5 @@
 import { ChatAnthropic } from '@langchain/anthropic';
-import { ChatGoogleGenerativeAI } from '@langchain/google-genai';
+import { ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings } from '@langchain/google-genai';
 import { AIMessage, HumanMessage, SystemMessage, ToolMessage, type BaseMessage } from '@langchain/core/messages';
 import { ChatOpenAI, OpenAIEmbeddings } from '@langchain/openai';
 import {
@@ -56,6 +56,11 @@ export function isValidTemperature(provider: ProviderName, temperature: number):
 }
 
 export const DEFAULT_EMBEDDING_MODEL = 'text-embedding-3-small';
+/** Verified live against the Gemini API on 2026-12-11 (embedContent OK;
+ *  text-embedding-004 / embedding-001 return 404 for current accounts). */
+export const DEFAULT_GOOGLE_EMBEDDING_MODEL = 'gemini-embedding-001';
+/** Bounded output dimensionality: storage/Atlas-index friendly, verified live. */
+export const GOOGLE_EMBEDDING_DIMENSIONS = 768;
 
 function requireKey(provider: ProviderName, config: LlmProvidersConfig): ProviderConfig & { apiKey: string } {
   const cfg = config[provider];
@@ -252,7 +257,7 @@ export class LangChainChatProvider implements LlmProvider {
   }
 
   // Only assigned when the underlying provider really supports embeddings;
-  // see createLlmProvider — for Anthropic/Google `embed` stays undefined.
+  // see createLlmProvider — for Anthropic `embed` stays undefined (no embeddings API).
   embed?: (texts: string[]) => Promise<EmbeddingResult>;
 }
 
@@ -286,11 +291,20 @@ export function createLlmProvider(provider: ProviderName, config: LlmProvidersCo
         apiKey: cfg.apiKey, model,
         temperature: cfg.temperature, maxTokens: cfg.maxTokens ?? 4096,
       }) as unknown as ChatModelLike, 'maxTokens');
-    case 'google':
-      return new LangChainChatProvider('google', model, new ChatGoogleGenerativeAI({
+    case 'google': {
+      const embeddingModel = cfg.embeddingModel?.trim() || DEFAULT_GOOGLE_EMBEDDING_MODEL;
+      const chat = new LangChainChatProvider('google', model, new ChatGoogleGenerativeAI({
         apiKey: cfg.apiKey, model,
         temperature: cfg.temperature, maxOutputTokens: cfg.maxTokens,
       }) as unknown as ChatModelLike, 'maxOutputTokens');
+      return withEmbeddings(chat, {
+        model: embeddingModel,
+        embedDocuments: (texts) => new GoogleGenerativeAIEmbeddings({
+          apiKey: cfg.apiKey, model: embeddingModel,
+          outputDimensionality: GOOGLE_EMBEDDING_DIMENSIONS,
+        }).embedDocuments(texts),
+      });
+    }
     case 'openai': {
       const embeddingModel = cfg.embeddingModel?.trim() || DEFAULT_EMBEDDING_MODEL;
       const chat = new LangChainChatProvider('openai', model, new ChatOpenAI({
@@ -303,4 +317,63 @@ export function createLlmProvider(provider: ProviderName, config: LlmProvidersCo
       });
     }
   }
+}
+
+/* ------------------------------------------------------------ embeddings */
+/** A standalone embedder (memory + RAG), independent of the chat provider an
+ *  agent uses. Anthropic has no embeddings API, so it never appears here. */
+export interface Embedder {
+  readonly provider: ProviderName;
+  readonly model: string;
+  embed(texts: string[]): Promise<EmbeddingResult>;
+}
+
+/** Providers that can embed, in preference order when both keys exist. */
+export const EMBEDDING_PROVIDERS = ['google', 'openai'] as const;
+
+/**
+ * Build an embedder from config, or null when no embedding-capable provider
+ * has a key (callers must surface that honestly, never fabricate vectors).
+ * `preferred` (EMBEDDING_PROVIDER) wins when configured.
+ */
+export function createEmbedder(
+  config: LlmProvidersConfig,
+  preferred?: ProviderName,
+): Embedder | null {
+  const order = preferred
+    ? [preferred, ...EMBEDDING_PROVIDERS.filter((p) => p !== preferred)]
+    : [...EMBEDDING_PROVIDERS];
+  for (const provider of order) {
+    if (!(EMBEDDING_PROVIDERS as readonly string[]).includes(provider)) continue;
+    const cfg = config[provider];
+    if (!cfg?.apiKey?.trim()) continue;
+    const apiKey = cfg.apiKey.trim();
+    if (provider === 'google') {
+      const model = cfg.embeddingModel?.trim() || DEFAULT_GOOGLE_EMBEDDING_MODEL;
+      return {
+        provider, model,
+        async embed(texts) {
+          if (texts.length === 0) throw new Error('embed() requires at least one text');
+          try {
+            const vectors = await new GoogleGenerativeAIEmbeddings({
+              apiKey, model, outputDimensionality: GOOGLE_EMBEDDING_DIMENSIONS,
+            }).embedDocuments(texts);
+            return { embeddings: vectors, provider, model, dimensions: vectors[0]?.length ?? 0 };
+          } catch (err) { throw classifyProviderError(provider, err); }
+        },
+      };
+    }
+    const model = cfg.embeddingModel?.trim() || DEFAULT_EMBEDDING_MODEL;
+    return {
+      provider, model,
+      async embed(texts) {
+        if (texts.length === 0) throw new Error('embed() requires at least one text');
+        try {
+          const vectors = await new OpenAIEmbeddings({ apiKey, model }).embedDocuments(texts);
+          return { embeddings: vectors, provider, model, dimensions: vectors[0]?.length ?? 0 };
+        } catch (err) { throw classifyProviderError(provider, err); }
+      },
+    };
+  }
+  return null;
 }

@@ -101,9 +101,13 @@ export function makeDeps(config: AppConfig = testConfig()) {
   const agents = new InMemoryAgents();
   const conversations = new InMemoryConversations();
   const messages = new InMemoryMessages();
+  const memories = new InMemoryMemories();
+  const knowledgeBases = new InMemoryKnowledgeBases();
+  const knowledgeDocuments = new InMemoryKnowledgeDocuments();
+  const documentChunks = new InMemoryDocumentChunks();
   return {
     config, users, memberships, organizations, refreshTokens, tokenService, authService,
-    agents, conversations, messages,
+    agents, conversations, messages, memories, knowledgeBases, knowledgeDocuments, documentChunks,
   };
 }
 
@@ -274,4 +278,187 @@ export function makeFakeProviderFactory(behavior: FakeProviderBehavior = {}) {
     return fake;
   };
   return { factory, calls, wasAborted: () => aborted };
+}
+
+/* ------------------------------------- Phase 3 in-memory repos (TEST ONLY) */
+import { cosineSimilarity, tokenize, type Embedder } from '@agentflow/ai';
+import type {
+  ChunkSearchHit, DocumentChunkRecord, DocumentChunkRepository, KnowledgeBaseRecord,
+  KnowledgeBaseRepository, KnowledgeDocumentRecord, KnowledgeDocumentRepository,
+  MemoryRecord, MemoryRepository,
+} from '../repositories.js';
+
+export class InMemoryMemories implements MemoryRepository {
+  rows = new Map<string, MemoryRecord>();
+  async create(input: Omit<MemoryRecord, 'id' | 'createdAt' | 'updatedAt'>) {
+    const m: MemoryRecord = { id: randomUUID(), createdAt: now(), updatedAt: now(), ...input };
+    this.rows.set(m.id, m); return m;
+  }
+  async listForAgentUser(organizationId: string, agentId: string, userId: string, limit: number) {
+    return [...this.rows.values()]
+      .filter((m) => m.organizationId === organizationId && m.agentId === agentId && m.userId === userId)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).slice(0, limit);
+  }
+  async countForAgentUser(organizationId: string, agentId: string, userId: string) {
+    return (await this.listForAgentUser(organizationId, agentId, userId, Number.MAX_SAFE_INTEGER)).length;
+  }
+  async delete(organizationId: string, id: string, userId: string) {
+    const m = this.rows.get(id);
+    if (!m || m.organizationId !== organizationId || m.userId !== userId) return false;
+    return this.rows.delete(id);
+  }
+  async deleteByAgent(organizationId: string, agentId: string) {
+    const ids = [...this.rows.values()]
+      .filter((m) => m.organizationId === organizationId && m.agentId === agentId).map((m) => m.id);
+    ids.forEach((id) => this.rows.delete(id));
+    return ids.length;
+  }
+}
+
+export class InMemoryKnowledgeBases implements KnowledgeBaseRepository {
+  rows = new Map<string, KnowledgeBaseRecord>();
+  async create(input: Omit<KnowledgeBaseRecord, 'id' | 'createdAt' | 'updatedAt'>) {
+    const k: KnowledgeBaseRecord = { id: randomUUID(), createdAt: now(), updatedAt: now(), ...input };
+    this.rows.set(k.id, k); return k;
+  }
+  async findById(organizationId: string, id: string) {
+    const k = this.rows.get(id);
+    return k && k.organizationId === organizationId ? k : null;
+  }
+  async list(organizationId: string, page: number, limit: number) {
+    const scoped = [...this.rows.values()]
+      .filter((k) => k.organizationId === organizationId)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    return { items: scoped.slice((page - 1) * limit, page * limit), total: scoped.length };
+  }
+  async update(organizationId: string, id: string, patch: Partial<KnowledgeBaseRecord>) {
+    const k = await this.findById(organizationId, id);
+    if (!k) return null;
+    Object.assign(k, patch, { updatedAt: now() });
+    return k;
+  }
+  async delete(organizationId: string, id: string) {
+    if (!(await this.findById(organizationId, id))) return false;
+    return this.rows.delete(id);
+  }
+}
+
+export class InMemoryKnowledgeDocuments implements KnowledgeDocumentRepository {
+  rows = new Map<string, KnowledgeDocumentRecord>();
+  async create(input: Omit<KnowledgeDocumentRecord, 'id' | 'createdAt' | 'updatedAt'>) {
+    const d: KnowledgeDocumentRecord = { id: randomUUID(), createdAt: now(), updatedAt: now(), ...input };
+    this.rows.set(d.id, d); return d;
+  }
+  async findById(organizationId: string, knowledgeBaseId: string, id: string) {
+    const d = this.rows.get(id);
+    return d && d.organizationId === organizationId && d.knowledgeBaseId === knowledgeBaseId ? d : null;
+  }
+  async listForKnowledgeBase(organizationId: string, knowledgeBaseId: string, page: number, limit: number) {
+    const scoped = [...this.rows.values()]
+      .filter((d) => d.organizationId === organizationId && d.knowledgeBaseId === knowledgeBaseId)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    return { items: scoped.slice((page - 1) * limit, page * limit), total: scoped.length };
+  }
+  async countForKnowledgeBase(organizationId: string, knowledgeBaseId: string) {
+    return [...this.rows.values()]
+      .filter((d) => d.organizationId === organizationId && d.knowledgeBaseId === knowledgeBaseId).length;
+  }
+  async countsByKnowledgeBase(organizationId: string, knowledgeBaseIds: string[]) {
+    const counts = new Map<string, number>();
+    for (const id of knowledgeBaseIds) {
+      counts.set(id, await this.countForKnowledgeBase(organizationId, id));
+    }
+    return counts;
+  }
+  async update(organizationId: string, id: string, patch: Partial<KnowledgeDocumentRecord>) {
+    const d = this.rows.get(id);
+    if (!d || d.organizationId !== organizationId) return null;
+    Object.assign(d, patch, { updatedAt: now() });
+    return d;
+  }
+  async delete(organizationId: string, knowledgeBaseId: string, id: string) {
+    if (!(await this.findById(organizationId, knowledgeBaseId, id))) return false;
+    return this.rows.delete(id);
+  }
+  async deleteByKnowledgeBase(organizationId: string, knowledgeBaseId: string) {
+    const ids = [...this.rows.values()]
+      .filter((d) => d.organizationId === organizationId && d.knowledgeBaseId === knowledgeBaseId)
+      .map((d) => d.id);
+    ids.forEach((id) => this.rows.delete(id));
+    return ids.length;
+  }
+}
+
+export class InMemoryDocumentChunks implements DocumentChunkRepository {
+  rows = new Map<string, DocumentChunkRecord>();
+  /** TEST ONLY: simulate an Atlas cluster without the vector index. */
+  atlasFails = false;
+  async replaceForDocument(
+    organizationId: string, documentId: string,
+    chunks: Array<Omit<DocumentChunkRecord, 'id' | 'createdAt' | 'updatedAt'>>,
+  ) {
+    await this.deleteByDocument(organizationId, documentId);
+    for (const c of chunks) {
+      const record: DocumentChunkRecord = { id: randomUUID(), createdAt: now(), updatedAt: now(), ...c };
+      this.rows.set(record.id, record);
+    }
+  }
+  async deleteByDocument(organizationId: string, documentId: string) {
+    const ids = [...this.rows.values()]
+      .filter((c) => c.organizationId === organizationId && c.documentId === documentId).map((c) => c.id);
+    ids.forEach((id) => this.rows.delete(id));
+    return ids.length;
+  }
+  async deleteByKnowledgeBase(organizationId: string, knowledgeBaseId: string) {
+    const ids = [...this.rows.values()]
+      .filter((c) => c.organizationId === organizationId && c.knowledgeBaseId === knowledgeBaseId)
+      .map((c) => c.id);
+    ids.forEach((id) => this.rows.delete(id));
+    return ids.length;
+  }
+  async listForSearch(organizationId: string, knowledgeBaseIds: string[], limit: number) {
+    return [...this.rows.values()]
+      .filter((c) => c.organizationId === organizationId && knowledgeBaseIds.includes(c.knowledgeBaseId))
+      .slice(0, limit);
+  }
+  async searchAtlas(
+    organizationId: string, knowledgeBaseIds: string[], queryVector: number[], topK: number,
+  ): Promise<ChunkSearchHit[]> {
+    if (this.atlasFails) throw new Error('vector index not found (simulated)');
+    const scoped = await this.listForSearch(organizationId, knowledgeBaseIds, Number.MAX_SAFE_INTEGER);
+    return scoped
+      .map((chunk) => ({ chunk, score: cosineSimilarity(queryVector, chunk.embedding) }))
+      .sort((a, b) => b.score - a.score).slice(0, topK);
+  }
+}
+
+/**
+ * TEST ONLY deterministic embedder: hashed bag-of-words vectors. Similar
+ * texts get similar vectors, which is enough to test retrieval plumbing —
+ * it is NOT a semantic model and never proves a live integration.
+ */
+export function makeFakeEmbedder(options: { fail?: boolean } = {}): Embedder & { calls: string[][] } {
+  const calls: string[][] = [];
+  const dims = 64;
+  return {
+    provider: 'google', model: 'test-only-embedder', calls,
+    async embed(texts: string[]) {
+      calls.push(texts);
+      if (options.fail) {
+        const { ProviderError } = await import('@agentflow/ai');
+        throw new ProviderError('google', 'unavailable', 503);
+      }
+      const embeddings = texts.map((text) => {
+        const vector = Array.from({ length: dims }, () => 0);
+        for (const word of tokenize(text)) {
+          let hash = 0;
+          for (const ch of word) hash = (hash * 31 + ch.codePointAt(0)!) % 100000;
+          vector[hash % dims]! += 1;
+        }
+        const norm = Math.sqrt(vector.reduce((s, v) => s + v * v, 0)) || 1;
+        return vector.map((v) => v / norm);
+      });
+      return { embeddings, provider: 'google' as const, model: 'test-only-embedder', dimensions: dims };
+    },
+  };
 }

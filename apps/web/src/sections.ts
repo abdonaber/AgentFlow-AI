@@ -73,13 +73,9 @@ export const SECTIONS: Section[] = [
     icon: Library,
     tagline: 'Ground agents in your documents',
     description:
-      'Upload documents and let agents answer from them with retrieval-augmented generation instead of guessing.',
-    status: 'Coming in a later phase',
-    upcoming: [
-      'Document upload and indexing per organization',
-      'Embeddings and vector search wired into agent prompts',
-      'Source citations in agent answers',
-    ],
+      'Upload PDF, TXT and DOCX documents and let agents answer from them with retrieval-augmented generation and source citations instead of guessing.',
+    status: 'Available',
+    upcoming: [],
   },
   {
     id: 'tools',
@@ -101,13 +97,9 @@ export const SECTIONS: Section[] = [
     icon: BrainCircuit,
     tagline: 'What your agents remember',
     description:
-      'Conversation history already lives with each agent. Long-term memory will let agents keep facts and context across conversations instead of starting from zero.',
-    status: 'Coming in a later phase',
-    upcoming: [
-      'Long-term facts extracted and stored per organization',
-      'Recall across conversations and agents you choose',
-      'Inspect and delete anything an agent has stored',
-    ],
+      'Long-term facts each agent remembers about you across conversations — inspect, add, delete, or switch memory off per agent.',
+    status: 'Available',
+    upcoming: [],
   },
   {
     id: 'settings',

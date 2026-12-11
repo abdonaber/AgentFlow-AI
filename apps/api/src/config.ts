@@ -27,6 +27,13 @@ const envSchema = z.object({
   OPENAI_MODEL: optionalString,
   GOOGLE_MODEL: optionalString,
   OPENAI_EMBEDDING_MODEL: optionalString,
+  GOOGLE_EMBEDDING_MODEL: optionalString,
+  /** Preferred embeddings provider for memory/RAG: google | openai. */
+  EMBEDDING_PROVIDER: z.preprocess(emptyToUndefined, z.enum(['google', 'openai']).optional()),
+  /** MongoDB Atlas Vector Search index name; unset = in-app cosine fallback. */
+  VECTOR_SEARCH_INDEX: optionalString,
+  MAX_UPLOAD_BYTES: z.coerce.number().int().min(1024).max(50 * 1024 * 1024).default(10 * 1024 * 1024),
+  MAX_DOCUMENTS_PER_KB: z.coerce.number().int().min(1).max(10000).default(100),
   /** Per-run LLM deadline (chat + streaming), milliseconds. */
   LLM_TIMEOUT_MS: z.coerce.number().int().min(1000).max(300000).default(60000),
   /** Optional override for the built web app directory (default: apps/web/dist). */
@@ -49,6 +56,10 @@ export interface AppConfig {
   refreshTokenTtlSeconds: number;
   llm: LlmProvidersConfig;
   llmTimeoutMs: number;
+  embeddingProvider?: 'google' | 'openai';
+  vectorSearchIndex?: string;
+  maxUploadBytes: number;
+  maxDocumentsPerKb: number;
   webDistDir?: string;
 }
 
@@ -117,9 +128,13 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
         apiKey: e.OPENAI_API_KEY, model: e.OPENAI_MODEL ?? DEFAULT_MODELS.openai,
         embeddingModel: e.OPENAI_EMBEDDING_MODEL ?? DEFAULT_EMBEDDING_MODEL,
       },
-      google: { apiKey: e.GOOGLE_API_KEY, model: e.GOOGLE_MODEL ?? DEFAULT_MODELS.google },
+      google: { apiKey: e.GOOGLE_API_KEY, model: e.GOOGLE_MODEL ?? DEFAULT_MODELS.google, embeddingModel: e.GOOGLE_EMBEDDING_MODEL },
     },
     llmTimeoutMs: e.LLM_TIMEOUT_MS,
+    embeddingProvider: e.EMBEDDING_PROVIDER,
+    vectorSearchIndex: e.VECTOR_SEARCH_INDEX,
+    maxUploadBytes: e.MAX_UPLOAD_BYTES,
+    maxDocumentsPerKb: e.MAX_DOCUMENTS_PER_KB,
     webDistDir: e.WEB_DIST_DIR,
   };
 }

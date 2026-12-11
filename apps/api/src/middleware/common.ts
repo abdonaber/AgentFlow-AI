@@ -56,6 +56,11 @@ export function errorHandler(logger: Logger, isProduction: boolean): ErrorReques
       });
       return;
     }
+    // Body-parser size limit (raw document upload / JSON).
+    if (err && typeof err === 'object' && (err as { type?: unknown }).type === 'entity.too.large') {
+      res.status(413).json({ error: { code: API_ERROR_CODES.FILE_TOO_LARGE, message: 'Request body exceeds the size limit', requestId: req.requestId } });
+      return;
+    }
     if (err instanceof SyntaxError && 'body' in err) {
       res.status(400).json({ error: { code: API_ERROR_CODES.VALIDATION_ERROR, message: 'Malformed JSON body', requestId: req.requestId } });
       return;

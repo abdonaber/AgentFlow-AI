@@ -614,6 +614,23 @@ function MessageBubble({ message, streaming }: { message: Message; streaming: bo
           )}
           {message.status === 'failed' && <Badge variant="destructive">Failed</Badge>}
         </p>
+        {!isUser && message.sources && message.sources.length > 0 && (
+          <div className="rounded-md border bg-background/60 px-3 py-2 text-start">
+            <p className="text-xs font-semibold text-muted-foreground">Sources</p>
+            <ul className="mt-1 space-y-1">
+              {message.sources.map((source) => (
+                <li key={`${source.documentId}-${source.chunkIndex}`} className="text-xs text-muted-foreground">
+                  <span className="font-medium text-foreground">{source.filename}</span>
+                  {' '}· chunk {source.chunkIndex} · relevance {source.score.toFixed(2)}
+                  <span className="block truncate">{source.snippet}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {!isUser && message.contextWarnings && message.contextWarnings.length > 0 && (
+          <p className="text-start text-xs text-warning">{message.contextWarnings.join(' ')}</p>
+        )}
       </div>
     </li>
   );
