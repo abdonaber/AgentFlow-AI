@@ -298,8 +298,12 @@ export class KnowledgeService {
   ): Promise<void> {
     const existing = await this.getKnowledgeBaseRecord(organizationId, id);
     this.assertCanModify(existing.ownerId, userId, role, 'knowledge base');
-    await this.chunks.deleteByKnowledgeBase(organizationId, id);
+    // Documents first, then chunks: a detached ingestion worker checks
+    // document existence around its chunk insert, so deleting documents
+    // first means any chunk inserted after this point is cleaned up by
+    // the worker itself instead of being orphaned (see processExtractedText).
     await this.documents.deleteByKnowledgeBase(organizationId, id);
+    await this.chunks.deleteByKnowledgeBase(organizationId, id);
     await this.knowledgeBases.delete(organizationId, id);
   }
 
@@ -331,10 +335,14 @@ export class KnowledgeService {
    * with a safe error message — never a fake `completed`.
    */
   async uploadDocument(
-    organizationId: string, knowledgeBaseId: string, ownerId: string,
+    organizationId: string, knowledgeBaseId: string, ownerId: string, role: Role,
     filename: string, body: Buffer,
   ): Promise<KnowledgeDocument> {
-    await this.getKnowledgeBaseRecord(organizationId, knowledgeBaseId);
+    const knowledgeBase = await this.getKnowledgeBaseRecord(organizationId, knowledgeBaseId);
+    // Uploading modifies the knowledge base: same owner-or-admin rule as
+    // update/delete/reprocess. A plain member who merely knows the id of
+    // another member's knowledge base must not add documents to it.
+    this.assertCanModify(knowledgeBase.ownerId, ownerId, role, 'knowledge base');
     if (body.byteLength === 0) throw ApiError.validation('Uploaded file is empty');
     if (body.byteLength > this.options.maxUploadBytes) {
       throw new ApiError(413, API_ERROR_CODES.FILE_TOO_LARGE,
@@ -395,8 +403,17 @@ export class KnowledgeService {
     const document = await this.documents.findById(organizationId, knowledgeBaseId, documentId);
     if (!document) throw ApiError.notFound('Document not found');
     this.assertCanModify(document.ownerId, userId, role, 'document');
-    await this.chunks.deleteByDocument(organizationId, documentId);
+    // Document first, then chunks (same reasoning as deleteKnowledgeBase):
+    // an in-flight ingestion worker must observe the document as gone and
+    // remove any chunks it inserts, rather than orphaning them.
     await this.documents.delete(organizationId, knowledgeBaseId, documentId);
+    await this.chunks.deleteByDocument(organizationId, documentId);
+  }
+
+  private async documentExists(
+    organizationId: string, knowledgeBaseId: string, documentId: string,
+  ): Promise<boolean> {
+    return (await this.documents.findById(organizationId, knowledgeBaseId, documentId)) !== null;
   }
 
   private async processDocument(
@@ -407,7 +424,12 @@ export class KnowledgeService {
     if (!document) return;
     try {
       const text = await extractDocumentText(kind, body);
-      await this.documents.update(organizationId, documentId, { extractedText: text });
+      const updated = await this.documents.update(organizationId, documentId, { extractedText: text });
+      if (!updated) {
+        // Deleted while extracting: insert nothing, leave no chunks behind.
+        await this.chunks.deleteByDocument(organizationId, documentId);
+        return;
+      }
       await this.processExtractedText(organizationId, document, text);
     } catch (err) {
       await this.failDocument(organizationId, documentId, err);
@@ -417,21 +439,48 @@ export class KnowledgeService {
   private async processExtractedText(
     organizationId: string, document: KnowledgeDocumentRecord, text: string,
   ): Promise<void> {
-    await this.documents.update(organizationId, document.id, { status: 'processing' });
+    const started = await this.documents.update(
+      organizationId, document.id, { status: 'processing' });
+    if (!started) {
+      await this.chunks.deleteByDocument(organizationId, document.id);
+      return;
+    }
     try {
       if (!this.embedder) throw new Error('No embedding provider configured');
       const pieces = chunkText(text);
       if (pieces.length === 0) throw new Error('No extractable text found in the file');
       const vectors = await embedBatches(this.embedder, pieces);
+      // The document may have been deleted while embedding (the slow,
+      // detached step). Never insert chunks for a document that is gone,
+      // and remove any that raced in, instead of orphaning searchable
+      // chunks with no owning document. Delete paths remove the document
+      // before its chunks, which is what makes these checks decisive.
+      if (!(await this.documentExists(organizationId, document.knowledgeBaseId, document.id))) {
+        await this.chunks.deleteByDocument(organizationId, document.id);
+        return;
+      }
       await this.chunks.replaceForDocument(organizationId, document.id, pieces.map((content, i) => ({
         organizationId, knowledgeBaseId: document.knowledgeBaseId, documentId: document.id,
         filename: document.filename, chunkIndex: i, content,
         embedding: vectors[i]!, embeddingModel: this.embedder!.model,
       })));
-      await this.documents.update(organizationId, document.id, {
+      if (!(await this.documentExists(organizationId, document.knowledgeBaseId, document.id))) {
+        await this.chunks.deleteByDocument(organizationId, document.id);
+        return;
+      }
+      const completed = await this.documents.update(organizationId, document.id, {
         status: 'completed', error: undefined, chunkCount: pieces.length,
       });
+      if (!completed) {
+        // Deleted between the existence check and the completion update.
+        await this.chunks.deleteByDocument(organizationId, document.id);
+        return;
+      }
     } catch (err) {
+      if (!(await this.documentExists(organizationId, document.knowledgeBaseId, document.id))) {
+        await this.chunks.deleteByDocument(organizationId, document.id);
+        return;
+      }
       await this.failDocument(organizationId, document.id, err);
     }
   }

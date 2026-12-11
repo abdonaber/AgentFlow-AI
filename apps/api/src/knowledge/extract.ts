@@ -1,4 +1,4 @@
-import { unzipSync } from 'fflate';
+import { Unzip, UnzipInflate, UnzipPassThrough } from 'fflate';
 import { extractText, getDocumentProxy } from 'unpdf';
 import { API_ERROR_CODES } from '@agentflow/shared';
 import { ApiError } from '../errors.js';
@@ -23,6 +23,15 @@ export const MIME_BY_KIND: Record<SupportedFileKind, string> = {
 
 /** Extracted text kept for reprocessing is bounded (chars). */
 export const MAX_EXTRACTED_CHARS = 2_000_000;
+
+/**
+ * Hard cap on the decompressed size of a DOCX `word/document.xml` part.
+ * Only that part is ever decompressed (streaming, see extractDocxText);
+ * every other entry is skipped untouched, so media-heavy documents are
+ * fine while a zip bomb in the document part is refused after at most
+ * roughly this many bytes plus one bounded inflate chunk.
+ */
+export const MAX_DOCX_DOCUMENT_XML_BYTES = 32 * 1024 * 1024;
 
 function extensionOf(filename: string): string {
   const dot = filename.lastIndexOf('.');
@@ -65,18 +74,90 @@ async function extractPdfText(buf: Buffer): Promise<string> {
   return Array.isArray(text) ? text.join('\n') : text;
 }
 
+/**
+ * Bounded DOCX extraction. The previous implementation used `unzipSync`,
+ * which expands EVERY entry fully before any size check could run — a
+ * small zip bomb could allocate unbounded memory/CPU. Instead this
+ * streams the archive with fflate's Unzip, starts only the
+ * `word/document.xml` entry (all other entries are skipped without
+ * decompression), feeds the compressed input in small slices, and
+ * accumulates the document part under a hard cumulative cap
+ * (MAX_DOCX_DOCUMENT_XML_BYTES). Feeding 1 KiB slices bounds a single
+ * inflate chunk to roughly 1 MiB even at DEFLATE's maximum compression
+ * ratio, so memory stays within about cap + 1 MiB. A declared
+ * `originalSize` over the cap is refused before decompressing at all;
+ * the streaming cap still applies when the header understates the size.
+ */
 function extractDocxText(buf: Buffer): string {
-  let files: Record<string, Uint8Array>;
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  let sawAnyEntry = false;
+  let foundDocument = false;
+  let finishedDocument = false;
+  let tooLarge = false;
+  let unreadable = false;
+
+  const unzip = new Unzip((file) => {
+    sawAnyEntry = true;
+    // Only the document part is started; every other entry (media,
+    // embeddings, a second document.xml, …) is never decompressed.
+    if (file.name !== 'word/document.xml' || foundDocument) return;
+    foundDocument = true;
+    if (file.originalSize !== undefined && file.originalSize > MAX_DOCX_DOCUMENT_XML_BYTES) {
+      tooLarge = true;
+      return;
+    }
+    file.ondata = (err, data, final) => {
+      if (tooLarge || unreadable) return;
+      if (err) {
+        unreadable = true;
+        return;
+      }
+      total += data.byteLength;
+      if (total > MAX_DOCX_DOCUMENT_XML_BYTES) {
+        // Stop accumulating and stop feeding input (checked in the loop
+        // below). Throwing here would not help: fflate catches handler
+        // errors and reports them back through ondata.
+        tooLarge = true;
+        parts.length = 0;
+        return;
+      }
+      parts.push(data);
+      if (final) finishedDocument = true;
+    };
+    try {
+      file.start();
+    } catch {
+      unreadable = true; // e.g. unsupported compression method
+    }
+  });
+  unzip.register(UnzipInflate); // DEFLATE entries
+  unzip.register(UnzipPassThrough); // stored (uncompressed) entries
+
+  const input = new Uint8Array(buf);
+  const SLICE = 1024;
   try {
-    files = unzipSync(new Uint8Array(buf));
+    for (let offset = 0; offset < input.byteLength && !tooLarge && !unreadable; offset += SLICE) {
+      const end = Math.min(offset + SLICE, input.byteLength);
+      unzip.push(input.subarray(offset, end), end === input.byteLength);
+    }
+    if (input.byteLength === 0) unzip.push(input, true);
   } catch {
+    if (!tooLarge) unreadable = true;
+  }
+
+  if (tooLarge) throw new Error('DOCX uncompressed content is too large');
+  if (unreadable || !sawAnyEntry || (foundDocument && !finishedDocument)) {
     throw new Error('DOCX file is not a readable zip archive');
   }
-  const documentXml = files['word/document.xml'];
-  if (!documentXml) throw new Error('DOCX file has no word/document.xml part');
-  // Zip-bomb guard: refuse absurd uncompressed sizes.
-  const total = Object.values(files).reduce((sum, f) => sum + f.byteLength, 0);
-  if (total > 100 * 1024 * 1024) throw new Error('DOCX uncompressed content is too large');
+  if (!foundDocument) throw new Error('DOCX file has no word/document.xml part');
+
+  const documentXml = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    documentXml.set(part, offset);
+    offset += part.byteLength;
+  }
   const xml = new TextDecoder('utf-8').decode(documentXml);
   return xml
     .replace(/<w:tab[^>]*\/>/g, '\t')

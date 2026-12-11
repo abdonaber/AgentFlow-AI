@@ -4,7 +4,9 @@ import { describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import { buildContext } from '../agents/runtime.js';
 import { containsSecret, extractMemoryCandidates } from '../knowledge/service.js';
-import { detectFileKind } from '../knowledge/extract.js';
+import {
+  detectFileKind, extractDocumentText, MAX_DOCX_DOCUMENT_XML_BYTES,
+} from '../knowledge/extract.js';
 import {
   makeDeps, makeFakeEmbedder, makeFakeProviderFactory, testConfig,
   type FakeProviderBehavior,
@@ -313,6 +315,99 @@ describe('knowledge base ingestion (Phase 3)', () => {
     expect(res.body.error.code).toBe('VALIDATION_ERROR');
   });
 
+  it('only the KB owner or an org admin may upload documents to it', async () => {
+    const { app, deps } = makeApp();
+    const owner = await registerUser(app, 'owner@example.com', 'Org A');
+    const member = await registerUser(app, 'member@example.com', 'Org Member');
+    const admin = await registerUser(app, 'admin@example.com', 'Org Admin');
+    // Second/third users join the owner's organization (no invite route
+    // exists yet, so membership is seeded directly in the test repo).
+    await deps.memberships.create({
+      organizationId: owner.organization.id, userId: member.user.id, role: 'member',
+    });
+    await deps.memberships.create({
+      organizationId: owner.organization.id, userId: admin.user.id, role: 'admin',
+    });
+    const asMember = {
+      authorization: member.headers.authorization,
+      'x-organization-id': owner.organization.id,
+    };
+    const asAdmin = {
+      authorization: admin.headers.authorization,
+      'x-organization-id': owner.organization.id,
+    };
+    const kb = await createKb(app, owner.headers);
+
+    // A plain member who knows the KB id cannot upload into another
+    // member's knowledge base.
+    const refused = await upload(app, asMember, kb.id, 'policy.txt', Buffer.from(POLICY_TEXT));
+    expect(refused.status).toBe(403);
+    expect(refused.body.error.code).toBe('FORBIDDEN');
+    expect(deps.knowledgeDocuments.rows.size).toBe(0);
+
+    // An organization admin may upload, and so may the owner.
+    const byAdmin = await upload(app, asAdmin, kb.id, 'policy.txt', Buffer.from(POLICY_TEXT));
+    expect(byAdmin.status).toBe(202);
+    expect((await waitForDocument(app, owner.headers, kb.id, byAdmin.body.data.id)).status)
+      .toBe('completed');
+    const byOwner = await upload(app, owner.headers, kb.id, 'policy2.txt', Buffer.from(POLICY_TEXT));
+    expect(byOwner.status).toBe(202);
+    expect((await waitForDocument(app, owner.headers, kb.id, byOwner.body.data.id)).status)
+      .toBe('completed');
+  });
+
+  it('deleting a document during processing leaves no orphan chunks', async () => {
+    // Controllable embedder: the first embed call (document ingestion)
+    // blocks until released, so the delete lands mid-processing.
+    const base = makeFakeEmbedder();
+    let releaseEmbed!: () => void;
+    let markEmbedStarted!: () => void;
+    const embedStarted = new Promise<void>((resolve) => { markEmbedStarted = resolve; });
+    const gate = new Promise<void>((resolve) => { releaseEmbed = resolve; });
+    let embedCalls = 0;
+    let embedFinished = false;
+    const gated = {
+      ...base,
+      async embed(texts: string[]) {
+        embedCalls += 1;
+        if (embedCalls === 1) {
+          markEmbedStarted();
+          await gate;
+          embedFinished = true;
+        }
+        return base.embed(texts);
+      },
+    };
+    const { app, deps } = makeApp({ embedder: gated });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const kb = await createKb(app, a.headers);
+    const up = await upload(app, a.headers, kb.id, 'policy.txt', Buffer.from(POLICY_TEXT));
+    expect(up.status).toBe(202);
+
+    await embedStarted; // worker is now blocked inside embedding
+    await request(app).delete(`/api/v1/knowledge-bases/${kb.id}/documents/${up.body.data.id}`)
+      .set(a.headers).expect(200);
+    releaseEmbed();
+
+    // Let the detached worker run to completion after the gate opens.
+    for (let i = 0; i < 100 && !embedFinished; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(embedFinished).toBe(true);
+    await new Promise((r) => setTimeout(r, 300));
+
+    // No orphan chunks, and the document stays deleted.
+    expect(deps.documentChunks.rows.size).toBe(0);
+    const list = await request(app).get(`/api/v1/knowledge-bases/${kb.id}/documents`)
+      .set(a.headers).expect(200);
+    expect(list.body.data.items).toHaveLength(0);
+
+    // Nothing from the deleted document is searchable/citable either.
+    const agent = await createAgent(app, a.headers, { knowledgeBaseIds: [kb.id] });
+    const { result } = await chat(app, a.headers, agent.id, 'What is the refund policy in days?');
+    expect(result.assistantMessage.sources).toBeUndefined();
+  });
+
   it('deletes documents and knowledge bases with their chunks', async () => {
     const { app, deps } = makeApp();
     const a = await registerUser(app, 'a@example.com', 'Org A');
@@ -325,6 +420,50 @@ describe('knowledge base ingestion (Phase 3)', () => {
     expect(deps.documentChunks.rows.size).toBe(0);
     await request(app).delete(`/api/v1/knowledge-bases/${kb.id}`).set(a.headers).expect(200);
     await request(app).get(`/api/v1/knowledge-bases/${kb.id}`).set(a.headers).expect(404);
+  });
+});
+
+describe('DOCX bounded extraction (zip-bomb guard)', () => {
+  const xmlWith = (text: string) =>
+    `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:body></w:document>`;
+
+  it('rejects an oversized document.xml by cap, even if the header understates it', async () => {
+    // Highly compressible: >32 MiB of XML in a tiny archive.
+    const oversized = xmlWith('a'.repeat(MAX_DOCX_DOCUMENT_XML_BYTES + 1024));
+    const bomb = Buffer.from(zipSync({
+      'word/document.xml': [strToU8(oversized), { level: 9 }],
+    }));
+    expect(bomb.byteLength).toBeLessThan(1024 * 1024);
+    // Honest header: refused from the declared originalSize.
+    await expect(extractDocumentText('docx', bomb)).rejects.toThrow(/too large/);
+    // Lying header (local-header uncompressed-size field at offset 22
+    // patched down): the streaming cumulative cap must still refuse it
+    // without expanding the whole entry.
+    const lying = Buffer.from(bomb);
+    lying.writeUInt32LE(100, 22);
+    await expect(extractDocumentText('docx', lying)).rejects.toThrow(/too large/);
+  });
+
+  it('never decompresses other entries: a huge media part does not block extraction', async () => {
+    const docx = Buffer.from(zipSync({
+      'word/media/huge.bin': [new Uint8Array(MAX_DOCX_DOCUMENT_XML_BYTES + 8 * 1024 * 1024).fill(0x62), { level: 9 }],
+      'word/document.xml': strToU8(xmlWith('Bounded extraction works.')),
+      'word/embeddings/extra.bin': [new Uint8Array(MAX_DOCX_DOCUMENT_XML_BYTES).fill(0x63), { level: 9 }],
+    }));
+    await expect(extractDocumentText('docx', docx)).resolves.toMatch(/Bounded extraction works/);
+  });
+
+  it('preserves errors for missing document.xml and unreadable archives', async () => {
+    const noDocument = Buffer.from(zipSync({ 'word/other.xml': strToU8('<x/>') }));
+    await expect(extractDocumentText('docx', noDocument))
+      .rejects.toThrow('DOCX file has no word/document.xml part');
+    await expect(extractDocumentText('docx', Buffer.from('PK\x03\x04garbagegarbagegarbage')))
+      .rejects.toThrow('DOCX file is not a readable zip archive');
+    // Stored (uncompressed) document.xml still extracts.
+    const stored = Buffer.from(zipSync({
+      'word/document.xml': [strToU8(xmlWith('Stored entry text.')), { level: 0 }],
+    }));
+    await expect(extractDocumentText('docx', stored)).resolves.toMatch(/Stored entry text/);
   });
 });
 

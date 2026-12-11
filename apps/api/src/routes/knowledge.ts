@@ -77,8 +77,9 @@ export function knowledgeBasesRouter(deps: KnowledgeRouteDeps): Router {
       const filename = req.header('x-file-name');
       if (!filename) throw ApiError.validation('X-File-Name header is required');
       const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      const t = tenantOf(req);
       const document = await deps.knowledge.uploadDocument(
-        tenantOf(req).organizationId, req.params.id!, userOf(req),
+        t.organizationId, req.params.id!, userOf(req), t.role,
         decodeURIComponent(filename), body);
       res.status(202).json({ data: document });
     }));
