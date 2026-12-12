@@ -107,10 +107,13 @@ export function makeDeps(config: AppConfig = testConfig()) {
   const documentChunks = new InMemoryDocumentChunks();
   const toolSettings = new InMemoryToolSettings();
   const toolApprovals = new InMemoryToolApprovals();
+  const workflows = new InMemoryWorkflows();
+  const workflowExecutions = new InMemoryWorkflowExecutions();
+  const workflowCheckpoints = new InMemoryCheckpointStorage();
   return {
     config, users, memberships, organizations, refreshTokens, tokenService, authService,
     agents, conversations, messages, memories, knowledgeBases, knowledgeDocuments, documentChunks,
-    toolSettings, toolApprovals,
+    toolSettings, toolApprovals, workflows, workflowExecutions, workflowCheckpoints,
   };
 }
 
@@ -558,5 +561,157 @@ export class InMemoryToolApprovals implements ToolApprovalRepository {
       .map((r) => r.id);
     ids.forEach((id) => this.rows.delete(id));
     return ids.length;
+  }
+}
+
+/* ------------------------------------- Phase 5 in-memory repos (TEST ONLY) */
+import type { CheckpointStorage, StoredCheckpoint, StoredCheckpointWrite } from '@agentflow/ai';
+import type {
+  WorkflowExecutionRecord, WorkflowExecutionRepository, WorkflowRecord, WorkflowRepository,
+} from '../repositories.js';
+
+export class InMemoryWorkflows implements WorkflowRepository {
+  rows = new Map<string, WorkflowRecord>();
+  async create(input: Omit<WorkflowRecord, 'id' | 'createdAt' | 'updatedAt'>) {
+    const w: WorkflowRecord = { id: randomUUID(), createdAt: now(), updatedAt: now(), ...input };
+    this.rows.set(w.id, w); return w;
+  }
+  async findById(organizationId: string, id: string) {
+    const w = this.rows.get(id);
+    return w && w.organizationId === organizationId ? w : null;
+  }
+  async list(organizationId: string, page: number, limit: number) {
+    const scoped = [...this.rows.values()]
+      .filter((w) => w.organizationId === organizationId)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    return { items: scoped.slice((page - 1) * limit, page * limit), total: scoped.length };
+  }
+  async update(organizationId: string, id: string, patch: Partial<WorkflowRecord>) {
+    const w = await this.findById(organizationId, id);
+    if (!w) return null;
+    Object.assign(w, patch, { updatedAt: now() });
+    return w;
+  }
+  async delete(organizationId: string, id: string) {
+    if (!(await this.findById(organizationId, id))) return false;
+    return this.rows.delete(id);
+  }
+}
+
+export class InMemoryWorkflowExecutions implements WorkflowExecutionRepository {
+  rows = new Map<string, WorkflowExecutionRecord>();
+  async create(input: Omit<WorkflowExecutionRecord, 'id' | 'createdAt' | 'updatedAt'>) {
+    const e: WorkflowExecutionRecord = {
+      id: randomUUID(), createdAt: now(), updatedAt: now(),
+      ...input, stepRuns: input.stepRuns.map((r) => ({ ...r })),
+    };
+    this.rows.set(e.id, e); return e;
+  }
+  async findById(organizationId: string, id: string) {
+    const e = this.rows.get(id);
+    return e && e.organizationId === organizationId ? e : null;
+  }
+  async findByIdempotencyKey(organizationId: string, workflowId: string, key: string) {
+    return [...this.rows.values()].find((e) =>
+      e.organizationId === organizationId && e.workflowId === workflowId
+      && e.idempotencyKey === key) ?? null;
+  }
+  async listForWorkflow(
+    organizationId: string, workflowId: string, page: number, limit: number, ownerId?: string,
+  ) {
+    const scoped = [...this.rows.values()]
+      .filter((e) => e.organizationId === organizationId && e.workflowId === workflowId
+        && (ownerId === undefined || e.ownerId === ownerId))
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    return { items: scoped.slice((page - 1) * limit, page * limit), total: scoped.length };
+  }
+  async update(
+    organizationId: string, id: string,
+    patch: Partial<WorkflowExecutionRecord>,
+  ) {
+    const e = await this.findById(organizationId, id);
+    if (!e) return null;
+    // Mirror Mongo $unset semantics: undefined removes the field entirely.
+    const record = e as unknown as Record<string, unknown>;
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === undefined) delete record[key];
+      else record[key] = value;
+    }
+    e.updatedAt = now();
+    return e;
+  }
+  async claimWaitingApproval(organizationId: string, id: string) {
+    const e = await this.findById(organizationId, id);
+    if (!e || e.status !== 'waiting_approval') return null;
+    e.status = 'running';
+    delete e.pendingApproval;
+    e.updatedAt = now();
+    return e;
+  }
+  async requestCancellationForWorkflow(organizationId: string, workflowId: string) {
+    const scoped = [...this.rows.values()]
+      .filter((e) => e.organizationId === organizationId && e.workflowId === workflowId);
+    for (const e of scoped) {
+      if (!['completed', 'failed', 'cancelled'].includes(e.status)) {
+        e.cancelRequested = true;
+        e.updatedAt = now();
+      }
+    }
+    return scoped.map((e) => e.id);
+  }
+  async deleteByWorkflow(organizationId: string, workflowId: string) {
+    const ids = [...this.rows.values()]
+      .filter((e) => e.organizationId === organizationId && e.workflowId === workflowId)
+      .map((e) => e.id);
+    ids.forEach((id) => this.rows.delete(id));
+    return ids.length;
+  }
+}
+
+/** TEST ONLY checkpoint storage with production semantics (serialized
+ *  records keyed by thread), so restart-resume is honestly exercised by
+ *  building a new service over the same store. */
+export class InMemoryCheckpointStorage implements CheckpointStorage {
+  checkpoints = new Map<string, StoredCheckpoint>();
+  writes = new Map<string, StoredCheckpointWrite>();
+  private key(threadId: string, ns: string, checkpointId: string) {
+    return `${threadId}|${ns}|${checkpointId}`;
+  }
+  async get(threadId: string, checkpointNs: string, checkpointId?: string) {
+    if (checkpointId) return this.checkpoints.get(this.key(threadId, checkpointNs, checkpointId)) ?? null;
+    const rows = await this.list(threadId, checkpointNs, 1);
+    return rows[0] ?? null;
+  }
+  async put(record: StoredCheckpoint) {
+    this.checkpoints.set(this.key(record.threadId, record.checkpointNs, record.checkpointId), { ...record });
+  }
+  async list(threadId: string, checkpointNs: string, limit: number, beforeCheckpointId?: string) {
+    // Checkpoint ids are time-ordered (uuid6): they are the ordering key.
+    // createdAt has only millisecond granularity, so checkpoints written
+    // in the same millisecond tie — and a stable sort then returns the
+    // OLDEST first, making resume reload a pre-interrupt checkpoint and
+    // re-interrupt forever instead of completing.
+    let rows = [...this.checkpoints.values()]
+      .filter((r) => r.threadId === threadId && r.checkpointNs === checkpointNs)
+      .sort((a, b) => b.checkpointId.localeCompare(a.checkpointId));
+    if (beforeCheckpointId) {
+      rows = rows.filter((r) => r.checkpointId < beforeCheckpointId);
+    }
+    return rows.slice(0, limit);
+  }
+  async putWrites(writes: StoredCheckpointWrite[]) {
+    for (const w of writes) {
+      this.writes.set(`${this.key(w.threadId, w.checkpointNs, w.checkpointId)}|${w.taskId}|${w.idx}`, { ...w });
+    }
+  }
+  async getWrites(threadId: string, checkpointNs: string, checkpointId: string) {
+    return [...this.writes.values()]
+      .filter((w) => w.threadId === threadId && w.checkpointNs === checkpointNs
+        && w.checkpointId === checkpointId)
+      .sort((a, b) => a.idx - b.idx);
+  }
+  async deleteThread(threadId: string) {
+    for (const [k, v] of this.checkpoints) if (v.threadId === threadId) this.checkpoints.delete(k);
+    for (const [k, v] of this.writes) if (v.threadId === threadId) this.writes.delete(k);
   }
 }

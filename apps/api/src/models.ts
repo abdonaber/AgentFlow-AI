@@ -269,3 +269,123 @@ toolApprovalSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 export const ToolSettingModel = (mongoose.models.ToolSetting as mongoose.Model<ToolSettingDoc>) || mongoose.model<ToolSettingDoc>('ToolSetting', toolSettingSchema);
 export const ToolApprovalModel = (mongoose.models.ToolApproval as mongoose.Model<ToolApprovalDoc>) || mongoose.model<ToolApprovalDoc>('ToolApproval', toolApprovalSchema);
+
+/* ------------------------------------------------- workflows (Phase 5) */
+import type {
+  WorkflowDefinition, WorkflowExecutionStatus, WorkflowPendingApproval, WorkflowStepRun,
+} from '@agentflow/shared';
+
+export interface WorkflowDoc {
+  _id: Types.ObjectId; organizationId: Types.ObjectId; ownerId: Types.ObjectId;
+  name: string; description: string; definition: WorkflowDefinition;
+  createdAt: Date; updatedAt: Date;
+}
+export interface WorkflowExecutionDoc {
+  _id: Types.ObjectId; organizationId: Types.ObjectId; workflowId: Types.ObjectId;
+  ownerId: Types.ObjectId; workflowName: string;
+  /** Definition snapshot at run time: editing the workflow afterwards
+   *  never changes what a paused execution resumes. */
+  definition: WorkflowDefinition;
+  status: WorkflowExecutionStatus;
+  input: string; output?: unknown; error?: string;
+  stepRuns: WorkflowStepRun[];
+  pendingApproval?: WorkflowPendingApproval;
+  /** Internal resume data for agent tool approvals (never API-exposed). */
+  agentApproval?: { conversationId: string; approvalId: string };
+  cancelRequested: boolean;
+  idempotencyKey?: string;
+  rerunOf?: Types.ObjectId;
+  startedAt?: Date; finishedAt?: Date;
+  createdAt: Date; updatedAt: Date;
+}
+export interface WorkflowCheckpointDoc {
+  _id: Types.ObjectId;
+  threadId: string; checkpointNs: string; checkpointId: string;
+  parentCheckpointId?: string;
+  checkpointType: string; checkpointData: string;
+  metadataType: string; metadataData: string;
+  checkpointCreatedAt: string;
+  createdAt: Date; updatedAt: Date;
+}
+export interface WorkflowCheckpointWriteDoc {
+  _id: Types.ObjectId;
+  threadId: string; checkpointNs: string; checkpointId: string;
+  taskId: string; idx: number; channel: string;
+  valueType: string; valueData: string;
+  createdAt: Date; updatedAt: Date;
+}
+
+const workflowSchema = new Schema<WorkflowDoc>({
+  organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true },
+  ownerId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+  name: { type: String, required: true, trim: true, maxlength: 120 },
+  description: { type: String, default: '', maxlength: 2000 },
+  definition: { type: Schema.Types.Mixed, required: true },
+}, { timestamps: true });
+workflowSchema.index({ organizationId: 1, createdAt: -1 });
+
+const workflowExecutionSchema = new Schema<WorkflowExecutionDoc>({
+  organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true },
+  workflowId: { type: Schema.Types.ObjectId, ref: 'Workflow', required: true },
+  ownerId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+  workflowName: { type: String, required: true, maxlength: 120 },
+  definition: { type: Schema.Types.Mixed, required: true },
+  status: {
+    type: String,
+    enum: ['queued', 'running', 'waiting_approval', 'completed', 'failed', 'cancelled'],
+    required: true, default: 'queued',
+  },
+  input: { type: String, default: '', maxlength: 8000 },
+  output: { type: Schema.Types.Mixed },
+  error: { type: String, maxlength: 1000 },
+  stepRuns: { type: Schema.Types.Mixed, default: [] },
+  pendingApproval: { type: Schema.Types.Mixed },
+  agentApproval: { type: Schema.Types.Mixed },
+  cancelRequested: { type: Boolean, default: false },
+  idempotencyKey: { type: String, maxlength: 128 },
+  rerunOf: { type: Schema.Types.ObjectId, ref: 'WorkflowExecution' },
+  startedAt: { type: Date },
+  finishedAt: { type: Date },
+}, { timestamps: true });
+workflowExecutionSchema.index({ organizationId: 1, workflowId: 1, createdAt: -1 });
+workflowExecutionSchema.index({ organizationId: 1, ownerId: 1, createdAt: -1 });
+// Idempotent run creation: one execution per (org, workflow, key).
+workflowExecutionSchema.index(
+  { organizationId: 1, workflowId: 1, idempotencyKey: 1 },
+  { unique: true, partialFilterExpression: { idempotencyKey: { $exists: true } } },
+);
+
+const workflowCheckpointSchema = new Schema<WorkflowCheckpointDoc>({
+  threadId: { type: String, required: true },
+  checkpointNs: { type: String, default: '' },
+  checkpointId: { type: String, required: true },
+  parentCheckpointId: { type: String },
+  checkpointType: { type: String, required: true },
+  checkpointData: { type: String, required: true },
+  metadataType: { type: String, required: true },
+  metadataData: { type: String, required: true },
+  checkpointCreatedAt: { type: String, required: true },
+}, { timestamps: true });
+// The unique index also serves latest-checkpoint lookup: checkpoint ids
+// are time-ordered (uuid6), so sorting checkpointId descending within a
+// thread/namespace (reverse index scan) yields the newest checkpoint.
+workflowCheckpointSchema.index(
+  { threadId: 1, checkpointNs: 1, checkpointId: 1 }, { unique: true });
+
+const workflowCheckpointWriteSchema = new Schema<WorkflowCheckpointWriteDoc>({
+  threadId: { type: String, required: true },
+  checkpointNs: { type: String, default: '' },
+  checkpointId: { type: String, required: true },
+  taskId: { type: String, required: true },
+  idx: { type: Number, required: true },
+  channel: { type: String, required: true },
+  valueType: { type: String, required: true },
+  valueData: { type: String, required: true },
+}, { timestamps: true });
+workflowCheckpointWriteSchema.index(
+  { threadId: 1, checkpointNs: 1, checkpointId: 1, taskId: 1, idx: 1 }, { unique: true });
+
+export const WorkflowModel = (mongoose.models.Workflow as mongoose.Model<WorkflowDoc>) || mongoose.model<WorkflowDoc>('Workflow', workflowSchema);
+export const WorkflowExecutionModel = (mongoose.models.WorkflowExecution as mongoose.Model<WorkflowExecutionDoc>) || mongoose.model<WorkflowExecutionDoc>('WorkflowExecution', workflowExecutionSchema);
+export const WorkflowCheckpointModel = (mongoose.models.WorkflowCheckpoint as mongoose.Model<WorkflowCheckpointDoc>) || mongoose.model<WorkflowCheckpointDoc>('WorkflowCheckpoint', workflowCheckpointSchema);
+export const WorkflowCheckpointWriteModel = (mongoose.models.WorkflowCheckpointWrite as mongoose.Model<WorkflowCheckpointWriteDoc>) || mongoose.model<WorkflowCheckpointWriteDoc>('WorkflowCheckpointWrite', workflowCheckpointWriteSchema);

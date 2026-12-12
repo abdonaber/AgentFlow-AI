@@ -792,3 +792,280 @@ export class MongooseToolApprovalRepository implements ToolApprovalRepository {
     return r.deletedCount;
   }
 }
+
+/* ------------------------------------------------- workflows (Phase 5) */
+import type {
+  WorkflowDefinition, WorkflowExecutionStatus, WorkflowPendingApproval, WorkflowStepRun,
+} from '@agentflow/shared';
+import type { CheckpointStorage, StoredCheckpoint, StoredCheckpointWrite } from '@agentflow/ai';
+import {
+  WorkflowCheckpointModel, WorkflowCheckpointWriteModel, WorkflowExecutionModel, WorkflowModel,
+  type WorkflowCheckpointDoc, type WorkflowCheckpointWriteDoc, type WorkflowDoc, type WorkflowExecutionDoc,
+} from './models.js';
+
+export interface WorkflowRecord {
+  id: string; organizationId: string; ownerId: string;
+  name: string; description: string; definition: WorkflowDefinition;
+  createdAt: Date; updatedAt: Date;
+}
+export interface WorkflowRepository {
+  create(input: Omit<WorkflowRecord, 'id' | 'createdAt' | 'updatedAt'>): Promise<WorkflowRecord>;
+  findById(organizationId: string, id: string): Promise<WorkflowRecord | null>;
+  list(organizationId: string, page: number, limit: number): Promise<{ items: WorkflowRecord[]; total: number }>;
+  update(organizationId: string, id: string, patch: Partial<Pick<WorkflowRecord, 'name' | 'description' | 'definition'>>): Promise<WorkflowRecord | null>;
+  delete(organizationId: string, id: string): Promise<boolean>;
+}
+
+export interface WorkflowExecutionRecord {
+  id: string; organizationId: string; workflowId: string; ownerId: string;
+  workflowName: string; definition: WorkflowDefinition;
+  status: WorkflowExecutionStatus;
+  input: string; output?: unknown; error?: string;
+  stepRuns: WorkflowStepRun[];
+  pendingApproval?: WorkflowPendingApproval;
+  agentApproval?: { conversationId: string; approvalId: string };
+  cancelRequested: boolean;
+  idempotencyKey?: string;
+  rerunOf?: string;
+  startedAt?: Date; finishedAt?: Date;
+  createdAt: Date; updatedAt: Date;
+}
+export type WorkflowExecutionPatch = Partial<Pick<WorkflowExecutionRecord,
+  'status' | 'output' | 'error' | 'stepRuns' | 'pendingApproval' | 'agentApproval'
+  | 'cancelRequested' | 'startedAt' | 'finishedAt'>>;
+export interface WorkflowExecutionRepository {
+  create(input: Omit<WorkflowExecutionRecord, 'id' | 'createdAt' | 'updatedAt'>): Promise<WorkflowExecutionRecord>;
+  findById(organizationId: string, id: string): Promise<WorkflowExecutionRecord | null>;
+  findByIdempotencyKey(organizationId: string, workflowId: string, key: string): Promise<WorkflowExecutionRecord | null>;
+  /** Owner filter applies before pagination/count when ownerId is given. */
+  listForWorkflow(organizationId: string, workflowId: string, page: number, limit: number, ownerId?: string): Promise<{ items: WorkflowExecutionRecord[]; total: number }>;
+  update(organizationId: string, id: string, patch: WorkflowExecutionPatch): Promise<WorkflowExecutionRecord | null>;
+  /** Atomically claim a waiting_approval execution for a decision. */
+  claimWaitingApproval(organizationId: string, id: string): Promise<WorkflowExecutionRecord | null>;
+  /** Flag every non-terminal execution cancelRequested (no page limit, so
+   *  runs owned by another API process stop at their next step check)
+   *  and return the ids of ALL executions of the workflow. */
+  requestCancellationForWorkflow(organizationId: string, workflowId: string): Promise<string[]>;
+  deleteByWorkflow(organizationId: string, workflowId: string): Promise<number>;
+}
+
+const toWorkflow = (w: WorkflowDoc): WorkflowRecord => ({
+  id: String(w._id), organizationId: String(w.organizationId), ownerId: String(w.ownerId),
+  name: w.name, description: w.description ?? '', definition: w.definition,
+  createdAt: w.createdAt, updatedAt: w.updatedAt,
+});
+const toExecution = (e: WorkflowExecutionDoc): WorkflowExecutionRecord => ({
+  id: String(e._id), organizationId: String(e.organizationId),
+  workflowId: String(e.workflowId), ownerId: String(e.ownerId),
+  workflowName: e.workflowName, definition: e.definition, status: e.status,
+  input: e.input ?? '', output: e.output, error: e.error,
+  stepRuns: e.stepRuns ?? [], pendingApproval: e.pendingApproval,
+  agentApproval: e.agentApproval, cancelRequested: e.cancelRequested ?? false,
+  idempotencyKey: e.idempotencyKey,
+  rerunOf: e.rerunOf ? String(e.rerunOf) : undefined,
+  startedAt: e.startedAt, finishedAt: e.finishedAt,
+  createdAt: e.createdAt, updatedAt: e.updatedAt,
+});
+
+export class MongooseWorkflowRepository implements WorkflowRepository {
+  async create(input: Omit<WorkflowRecord, 'id' | 'createdAt' | 'updatedAt'>) {
+    const w = await WorkflowModel.create({
+      ...input, organizationId: oid(input.organizationId), ownerId: oid(input.ownerId),
+    });
+    return toWorkflow(w);
+  }
+  async findById(organizationId: string, id: string) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const w = await WorkflowModel.findOne({ _id: oid(id), organizationId: oid(organizationId) }).lean();
+    return w ? toWorkflow(w as WorkflowDoc) : null;
+  }
+  async list(organizationId: string, page: number, limit: number) {
+    if (!isValidId(organizationId)) return { items: [], total: 0 };
+    const filter = { organizationId: oid(organizationId) };
+    const [total, rows] = await Promise.all([
+      WorkflowModel.countDocuments(filter),
+      WorkflowModel.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+    ]);
+    return { items: rows.map((r) => toWorkflow(r as WorkflowDoc)), total };
+  }
+  async update(organizationId: string, id: string, patch: Partial<Pick<WorkflowRecord, 'name' | 'description' | 'definition'>>) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const w = await WorkflowModel.findOneAndUpdate(
+      { _id: oid(id), organizationId: oid(organizationId) }, patch, { new: true },
+    ).lean();
+    return w ? toWorkflow(w as WorkflowDoc) : null;
+  }
+  async delete(organizationId: string, id: string) {
+    if (!isValidId(organizationId) || !isValidId(id)) return false;
+    const r = await WorkflowModel.deleteOne({ _id: oid(id), organizationId: oid(organizationId) });
+    return r.deletedCount > 0;
+  }
+}
+
+export class MongooseWorkflowExecutionRepository implements WorkflowExecutionRepository {
+  async create(input: Omit<WorkflowExecutionRecord, 'id' | 'createdAt' | 'updatedAt'>) {
+    const e = await WorkflowExecutionModel.create({
+      ...input,
+      organizationId: oid(input.organizationId), workflowId: oid(input.workflowId),
+      ownerId: oid(input.ownerId),
+      rerunOf: input.rerunOf && isValidId(input.rerunOf) ? oid(input.rerunOf) : undefined,
+    });
+    return toExecution(e);
+  }
+  async findById(organizationId: string, id: string) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const e = await WorkflowExecutionModel.findOne({
+      _id: oid(id), organizationId: oid(organizationId),
+    }).lean();
+    return e ? toExecution(e as WorkflowExecutionDoc) : null;
+  }
+  async findByIdempotencyKey(organizationId: string, workflowId: string, key: string) {
+    if (!isValidId(organizationId) || !isValidId(workflowId)) return null;
+    const e = await WorkflowExecutionModel.findOne({
+      organizationId: oid(organizationId), workflowId: oid(workflowId), idempotencyKey: key,
+    }).lean();
+    return e ? toExecution(e as WorkflowExecutionDoc) : null;
+  }
+  async listForWorkflow(organizationId: string, workflowId: string, page: number, limit: number, ownerId?: string) {
+    if (!isValidId(organizationId) || !isValidId(workflowId)) return { items: [], total: 0 };
+    if (ownerId !== undefined && !isValidId(ownerId)) return { items: [], total: 0 };
+    const filter: Record<string, unknown> = {
+      organizationId: oid(organizationId), workflowId: oid(workflowId),
+    };
+    if (ownerId !== undefined) filter.ownerId = oid(ownerId);
+    const [total, rows] = await Promise.all([
+      WorkflowExecutionModel.countDocuments(filter),
+      WorkflowExecutionModel.find(filter).sort({ createdAt: -1 })
+        .skip((page - 1) * limit).limit(limit).lean(),
+    ]);
+    return { items: rows.map((r) => toExecution(r as WorkflowExecutionDoc)), total };
+  }
+  async update(organizationId: string, id: string, patch: WorkflowExecutionPatch) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    // Mongoose drops undefined values from $set, so clearing an optional
+    // field (pendingApproval/agentApproval) needs an explicit $unset —
+    // otherwise a consumed approval id survives and breaks later steps.
+    const $set: Record<string, unknown> = {};
+    const $unset: Record<string, ''> = {};
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === undefined) $unset[key] = '';
+      else $set[key] = value;
+    }
+    const update: Record<string, unknown> = {};
+    if (Object.keys($set).length > 0) update.$set = $set;
+    if (Object.keys($unset).length > 0) update.$unset = $unset;
+    const e = await WorkflowExecutionModel.findOneAndUpdate(
+      { _id: oid(id), organizationId: oid(organizationId) },
+      update,
+      { new: true },
+    ).lean();
+    return e ? toExecution(e as WorkflowExecutionDoc) : null;
+  }
+  async claimWaitingApproval(organizationId: string, id: string) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const e = await WorkflowExecutionModel.findOneAndUpdate(
+      { _id: oid(id), organizationId: oid(organizationId), status: 'waiting_approval' },
+      { $set: { status: 'running' }, $unset: { pendingApproval: '' } },
+      { new: true },
+    ).lean();
+    return e ? toExecution(e as WorkflowExecutionDoc) : null;
+  }
+  async requestCancellationForWorkflow(organizationId: string, workflowId: string) {
+    if (!isValidId(organizationId) || !isValidId(workflowId)) return [];
+    const filter = { organizationId: oid(organizationId), workflowId: oid(workflowId) };
+    const rows = await WorkflowExecutionModel.find(filter).select('_id').lean();
+    await WorkflowExecutionModel.updateMany(
+      { ...filter, status: { $nin: ['completed', 'failed', 'cancelled'] } },
+      { $set: { cancelRequested: true } },
+    );
+    return rows.map((r) => String(r._id));
+  }
+  async deleteByWorkflow(organizationId: string, workflowId: string) {
+    if (!isValidId(organizationId) || !isValidId(workflowId)) return 0;
+    const r = await WorkflowExecutionModel.deleteMany({
+      organizationId: oid(organizationId), workflowId: oid(workflowId),
+    });
+    return r.deletedCount;
+  }
+}
+
+/** Durable LangGraph checkpoint storage over MongoDB (thread = execution). */
+export class MongooseCheckpointStorage implements CheckpointStorage {
+  async get(threadId: string, checkpointNs: string, checkpointId?: string) {
+    const filter: Record<string, unknown> = { threadId, checkpointNs };
+    if (checkpointId) filter.checkpointId = checkpointId;
+    // Checkpoint ids are time-ordered (uuid6) and are the ordering key:
+    // checkpointCreatedAt has only millisecond granularity, so same-ms
+    // checkpoints would tie and resume could reload a pre-interrupt
+    // checkpoint and re-interrupt instead of completing.
+    const row = await WorkflowCheckpointModel.findOne(filter)
+      .sort({ checkpointId: -1 }).lean();
+    return row ? this.toStored(row as WorkflowCheckpointDoc) : null;
+  }
+  async put(record: StoredCheckpoint) {
+    await WorkflowCheckpointModel.updateOne(
+      {
+        threadId: record.threadId, checkpointNs: record.checkpointNs,
+        checkpointId: record.checkpointId,
+      },
+      {
+        $set: {
+          parentCheckpointId: record.parentCheckpointId,
+          checkpointType: record.checkpointType, checkpointData: record.checkpointData,
+          metadataType: record.metadataType, metadataData: record.metadataData,
+          checkpointCreatedAt: record.createdAt,
+        },
+      },
+      { upsert: true },
+    );
+  }
+  async list(threadId: string, checkpointNs: string, limit: number, beforeCheckpointId?: string) {
+    const filter: Record<string, unknown> = { threadId, checkpointNs };
+    if (beforeCheckpointId) {
+      filter.checkpointId = { $lt: beforeCheckpointId };
+    }
+    const rows = await WorkflowCheckpointModel.find(filter)
+      .sort({ checkpointId: -1 }).limit(limit).lean();
+    return rows.map((r) => this.toStored(r as WorkflowCheckpointDoc));
+  }
+  async putWrites(writes: StoredCheckpointWrite[]) {
+    for (const write of writes) {
+      await WorkflowCheckpointWriteModel.updateOne(
+        {
+          threadId: write.threadId, checkpointNs: write.checkpointNs,
+          checkpointId: write.checkpointId, taskId: write.taskId, idx: write.idx,
+        },
+        { $set: { channel: write.channel, valueType: write.valueType, valueData: write.valueData } },
+        { upsert: true },
+      );
+    }
+  }
+  async getWrites(threadId: string, checkpointNs: string, checkpointId: string) {
+    const rows = await WorkflowCheckpointWriteModel.find({
+      threadId, checkpointNs, checkpointId,
+    }).sort({ taskId: 1, idx: 1 }).lean();
+    return rows.map((r) => this.toStoredWrite(r as WorkflowCheckpointWriteDoc));
+  }
+  async deleteThread(threadId: string) {
+    await Promise.all([
+      WorkflowCheckpointModel.deleteMany({ threadId }),
+      WorkflowCheckpointWriteModel.deleteMany({ threadId }),
+    ]);
+  }
+  private toStored(row: WorkflowCheckpointDoc): StoredCheckpoint {
+    return {
+      threadId: row.threadId, checkpointNs: row.checkpointNs,
+      checkpointId: row.checkpointId, parentCheckpointId: row.parentCheckpointId,
+      checkpointType: row.checkpointType, checkpointData: row.checkpointData,
+      metadataType: row.metadataType, metadataData: row.metadataData,
+      createdAt: row.checkpointCreatedAt,
+    };
+  }
+  private toStoredWrite(row: WorkflowCheckpointWriteDoc): StoredCheckpointWrite {
+    return {
+      threadId: row.threadId, checkpointNs: row.checkpointNs,
+      checkpointId: row.checkpointId, taskId: row.taskId, idx: row.idx,
+      channel: row.channel, valueType: row.valueType, valueData: row.valueData,
+    };
+  }
+}

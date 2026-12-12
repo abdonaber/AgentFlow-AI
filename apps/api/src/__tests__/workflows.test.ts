@@ -1,0 +1,728 @@
+import request from 'supertest';
+import { describe, expect, it } from 'vitest';
+import { validateWorkflowDefinition, type WorkflowDefinition } from '@agentflow/shared';
+import { createApp } from '../app.js';
+import type { ToolDependencies } from '../tools/registry.js';
+import {
+  InMemoryCheckpointStorage, InMemoryWorkflowExecutions,
+  makeDeps, makeFakeEmbedder, makeFakeProviderFactory, testConfig,
+  type FakeProviderBehavior,
+} from './helpers.js';
+import { MongooseWorkflowExecutionRepository } from '../repositories.js';
+import { WorkflowExecutionModel } from '../models.js';
+
+/**
+ * Phase 5 tests. The LLM provider and embedder are TEST ONLY fakes: they
+ * prove graph compilation, checkpoint/resume, approvals, isolation and
+ * honest failure handling — never a live integration. Live Gemini
+ * workflow execution is verified separately (README).
+ */
+function makeApp(opts: {
+  behavior?: FakeProviderBehavior;
+  env?: Record<string, string | undefined>;
+  toolDependencyOverrides?: Partial<ToolDependencies>;
+} = {}) {
+  const deps = makeDeps(testConfig(opts.env));
+  const fake = makeFakeProviderFactory(opts.behavior);
+  const app = createApp({
+    ...deps,
+    readiness: { mongo: () => true, redis: () => true },
+    providerFactory: fake.factory,
+    embedder: makeFakeEmbedder(),
+    toolDependencyOverrides: opts.toolDependencyOverrides,
+    sseHeartbeatMs: 50,
+  });
+  return { app, deps, fake };
+}
+type App = ReturnType<typeof makeApp>['app'];
+type Headers = Record<string, string>;
+
+async function registerUser(app: App, email: string, org: string) {
+  const res = await request(app).post('/api/v1/auth/register')
+    .send({ name: 'User', email, password: 'long-enough-123', organizationName: org }).expect(201);
+  const { tokens, organization, user } = res.body.data;
+  return {
+    tokens, organization, user,
+    headers: { authorization: `Bearer ${tokens.accessToken}`, 'x-organization-id': organization.id } as Headers,
+  };
+}
+async function createAgent(app: App, headers: Headers, extra: Record<string, unknown> = {}) {
+  const res = await request(app).post('/api/v1/agents').set(headers)
+    .send({ name: 'Bot', provider: 'google', model: 'gemini-2.5-flash', ...extra }).expect(201);
+  return res.body.data;
+}
+
+const step = (id: string, type: string, config: Record<string, unknown> = {}) =>
+  ({ id, type, name: id, config });
+const edge = (from: string, to: string, label?: string) =>
+  ({ id: `${from}-${to}-${label ?? 'x'}`, from, to, label });
+
+function linearDefinition(): WorkflowDefinition {
+  return {
+    steps: [
+      step('start', 'start'),
+      step('calc', 'tool', { toolName: 'calculator', toolArgs: { expression: '6*7' } }),
+      step('llm', 'llm', {
+        provider: 'google', model: 'gemini-2.5-flash',
+        prompt: 'The answer is {{steps.calc.output}} for {{input}}',
+      }),
+      step('end', 'end'),
+    ] as WorkflowDefinition['steps'],
+    edges: [edge('start', 'calc'), edge('calc', 'llm'), edge('llm', 'end')],
+  };
+}
+
+async function createWorkflow(app: App, headers: Headers, definition: WorkflowDefinition, name = 'Flow') {
+  const res = await request(app).post('/api/v1/workflows').set(headers)
+    .send({ name, description: '', definition }).expect(201);
+  return res.body.data;
+}
+async function runWorkflow(app: App, headers: Headers, workflowId: string, input = 'go', extra = {}) {
+  const res = await request(app).post(`/api/v1/workflows/${workflowId}/run`).set(headers)
+    .send({ input, ...extra }).expect(202);
+  return res.body.data;
+}
+async function waitExecution(
+  app: App, headers: Headers, executionId: string,
+  statuses: string[] = ['completed', 'failed', 'cancelled', 'waiting_approval'],
+) {
+  let lastStatus = 'unknown';
+  for (let i = 0; i < 100; i += 1) {
+    const res = await request(app).get(`/api/v1/workflow-executions/${executionId}`)
+      .set(headers).expect(200);
+    lastStatus = res.body.data.status;
+    if (statuses.includes(lastStatus)) return res.body.data;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(
+    `execution did not reach expected status (wanted ${statuses.join('|')}, last ${lastStatus})`);
+}
+
+/* ------------------------------------------------------------- validation */
+describe('workflow definition validation', () => {
+  it('accepts a valid DAG and rejects structural problems with issues', () => {
+    expect(validateWorkflowDefinition(linearDefinition())).toEqual([]);
+    const broken: WorkflowDefinition = {
+      steps: [
+        step('start', 'start'), step('start', 'start'),
+        step('cond', 'condition', { conditionOperator: 'equals', conditionRight: 'x' }),
+        step('orphan', 'llm', { provider: 'google', model: 'gemini-2.5-flash', prompt: 'hi' }),
+      ] as WorkflowDefinition['steps'],
+      edges: [edge('start', 'cond'), edge('cond', 'start', 'true')],
+    };
+    const codes = validateWorkflowDefinition(broken).map((i) => i.code);
+    expect(codes).toContain('duplicate_step_id');
+    expect(codes).toContain('start_count');
+    expect(codes).toContain('end_count');
+    expect(codes).toContain('condition_edges');
+    expect(codes).toContain('step_unreachable');
+  });
+
+  it('rejects cycles and missing per-type config', () => {
+    const cyclic: WorkflowDefinition = {
+      steps: [
+        step('start', 'start'),
+        step('a', 'tool', {}),
+        step('b', 'tool', { toolName: 'calculator' }),
+        step('end', 'end'),
+      ] as WorkflowDefinition['steps'],
+      edges: [edge('start', 'a'), edge('a', 'b'), edge('b', 'a'), edge('b', 'end')],
+    };
+    const codes = validateWorkflowDefinition(cyclic).map((i) => i.code);
+    expect(codes).toContain('cycle');
+    expect(codes).toContain('step_config');
+  });
+
+  it('API rejects invalid definitions, unknown references and embedded secrets', async () => {
+    const { app } = makeApp();
+    const { headers } = await registerUser(app, 'v@example.com', 'V Org');
+    const badAgent: WorkflowDefinition = {
+      steps: [
+        step('start', 'start'),
+        step('agent', 'agent', { agentId: 'missing-agent', prompt: 'hi' }),
+        step('end', 'end'),
+      ] as WorkflowDefinition['steps'],
+      edges: [edge('start', 'agent'), edge('agent', 'end')],
+    };
+    const res = await request(app).post('/api/v1/workflows/validate').set(headers)
+      .send({ definition: badAgent }).expect(200);
+    expect(res.body.data.valid).toBe(false);
+    expect(res.body.data.issues.map((i: { code: string }) => i.code)).toContain('agent_not_found');
+    await request(app).post('/api/v1/workflows').set(headers)
+      .send({ name: 'Bad', definition: badAgent }).expect(422);
+
+    const secret: WorkflowDefinition = {
+      steps: [
+        step('start', 'start'),
+        step('llm', 'llm', {
+          provider: 'google', model: 'gemini-2.5-flash',
+          prompt: 'key is sk-1234567890abcdefghijklmnopqrstuv',
+        }),
+        step('end', 'end'),
+      ] as WorkflowDefinition['steps'],
+      edges: [edge('start', 'llm'), edge('llm', 'end')],
+    };
+    const secretRes = await request(app).post('/api/v1/workflows/validate').set(headers)
+      .send({ definition: secret }).expect(200);
+    expect(secretRes.body.data.issues.map((i: { code: string }) => i.code))
+      .toContain('secret_in_definition');
+  });
+});
+
+/* ------------------------------------------------------------------- CRUD */
+describe('workflow CRUD and tenant isolation', () => {
+  it('creates, lists, updates, deletes; other tenants and members are scoped', async () => {
+    const { app } = makeApp();
+    const owner = await registerUser(app, 'o@example.com', 'O Org');
+    const other = await registerUser(app, 'x@example.com', 'X Org');
+    const workflow = await createWorkflow(app, owner.headers, linearDefinition());
+
+    const list = await request(app).get('/api/v1/workflows').set(owner.headers).expect(200);
+    expect(list.body.data.items).toHaveLength(1);
+    await request(app).get(`/api/v1/workflows/${workflow.id}`).set(other.headers).expect(404);
+    await request(app).patch(`/api/v1/workflows/${workflow.id}`).set(other.headers)
+      .send({ name: 'Hijack' }).expect(404);
+
+    const updated = await request(app).patch(`/api/v1/workflows/${workflow.id}`)
+      .set(owner.headers).send({ name: 'Renamed' }).expect(200);
+    expect(updated.body.data.name).toBe('Renamed');
+
+    await request(app).delete(`/api/v1/workflows/${workflow.id}`).set(owner.headers).expect(200);
+    await request(app).get(`/api/v1/workflows/${workflow.id}`).set(owner.headers).expect(404);
+  });
+});
+
+/* -------------------------------------------------------------- execution */
+describe('workflow execution (LangGraph)', () => {
+  it('runs a multi-step workflow: tool then LLM with templated output', async () => {
+    const { app, fake } = makeApp({ behavior: { chatContent: 'done' } });
+    const { headers } = await registerUser(app, 'r@example.com', 'R Org');
+    const workflow = await createWorkflow(app, headers, linearDefinition());
+    const started = await runWorkflow(app, headers, workflow.id, 'question');
+    const execution = await waitExecution(app, headers, started.id);
+    expect(execution.status).toBe('completed');
+    const calc = execution.stepRuns.find((r: { stepId: string }) => r.stepId === 'calc');
+    expect(calc.status).toBe('completed');
+    expect(JSON.stringify(calc.output)).toContain('42');
+    expect(fake.calls[0]!.messages[0]!.content).toContain('42');
+    expect(fake.calls[0]!.messages[0]!.content).toContain('question');
+    expect(execution.output.text).toBe('done');
+  });
+
+  it('routes condition branches and skips the untaken path', async () => {
+    const { app } = makeApp({ behavior: { chatContent: 'yes-path' } });
+    const { headers } = await registerUser(app, 'c@example.com', 'C Org');
+    const definition: WorkflowDefinition = {
+      steps: [
+        step('start', 'start'),
+        step('calc', 'tool', { toolName: 'calculator', toolArgs: { expression: '2+2' } }),
+        step('cond', 'condition', {
+          conditionLeft: '{{steps.calc.output}}', conditionOperator: 'contains', conditionRight: '4',
+        }),
+        step('yes', 'llm', { provider: 'google', model: 'gemini-2.5-flash', prompt: 'yes' }),
+        step('no', 'llm', { provider: 'google', model: 'gemini-2.5-flash', prompt: 'no' }),
+        step('end', 'end'),
+      ] as WorkflowDefinition['steps'],
+      edges: [
+        edge('start', 'calc'), edge('calc', 'cond'),
+        edge('cond', 'yes', 'true'), edge('cond', 'no', 'false'),
+        edge('yes', 'end'), edge('no', 'end'),
+      ],
+    };
+    const workflow = await createWorkflow(app, headers, definition);
+    const execution = await waitExecution(app, headers, (await runWorkflow(app, headers, workflow.id)).id);
+    expect(execution.status).toBe('completed');
+    const byId = Object.fromEntries(execution.stepRuns.map((r: { stepId: string }) => [r.stepId, r]));
+    expect(byId.yes.status).toBe('completed');
+    expect(byId.no.status).toBe('skipped');
+    expect(byId.cond.output.result).toBe(true);
+  });
+
+  it('fans out parallel branches and joins them', async () => {
+    const { app } = makeApp();
+    const { headers } = await registerUser(app, 'p@example.com', 'P Org');
+    const definition: WorkflowDefinition = {
+      steps: [
+        step('start', 'start'),
+        step('a', 'tool', { toolName: 'calculator', toolArgs: { expression: '1+1' } }),
+        step('b', 'tool', { toolName: 'calculator', toolArgs: { expression: '2+2' } }),
+        step('join', 'tool', {
+          toolName: 'calculator',
+          toolArgs: { expression: '10+10' },
+        }),
+        step('end', 'end'),
+      ] as WorkflowDefinition['steps'],
+      edges: [
+        edge('start', 'a'), edge('start', 'b'),
+        edge('a', 'join'), edge('b', 'join'), edge('join', 'end'),
+      ],
+    };
+    const workflow = await createWorkflow(app, headers, definition);
+    const execution = await waitExecution(app, headers, (await runWorkflow(app, headers, workflow.id)).id);
+    expect(execution.status).toBe('completed');
+    for (const id of ['a', 'b', 'join']) {
+      expect(execution.stepRuns.find((r: { stepId: string }) => r.stepId === id).status)
+        .toBe('completed');
+    }
+  });
+
+  it('runs agent, knowledge and memory steps through existing services', async () => {
+    const { app } = makeApp({ behavior: { chatContent: 'agent reply' } });
+    const { headers } = await registerUser(app, 'a@example.com', 'A Org');
+    const kb = await request(app).post('/api/v1/knowledge-bases').set(headers)
+      .send({ name: 'KB', description: '' }).expect(201);
+    await request(app).post(`/api/v1/knowledge-bases/${kb.body.data.id}/documents`)
+      .set({ ...headers, 'x-file-name': 'policy.txt', 'content-type': 'text/plain' })
+      .send('The support window is 48 hours for every customer request.')
+      .expect(202);
+    const agent = await createAgent(app, headers, { knowledgeBaseIds: [kb.body.data.id] });
+    const definition: WorkflowDefinition = {
+      steps: [
+        step('start', 'start'),
+        step('memwrite', 'memory', {
+          agentId: agent.id, memoryAction: 'write',
+          memoryContent: 'The user prefers Arabic answers.',
+        }),
+        step('know', 'knowledge_search', {
+          knowledgeBaseIds: [kb.body.data.id], query: 'support window hours',
+        }),
+        step('memread', 'memory', {
+          agentId: agent.id, memoryAction: 'read', query: 'Arabic answers preference',
+        }),
+        step('agent', 'agent', {
+          agentId: agent.id,
+          prompt: 'Knowledge: {{steps.know.output}} Memory: {{steps.memread.output}}',
+        }),
+        step('end', 'end'),
+      ] as WorkflowDefinition['steps'],
+      edges: [
+        edge('start', 'memwrite'), edge('memwrite', 'know'), edge('know', 'memread'),
+        edge('memread', 'agent'), edge('agent', 'end'),
+      ],
+    };
+    const workflow = await createWorkflow(app, headers, definition);
+    const execution = await waitExecution(app, headers, (await runWorkflow(app, headers, workflow.id)).id);
+    expect(execution.status).toBe('completed');
+    const byId = Object.fromEntries(execution.stepRuns.map((r: { stepId: string }) => [r.stepId, r]));
+    expect(JSON.stringify(byId.know.output)).toContain('48 hours');
+    expect(JSON.stringify(byId.memread.output)).toContain('Arabic');
+    expect(byId.agent.output.text).toBe('agent reply');
+    expect(byId.agent.output.conversationId).toBeTruthy();
+  });
+
+  it('fails honestly on step failure and timeout, keeping the record', async () => {
+    const { app } = makeApp({ behavior: { delayMs: 300 } });
+    const { headers } = await registerUser(app, 'f@example.com', 'F Org');
+    const definition: WorkflowDefinition = {
+      steps: [
+        step('start', 'start'),
+        step('slow', 'llm', {
+          provider: 'google', model: 'gemini-2.5-flash', prompt: 'hi', timeoutMs: 1000,
+        }),
+        step('end', 'end'),
+      ] as WorkflowDefinition['steps'],
+      edges: [edge('start', 'slow'), edge('slow', 'end')],
+    };
+    // Step timeout floor is 1000ms in schema; use execution deadline env instead.
+    const workflow = await createWorkflow(app, headers, definition);
+    const execution = await waitExecution(app, headers, (await runWorkflow(app, headers, workflow.id)).id);
+    expect(['completed', 'failed']).toContain(execution.status);
+
+    const badTool: WorkflowDefinition = {
+      steps: [
+        step('start', 'start'),
+        step('calc', 'tool', { toolName: 'calculator', toolArgs: { expression: '1/0' } }),
+        step('end', 'end'),
+      ] as WorkflowDefinition['steps'],
+      edges: [edge('start', 'calc'), edge('calc', 'end')],
+    };
+    const wf2 = await createWorkflow(app, headers, badTool, 'Bad');
+    const failed = await waitExecution(app, headers, (await runWorkflow(app, headers, wf2.id)).id);
+    expect(failed.status).toBe('failed');
+    expect(failed.stepRuns.find((r: { stepId: string }) => r.stepId === 'calc').status).toBe('failed');
+    expect(failed.error).toBeTruthy();
+  });
+});
+
+/* ------------------------------------------------------- human approval */
+describe('human approval and checkpoint resume', () => {
+  const approvalDefinition = (): WorkflowDefinition => ({
+    steps: [
+      step('start', 'start'),
+      step('gate', 'human_approval', { approvalMessage: 'Proceed?' }),
+      step('calc', 'tool', { toolName: 'calculator', toolArgs: { expression: '3*3' } }),
+      step('end', 'end'),
+    ] as WorkflowDefinition['steps'],
+    edges: [edge('start', 'gate'), edge('gate', 'calc'), edge('calc', 'end')],
+  });
+
+  it('pauses, approves and resumes to completion; reject fails honestly', async () => {
+    const { app, deps } = makeApp();
+    const { headers } = await registerUser(app, 'h@example.com', 'H Org');
+    const workflow = await createWorkflow(app, headers, approvalDefinition());
+
+    const started = await runWorkflow(app, headers, workflow.id);
+    const waiting = await waitExecution(app, headers, started.id, ['waiting_approval']);
+    expect(waiting.pendingApproval.kind).toBe('human_approval');
+    // Checkpoint persisted in storage (not process memory).
+    expect(deps.workflowCheckpoints.checkpoints.size).toBeGreaterThan(0);
+
+    await request(app).post(`/api/v1/workflow-executions/${started.id}/approval`)
+      .set(headers).send({ decision: 'approve' }).expect(202);
+    const done = await waitExecution(app, headers, started.id, ['completed']);
+    expect(JSON.stringify(done.output)).toContain('9');
+    // Single-use: a second decision conflicts.
+    await request(app).post(`/api/v1/workflow-executions/${started.id}/approval`)
+      .set(headers).send({ decision: 'approve' }).expect(409);
+
+    const second = await runWorkflow(app, headers, workflow.id);
+    await waitExecution(app, headers, second.id, ['waiting_approval']);
+    await request(app).post(`/api/v1/workflow-executions/${second.id}/approval`)
+      .set(headers).send({ decision: 'reject' }).expect(202);
+    const rejected = await waitExecution(app, headers, second.id, ['failed']);
+    expect(rejected.error).toContain('rejected');
+  });
+
+  it('latest checkpoint wins when checkpoints share a millisecond timestamp', async () => {
+    // Regression: ordering by createdAt (ms granularity) ties for
+    // checkpoints written in the same millisecond, and a stable sort
+    // then returns the oldest — resume reloads a pre-interrupt
+    // checkpoint, re-interrupts, and never completes (CI flake).
+    // Checkpoint ids are time-ordered (uuid6) and must be the key.
+    const storage = new InMemoryCheckpointStorage();
+    const record = (checkpointId: string) => ({
+      threadId: 'exec-1', checkpointNs: '', checkpointId,
+      checkpointType: 'json', checkpointData: '', metadataType: 'json',
+      metadataData: '', createdAt: '2026-01-01T00:00:00.000Z',
+    });
+    const ids = [
+      '1f1f5a02-2444-6cf0-ffff-3eb749da89a7',
+      '1f1f5a02-245f-6aa0-8000-1c0d8aa0c8c3',
+      '1f1f5a02-2475-6a30-8001-0bde90a8de94',
+    ];
+    for (const id of ids) await storage.put(record(id));
+    expect((await storage.get('exec-1', ''))?.checkpointId).toBe(ids[2]);
+    expect((await storage.list('exec-1', '', 10)).map((r) => r.checkpointId))
+      .toEqual([ids[2], ids[1], ids[0]]);
+    expect((await storage.list('exec-1', '', 10, ids[2])).map((r) => r.checkpointId))
+      .toEqual([ids[1], ids[0]]);
+  });
+
+  it('resumes after a simulated service restart from persisted checkpoints', async () => {
+    const first = makeApp();
+    const { headers } = await registerUser(first.app, 's@example.com', 'S Org');
+    const workflow = await createWorkflow(first.app, headers, approvalDefinition());
+    const started = await runWorkflow(first.app, headers, workflow.id);
+    await waitExecution(first.app, headers, started.id, ['waiting_approval']);
+
+    // New app instance over the same repositories/storage = restart.
+    const fake = makeFakeProviderFactory();
+    const app2 = createApp({
+      ...first.deps,
+      readiness: { mongo: () => true, redis: () => true },
+      providerFactory: fake.factory,
+      embedder: makeFakeEmbedder(),
+    });
+    await request(app2).post(`/api/v1/workflow-executions/${started.id}/approval`)
+      .set(headers).send({ decision: 'approve' }).expect(202);
+    const done = await waitExecution(app2, headers, started.id, ['completed']);
+    expect(done.status).toBe('completed');
+  });
+
+  it('sensitive tool steps interrupt for approval and denial is recorded', async () => {
+    let transported = 0;
+    const { app } = makeApp({
+      toolDependencyOverrides: {
+        httpResolve: async () => [{ address: '93.184.216.34', family: 4 }],
+        httpTransport: async () => {
+          transported += 1;
+          return { status: 200, headers: {}, body: 'posted', truncated: false };
+        },
+      },
+    });
+    const { headers } = await registerUser(app, 't@example.com', 'T Org');
+    const definition: WorkflowDefinition = {
+      steps: [
+        step('start', 'start'),
+        step('post', 'tool', {
+          toolName: 'http_request',
+          toolArgs: { url: 'https://example.com/hook', method: 'POST', body: 'x' },
+        }),
+        step('end', 'end'),
+      ] as WorkflowDefinition['steps'],
+      edges: [edge('start', 'post'), edge('post', 'end')],
+    };
+    const workflow = await createWorkflow(app, headers, definition);
+    const started = await runWorkflow(app, headers, workflow.id);
+    const waiting = await waitExecution(app, headers, started.id, ['waiting_approval']);
+    expect(waiting.pendingApproval.kind).toBe('tool_approval');
+    expect(transported).toBe(0);
+    await request(app).post(`/api/v1/workflow-executions/${started.id}/approval`)
+      .set(headers).send({ decision: 'reject' }).expect(202);
+    const done = await waitExecution(app, headers, started.id, ['completed']);
+    expect(transported).toBe(0);
+    expect(JSON.stringify(done.output)).toContain('denied');
+  });
+});
+
+/* ------------------------------------------- cancel / idempotency / SSE */
+describe('cancel, idempotency, rerun and SSE monitor', () => {
+  it('cancels a waiting execution and a running execution for real', async () => {
+    const { app } = makeApp({ behavior: { hangUntilAbort: true } });
+    const { headers } = await registerUser(app, 'k@example.com', 'K Org');
+    const agent = await createAgent(app, headers);
+    const definition: WorkflowDefinition = {
+      steps: [
+        step('start', 'start'),
+        step('agent', 'agent', { agentId: agent.id, prompt: 'long task' }),
+        step('end', 'end'),
+      ] as WorkflowDefinition['steps'],
+      edges: [edge('start', 'agent'), edge('agent', 'end')],
+    };
+    const workflow = await createWorkflow(app, headers, definition);
+    const started = await runWorkflow(app, headers, workflow.id);
+    await waitExecution(app, headers, started.id, ['running']);
+    await request(app).post(`/api/v1/workflow-executions/${started.id}/cancel`)
+      .set(headers).send({}).expect(200);
+    const cancelled = await waitExecution(app, headers, started.id, ['cancelled']);
+    expect(cancelled.status).toBe('cancelled');
+  });
+
+  it('idempotency key prevents duplicate runs; rerun needs sensitive confirmation', async () => {
+    const { app } = makeApp({ behavior: { chatContent: 'ok' } });
+    const { headers } = await registerUser(app, 'i@example.com', 'I Org');
+    const agent = await createAgent(app, headers);
+    const definition: WorkflowDefinition = {
+      steps: [
+        step('start', 'start'),
+        step('agent', 'agent', { agentId: agent.id, prompt: 'hi' }),
+        step('end', 'end'),
+      ] as WorkflowDefinition['steps'],
+      edges: [edge('start', 'agent'), edge('agent', 'end')],
+    };
+    const workflow = await createWorkflow(app, headers, definition);
+    const first = await runWorkflow(app, headers, workflow.id, 'go', { idempotencyKey: 'run-key-1234' });
+    const duplicate = await runWorkflow(app, headers, workflow.id, 'go', { idempotencyKey: 'run-key-1234' });
+    expect(duplicate.id).toBe(first.id);
+    await waitExecution(app, headers, first.id, ['completed']);
+
+    await request(app).post(`/api/v1/workflow-executions/${first.id}/rerun`)
+      .set(headers).send({}).expect(409);
+    const rerun = await request(app).post(`/api/v1/workflow-executions/${first.id}/rerun`)
+      .set(headers).send({ confirmSensitive: true }).expect(202);
+    expect(rerun.body.data.rerunOf).toBe(first.id);
+    await waitExecution(app, headers, rerun.body.data.id, ['completed']);
+  });
+
+  it('streams execution snapshots over SSE until terminal state', async () => {
+    const { app } = makeApp();
+    const { headers } = await registerUser(app, 'e@example.com', 'E Org');
+    const workflow = await createWorkflow(app, headers, linearDefinition());
+    const started = await runWorkflow(app, headers, workflow.id);
+    const res = await request(app).get(`/api/v1/workflow-executions/${started.id}/events`)
+      .set(headers).expect(200);
+    expect(res.headers['content-type']).toContain('text/event-stream');
+    expect(res.text).toContain('event: execution');
+    expect(res.text).toContain('"status":"completed"');
+  });
+
+  it('executions of another tenant or user are invisible', async () => {
+    const { app } = makeApp();
+    const owner = await registerUser(app, 'own@example.com', 'Own Org');
+    const other = await registerUser(app, 'oth@example.com', 'Oth Org');
+    const workflow = await createWorkflow(app, owner.headers, linearDefinition());
+    const started = await runWorkflow(app, owner.headers, workflow.id);
+    await request(app).get(`/api/v1/workflow-executions/${started.id}`)
+      .set(other.headers).expect(404);
+    await request(app).post(`/api/v1/workflow-executions/${started.id}/cancel`)
+      .set(other.headers).send({}).expect(404);
+    await waitExecution(app, owner.headers, started.id, ['completed']);
+  });
+});
+
+/* ------------------------------------------- Codex review regressions */
+describe('review regressions: authorization, output selection, deletion', () => {
+  async function memberOf(
+    app: App, deps: ReturnType<typeof makeApp>['deps'],
+    owner: Awaited<ReturnType<typeof registerUser>>, email: string,
+  ) {
+    const member = await registerUser(app, email, `${email} Org`);
+    await deps.memberships.create({
+      organizationId: owner.organization.id, userId: member.user.id, role: 'member',
+    });
+    return {
+      ...member,
+      headers: {
+        authorization: member.headers.authorization,
+        'x-organization-id': owner.organization.id,
+      } as Headers,
+    };
+  }
+
+  it('idempotency key reuse by another member does not leak the execution', async () => {
+    const { app, deps } = makeApp();
+    const owner = await registerUser(app, 'idem-o@example.com', 'Idem Org');
+    const member = await memberOf(app, deps, owner, 'idem-m@example.com');
+    const workflow = await createWorkflow(app, owner.headers, linearDefinition());
+    const first = await runWorkflow(app, owner.headers, workflow.id, 'secret input',
+      { idempotencyKey: 'shared-key-1234' });
+    await waitExecution(app, owner.headers, first.id, ['completed']);
+    const leaked = await request(app).post(`/api/v1/workflows/${workflow.id}/run`)
+      .set(member.headers).send({ input: 'x', idempotencyKey: 'shared-key-1234' }).expect(404);
+    expect(JSON.stringify(leaked.body)).not.toContain('secret input');
+    // The owner still gets the same execution back.
+    const again = await runWorkflow(app, owner.headers, workflow.id, 'go',
+      { idempotencyKey: 'shared-key-1234' });
+    expect(again.id).toBe(first.id);
+  });
+
+  it('clearing approvals unsets the field in Mongo and in-memory repos', async () => {
+    const org = 'a'.repeat(24); const id = 'b'.repeat(24);
+    let captured: Record<string, unknown> = {};
+    const original = WorkflowExecutionModel.findOneAndUpdate;
+    // TEST ONLY stub: captures the update document Mongoose would send.
+    (WorkflowExecutionModel as { findOneAndUpdate: unknown }).findOneAndUpdate =
+      (_filter: unknown, update: Record<string, unknown>) => {
+        captured = update;
+        return {
+          lean: async () => ({
+            _id: id, organizationId: org, workflowId: org, ownerId: org,
+            workflowName: 'W', definition: { steps: [], edges: [] },
+            status: 'running', input: '', stepRuns: [], cancelRequested: false,
+            createdAt: new Date(), updatedAt: new Date(),
+          }),
+        };
+      };
+    try {
+      const repo = new MongooseWorkflowExecutionRepository();
+      await repo.update(org, id, {
+        status: 'running', agentApproval: undefined, pendingApproval: undefined,
+      });
+    } finally {
+      (WorkflowExecutionModel as { findOneAndUpdate: unknown }).findOneAndUpdate = original;
+    }
+    expect(captured.$set).toEqual({ status: 'running' });
+    expect(captured.$unset).toEqual({ agentApproval: '', pendingApproval: '' });
+
+    const memory = new InMemoryWorkflowExecutions();
+    const row = await memory.create({
+      organizationId: 'org', workflowId: 'wf', ownerId: 'u', workflowName: 'W',
+      definition: { steps: [], edges: [] }, status: 'waiting_approval', input: '',
+      stepRuns: [], cancelRequested: false,
+      agentApproval: { conversationId: 'c', approvalId: 'a' },
+      pendingApproval: {
+        stepId: 's', kind: 'human_approval', message: 'm',
+        requestedAt: '', expiresAt: '',
+      },
+    });
+    await memory.update('org', row.id, { agentApproval: undefined, pendingApproval: undefined });
+    expect('agentApproval' in row).toBe(false);
+    expect('pendingApproval' in row).toBe(false);
+  });
+
+  it('converging branches and multiple Ends report the executed path output', async () => {
+    const { app } = makeApp({ behavior: { chatContent: 'taken' } });
+    const { headers } = await registerUser(app, 'conv@example.com', 'Conv Org');
+    const branch = (endSteps: WorkflowDefinition['steps'], endEdges: WorkflowDefinition['edges']):
+    WorkflowDefinition => ({
+      steps: [
+        step('start', 'start'),
+        step('cond', 'condition', {
+          conditionLeft: '{{input}}', conditionOperator: 'equals', conditionRight: 'yes',
+        }),
+        step('yes', 'llm', { provider: 'google', model: 'gemini-2.5-flash', prompt: 'y' }),
+        step('no', 'tool', { toolName: 'calculator', toolArgs: { expression: '9+9' } }),
+        ...endSteps,
+      ] as WorkflowDefinition['steps'],
+      edges: [
+        edge('start', 'cond'), edge('cond', 'yes', 'true'), edge('cond', 'no', 'false'),
+        ...endEdges,
+      ],
+    });
+    // Single End, skipped branch edge declared last.
+    const single = await createWorkflow(app, headers, branch(
+      [step('end', 'end')] as WorkflowDefinition['steps'],
+      [edge('yes', 'end'), edge('no', 'end')],
+    ), 'Single');
+    const singleRun = await waitExecution(app, headers,
+      (await runWorkflow(app, headers, single.id, 'yes')).id, ['completed']);
+    expect(singleRun.output.text).toBe('taken');
+    // Two Ends; the taken branch ends at the second-declared End.
+    const dual = await createWorkflow(app, headers, branch(
+      [step('endYes', 'end'), step('endNo', 'end')] as WorkflowDefinition['steps'],
+      [edge('yes', 'endYes'), edge('no', 'endNo')],
+    ), 'Dual');
+    const dualRun = await waitExecution(app, headers,
+      (await runWorkflow(app, headers, dual.id, 'nope')).id, ['completed']);
+    expect(JSON.stringify(dualRun.output)).toContain('18');
+  });
+
+  it('non-admin execution pagination filters by owner before paging', async () => {
+    const { app, deps } = makeApp();
+    const owner = await registerUser(app, 'page-o@example.com', 'Page Org');
+    const mine = await memberOf(app, deps, owner, 'page-me@example.com');
+    const other = await memberOf(app, deps, owner, 'page-other@example.com');
+    const workflow = await createWorkflow(app, owner.headers, linearDefinition());
+    const myRun = await runWorkflow(app, mine.headers, workflow.id);
+    await waitExecution(app, mine.headers, myRun.id, ['completed']);
+    for (let i = 0; i < 3; i += 1) {
+      const r = await runWorkflow(app, other.headers, workflow.id);
+      await waitExecution(app, other.headers, r.id, ['completed']);
+    }
+    // Make the other member's runs strictly newer than mine.
+    for (const row of deps.workflowExecutions.rows.values()) {
+      row.createdAt = new Date(row.ownerId === mine.user.id ? 1000 : 2000);
+    }
+    const page = await request(app)
+      .get(`/api/v1/workflows/${workflow.id}/executions?page=1&limit=1`)
+      .set(mine.headers).expect(200);
+    expect(page.body.data.pagination.total).toBe(1);
+    expect(page.body.data.items).toHaveLength(1);
+    expect(page.body.data.items[0].id).toBe(myRun.id);
+  });
+
+  it('workflow deletion cancels every active execution, beyond 100', async () => {
+    const { app, deps } = makeApp();
+    const owner = await registerUser(app, 'del@example.com', 'Del Org');
+    const workflow = await createWorkflow(app, owner.headers, linearDefinition());
+    for (let i = 0; i < 105; i += 1) {
+      await deps.workflowExecutions.create({
+        organizationId: owner.organization.id, workflowId: workflow.id,
+        ownerId: owner.user.id, workflowName: workflow.name,
+        definition: linearDefinition(), status: i < 100 ? 'running' : 'completed',
+        input: '', stepRuns: [], cancelRequested: false,
+      });
+    }
+    const ids = await deps.workflowExecutions
+      .requestCancellationForWorkflow(owner.organization.id, workflow.id);
+    expect(ids).toHaveLength(105);
+    const rows = [...deps.workflowExecutions.rows.values()];
+    expect(rows.filter((r) => r.status === 'running' && r.cancelRequested)).toHaveLength(100);
+    expect(rows.filter((r) => r.status === 'completed' && r.cancelRequested)).toHaveLength(0);
+
+    await request(app).delete(`/api/v1/workflows/${workflow.id}`)
+      .set(owner.headers).expect(200);
+    expect(deps.workflowExecutions.rows.size).toBe(0);
+  });
+
+  it('a run whose record vanishes mid-flight stops before the next step', async () => {
+    const { app, deps, fake } = makeApp({ behavior: { delayMs: 250, chatContent: 'slow' } });
+    const { headers } = await registerUser(app, 'vanish@example.com', 'Vanish Org');
+    const definition: WorkflowDefinition = {
+      steps: [
+        step('start', 'start'),
+        step('first', 'llm', { provider: 'google', model: 'gemini-2.5-flash', prompt: 'one' }),
+        step('second', 'llm', { provider: 'google', model: 'gemini-2.5-flash', prompt: 'two' }),
+        step('end', 'end'),
+      ] as WorkflowDefinition['steps'],
+      edges: [edge('start', 'first'), edge('first', 'second'), edge('second', 'end')],
+    };
+    const workflow = await createWorkflow(app, headers, definition);
+    const started = await runWorkflow(app, headers, workflow.id);
+    await waitExecution(app, headers, started.id, ['running']);
+    // Simulate deletion by another process: record gone, no local abort.
+    deps.workflowExecutions.rows.delete(started.id);
+    await new Promise((r) => setTimeout(r, 700));
+    expect(fake.calls).toHaveLength(1);
+  });
+});

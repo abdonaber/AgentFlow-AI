@@ -4,14 +4,15 @@ Multi-tenant SaaS platform to create and manage AI Agents, connect them to LLM
 providers and external tools, with RAG, Memory, Tool Calling and Workflow
 Automation.
 
-> **Phase 1 + 2 + 3:** production-ready architecture, monorepo, authentication +
-> strict tenant isolation, a provider-agnostic LLM layer, a LangGraph
-> skeleton, agent CRUD, owner-private conversations, an agent runtime with
-> real SSE streaming and client cancellation, real long-term memory, and a
-> full RAG pipeline (PDF/TXT/DOCX ingestion, embeddings, semantic search,
-> cited sources), with a working console UI for all of it. Workflow
-> execution, live tool calling and billing are later phases — nothing here
-> pretends they already exist.
+> **Phases 1–5:** production-ready architecture, monorepo, authentication +
+> strict tenant isolation, a provider-agnostic LLM layer, agent CRUD,
+> owner-private conversations, an agent runtime with real SSE streaming and
+> client cancellation, real long-term memory, a full RAG pipeline
+> (PDF/TXT/DOCX ingestion, embeddings, semantic search, cited sources),
+> real tool calling with approvals, and LangGraph workflow automation
+> (visual builder, conditional/parallel execution, human approval with
+> durable checkpoint/resume, live execution monitor) — with a working
+> console UI for all of it. Billing and invitations are later phases.
 
 ## Architecture
 
@@ -20,7 +21,7 @@ apps/
   web/        React + Vite + TypeScript + Tailwind v4 + shadcn-style UI
   api/        Node + Express + TypeScript (auth, tenancy, health, providers)
 packages/
-  ai/         Provider-agnostic LLM layer (LangChain) + LangGraph skeleton
+  ai/         Provider-agnostic LLM layer (LangChain) + LangGraph workflow engine
   shared/     Shared types, roles, zod schemas, API error codes
 ```
 
@@ -53,8 +54,8 @@ Provider failures are classified into safe `ProviderError` codes
 (rate_limited/auth/timeout/unavailable/invalid_request) without leaking
 vendor bodies. The LangGraph agent graph (model node + tools node)
 is real and unit-tested with an injected fake model **in tests only**;
-Memory and RAG are implemented in Phase 3 and real tool calling in
-Phase 4 (both below).
+Memory and RAG are implemented in Phase 3, real tool calling in
+Phase 4, and workflow automation in Phase 5 (all below).
 
 ### Agents & runtime (Phase 2)
 
@@ -155,6 +156,50 @@ per-agent temperature/max-output-tokens are applied via the provider
 constructor (LangChain v1 ignores per-call binds for those fields).
 Live tool-calling verification so far is Gemini only — see below.
 
+### Workflow automation (Phase 5)
+
+Workflows are multi-step automations defined in the console builder and
+executed by a real LangGraph.js graph — not a visual mock. A saved
+definition (steps + connections) is validated structurally (shared
+validator: exactly one Start, at least one End, reachability, condition
+true/false edges, per-type config, no cycles — bounded DAGs only, max 50
+steps) and against the tenant (referenced agents, tools and knowledge
+bases must belong to the organization; secrets in a definition are
+rejected), then compiled by `compileWorkflowGraph` in `packages/ai` into
+a LangGraph `StateGraph` with shared state (`input` + per-step
+`outputs`). Step types: Start, Agent (through the real Agent Runtime,
+including its memory/RAG/tools), LLM (provider adapter directly), Tool
+(Phase 4 registry with the same org/agent/role policy), Condition
+(template comparison routing to true/false edges), Knowledge Search
+(Phase 3 RAG with cited sources), Memory (read/write per agent+user),
+Human Approval, and End. Prompts/queries/arguments support
+`{{input}}` and `{{steps.<id>.output}}` templates. Several outgoing
+connections fan out in parallel and join at the next step.
+
+Executions are first-class records (`queued`, `running`,
+`waiting_approval`, `completed`, `failed`, `cancelled`) with per-step
+status, bounded/redacted input/output, error and duration, streamed to
+the execution monitor over SSE. Human Approval — and sensitive tool
+calls, which workflow definitions cannot bypass — pause the graph with
+LangGraph `interrupt()`; the checkpoint is persisted in MongoDB through
+`PersistentCheckpointSaver` (LangGraph's own serde over injected
+storage), so approve/reject resumes from the exact pause point even
+after a service restart, against the definition snapshot taken at run
+time. Approvals are single-use, owner-or-admin only, and expire
+(`WORKFLOW_APPROVAL_TTL_MS`). Bounds: per-step timeout
+(`WORKFLOW_STEP_TIMEOUT_MS`, a step may lower it), whole-execution
+deadline (`WORKFLOW_EXECUTION_TIMEOUT_MS`, approval waits excluded),
+LangGraph `recursionLimit`, and rate-limited run creation. Stop aborts
+in-flight work for real (and `cancelRequested` is checked per step for
+executions owned by another process). Run creation is idempotent with a
+client key; re-running a finished execution that may perform sensitive
+actions needs explicit confirmation, and sensitive tools still ask for
+fresh approval. A failed sensitive tool is never auto-retried.
+
+Known limits: no loops/cycles (by design), no scheduled/webhook
+triggers yet, and the builder is a structured step/connection editor
+rather than a drag-and-drop canvas.
+
 ## Local development
 
 Prerequisites: [Bun](https://bun.sh) 1.4+, MongoDB and Redis (or Docker).
@@ -248,6 +293,15 @@ behaviour itself was exercised for real. Web search was not live-tested
 (no Tavily/Brave key), and Claude/OpenAI tool calling is implemented via
 the same LangChain path but not live-verified.
 
+Phase 5 live verification (2026-12-11, same secure-storage Gemini key,
+through the real app): a workflow Start -> Knowledge Search -> Agent
+(`gemini-2.5-flash`) -> Condition -> Human Approval -> End ran for real —
+real embeddings retrieved the 48-hour support window, the agent answered
+correctly ending `WORKFLOW_OK`, the condition routed to the approval
+step, the execution paused as `waiting_approval` with 8 checkpoints
+persisted, and after approval it resumed and completed with every step
+`completed`. A secret-pattern scan of the execution record was clean.
+
 Transparency limits: that local live run had no MongoDB/Redis/Docker
 available, so the app ran on in-memory repositories; real MongoDB and
 Redis were therefore not exercised in that run. The Docker Compose CI
@@ -313,14 +367,23 @@ approval for non-GET, calculator, date/time, read-only allow-listed
 database query, knowledge search, memory search), bounded runtime tool
 loop with persisted call log and SSE tool events, and the console UI
 (Tools page, per-agent tool attachment, in-chat call log and approvals).
-195 tests pass locally (vitest, 17 files).
 Automated tests use TEST ONLY fakes with scripted tool calls; live
 Gemini tool calling was verified separately — see "Live verification
 status" above.
 
+Done (Phase 5): visual workflow builder (nine step types, connections,
+validation issues), LangGraph execution engine (shared state, conditional
+routing, parallel fan-out/join, limits, real Stop), human approval and
+sensitive-tool approval via interrupt with MongoDB-persisted checkpoints
+and resume after restart, execution management (idempotent runs, rerun
+confirmation, SSE monitor), and the console UI for all of it.
+220 tests pass locally (vitest, 19 files).
+Automated tests use TEST ONLY fakes; live Gemini workflow execution was
+verified separately — see "Live verification status" above.
+
 Next phases: live verification of the remaining providers (Claude,
 OpenAI) with real keys, Atlas Vector Search against a real Atlas cluster,
-workflow builder/execution (Phase 5), invitations and billing, Arabic
+scheduled/webhook workflow triggers, invitations and billing, Arabic
 localization.
 
 ## Security notes

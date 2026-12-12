@@ -19,7 +19,11 @@ import type {
   AgentRepository, ConversationRepository, DocumentChunkRepository, KnowledgeBaseRepository,
   KnowledgeDocumentRepository, MembershipRepository, MemoryRepository, MessageRepository,
   OrganizationRepository, ToolApprovalRepository, ToolSettingRepository, UserRepository,
+  WorkflowExecutionRepository, WorkflowRepository,
 } from './repositories.js';
+import type { CheckpointStorage } from '@agentflow/ai';
+import { WorkflowService } from './workflows/service.js';
+import { workflowExecutionsRouter, workflowsRouter } from './routes/workflows.js';
 import { ToolsRegistry, type ToolDependencies } from './tools/registry.js';
 import { ToolsService } from './tools/service.js';
 import { toolApprovalsRouter, toolsRouter } from './routes/tools.js';
@@ -57,6 +61,11 @@ export interface AppDeps {
    *  the runtime runs exactly as Phase 3. */
   toolSettings?: ToolSettingRepository;
   toolApprovals?: ToolApprovalRepository;
+  /** Phase 5 repositories. When omitted, workflow routes are not mounted
+   *  and the app runs exactly as Phase 4. */
+  workflows?: WorkflowRepository;
+  workflowExecutions?: WorkflowExecutionRepository;
+  workflowCheckpoints?: CheckpointStorage;
   /** TEST ONLY overrides for tool dependencies (fetch/DNS/transport). */
   toolDependencyOverrides?: Partial<ToolDependencies>;
   /** TEST ONLY embedder injection; production builds one from config keys. */
@@ -176,6 +185,7 @@ export function createApp(deps: AppDeps): Express {
     }), deps.toolSettings)
     : undefined;
 
+  const providerFactory = deps.providerFactory ?? createDefaultProviderFactory(config);
   const agentRouteDeps: AgentRouteDeps = {
     tokens: deps.tokenService,
     memberships: deps.memberships,
@@ -196,7 +206,7 @@ export function createApp(deps: AppDeps): Express {
     conversations: new ConversationService(deps.agents, deps.conversations, deps.messages, deps.toolApprovals),
     runtime: new AgentRuntime(
       deps.agents, deps.conversations, deps.messages,
-      deps.providerFactory ?? createDefaultProviderFactory(config),
+      providerFactory,
       config.llmTimeoutMs,
       memoryService && knowledgeService
         ? { memory: memoryService, knowledge: knowledgeService }
@@ -233,6 +243,30 @@ export function createApp(deps: AppDeps): Express {
     };
     app.use('/api/v1/tools', toolsRouter(toolRouteDeps));
     app.use('/api/v1/conversations/:id/tool-approvals', toolApprovalsRouter(toolRouteDeps));
+  }
+  if (deps.workflows && deps.workflowExecutions && deps.workflowCheckpoints) {
+    const workflowService = new WorkflowService({
+      workflows: deps.workflows,
+      executions: deps.workflowExecutions,
+      checkpoints: deps.workflowCheckpoints,
+      agents: deps.agents,
+      conversations: deps.conversations,
+      runtime: agentRouteDeps.runtime,
+      providerFactory,
+      llmTimeoutMs: config.llmTimeoutMs,
+      tools: toolsService,
+      memory: memoryService,
+      knowledge: knowledgeService,
+      knowledgeBases: deps.knowledgeBases,
+      limits: config.workflows,
+    });
+    const workflowRouteDeps = {
+      tokens: deps.tokenService, memberships: deps.memberships,
+      workflows: workflowService, createLimiter, runLimiter,
+      sseHeartbeatMs: deps.sseHeartbeatMs,
+    };
+    app.use('/api/v1/workflows', workflowsRouter(workflowRouteDeps));
+    app.use('/api/v1/workflow-executions', workflowExecutionsRouter(workflowRouteDeps));
   }
   // Supported providers + configured flags + model allow-lists; never keys.
   app.use('/api/v1/providers', providersRouter(agentRouteDeps));

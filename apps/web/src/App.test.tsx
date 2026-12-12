@@ -34,6 +34,13 @@ function consoleHandler(call: { url: string; method: string }) {
     });
   }
   if (call.url === '/api/v1/providers') return jsonResponse(providersPayload());
+  if (call.url.startsWith('/api/v1/workflows')) {
+    return jsonResponse({ data: { items: [], pagination: { page: 1, limit: 50, total: 0, totalPages: 1 } } });
+  }
+  if (call.url.startsWith('/api/v1/knowledge-bases')) {
+    return jsonResponse({ data: { items: [], pagination: { page: 1, limit: 50, total: 0, totalPages: 1 } } });
+  }
+  if (call.url === '/api/v1/tools') return jsonResponse({ data: { items: [] } });
   if (call.url === '/api/v1/auth/logout') return new Response(null, { status: 204 });
   throw new Error(`Unexpected fetch ${call.method} ${call.url}`);
 }
@@ -120,8 +127,8 @@ describe('AgentFlow console', () => {
     for (const label of ['Overview', 'Agents', 'Workflows', 'Knowledge (RAG)', 'Tools', 'Memory', 'Settings']) {
       expect(screen.getByRole('button', { name: new RegExp(`^${label.replace(/[()]/g, '\\$&')}`) })).toBeTruthy();
     }
-    // Unbuilt sections stay honest; built ones say Available.
-    expect(screen.getAllByText('Coming in a later phase').length).toBeGreaterThan(0);
+    // Phase 5 built Workflows: every section is now Available.
+    expect(screen.queryByText('Coming in a later phase')).toBeNull();
     expect(screen.getAllByText('Available').length).toBeGreaterThan(0);
 
     fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
@@ -143,7 +150,7 @@ describe('AgentFlow console', () => {
     expect(await screen.findByText('Offline')).toBeTruthy();
   });
 
-  it('navigates to an unbuilt section empty state without fake data', async () => {
+  it('navigates to the real Workflows builder (Phase 5)', async () => {
     seedSession();
     mockFetch(consoleHandler);
 
@@ -151,8 +158,8 @@ describe('AgentFlow console', () => {
     expect(await screen.findByText('Your agents')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: /^Workflows/ }));
-    expect(screen.getByRole('heading', { name: 'Workflows' })).toBeTruthy();
-    expect(screen.getByText('What will be here')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Not available yet' })).toBeTruthy();
+    expect(await screen.findByRole('heading', { name: 'Workflows' })).toBeTruthy();
+    expect(await screen.findByText('Workflow builder')).toBeTruthy();
+    expect(screen.getByText('No workflows yet. Build your first one.')).toBeTruthy();
   });
 });
