@@ -12,6 +12,7 @@ import { Overview } from './pages/overview';
 import { SectionPage } from './pages/section-page';
 import { SettingsPage } from './pages/settings-page';
 import { ToolsPage } from './pages/tools-page';
+import { TriggersPage } from './pages/triggers-page';
 import { WorkflowsPage } from './pages/workflows-page';
 import { SECTIONS, getSection, type SectionId } from './sections';
 
@@ -219,6 +220,7 @@ function Shell() {
           {activeSection === 'memory' && <MemoryPage />}
           {activeSection === 'tools' && <ToolsPage />}
           {activeSection === 'workflows' && <WorkflowsPage />}
+          {activeSection === 'triggers' && <TriggersPage />}
           {activeSection === 'settings' && <SettingsPage />}
           {activeSection !== 'overview' &&
             activeSection !== 'agents' &&
@@ -226,6 +228,7 @@ function Shell() {
             activeSection !== 'memory' &&
             activeSection !== 'tools' &&
             activeSection !== 'workflows' &&
+            activeSection !== 'triggers' &&
             activeSection !== 'settings' && (
               <SectionPage section={getSection(activeSection)} />
             )}

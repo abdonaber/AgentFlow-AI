@@ -196,9 +196,67 @@ client key; re-running a finished execution that may perform sensitive
 actions needs explicit confirmation, and sensitive tools still ask for
 fresh approval. A failed sensitive tool is never auto-retried.
 
-Known limits: no loops/cycles (by design), no scheduled/webhook
-triggers yet, and the builder is a structured step/connection editor
-rather than a drag-and-drop canvas.
+Known limits: no loops/cycles (by design), and the builder is a
+structured step/connection editor rather than a drag-and-drop canvas.
+Scheduled/webhook/event triggers arrived in Phase 6 (below).
+
+### Triggers & scheduling (Phase 6)
+
+Workflows can start automatically through four trigger types — manual
+(unchanged Phase 5 run path, plus test-fire), schedule, webhook and
+event — managed in the console's Triggers section and the tenant-scoped
+`/api/v1/triggers` API (owner-or-admin modification, like workflows).
+
+- **Schedule**: 5-field cron expressions (`minute hour day month
+  weekday`, lists/ranges/steps/names) evaluated in a per-trigger IANA
+  time zone by a small strictly-validated parser (no new dependency).
+  DST semantics: a nonexistent wall time (spring-forward gap) is
+  skipped; an ambiguous wall time (fall-back fold) fires at its first
+  occurrence only. Enable/disable, next run, last run and its status
+  are stored on the trigger.
+- **Webhook**: each trigger gets an unguessable receive path
+  (`POST /api/v1/webhooks/:token`, JSON) and an HMAC secret shown
+  exactly once at creation/rotation. Senders sign the raw body:
+  `x-agentflow-signature: sha256=<hex HMAC-SHA256>`. The token is
+  stored hashed, the secret AES-256-GCM-encrypted at rest
+  (`TRIGGER_SECRET_ENCRYPTION_KEY`, or derived from `JWT_SECRET`), and
+  neither ever appears in API responses or logs. Deliveries are
+  rate-limited and idempotent (`x-idempotency-key`, body
+  `idempotencyKey`, or body hash). No outbound request is ever made
+  from webhook input, so there is no SSRF surface; the run is owned by
+  the trigger owner inside its organization.
+- **Events**: an event dispatcher records events per organization and
+  matches enabled event triggers of that organization only. Internal
+  `workflow.completed` / `workflow.failed` / `workflow.cancelled`
+  events are emitted by the runtime (optionally filtered to a source
+  workflow, which prevents self-trigger loops); external integrations
+  post to `POST /api/v1/events` (authenticated; `workflow.*` cannot be
+  forged). Every event and its processing result is in the event log.
+- **Reliable delivery**: every firing becomes a durable job in a
+  MongoDB-backed queue (this codebase has no BullMQ and Redis is only
+  a readiness check, so no new external service was added). Jobs are
+  unique per (organization, idempotency key) — schedule occurrences
+  key on trigger + scheduled instant and are claimed by a conditional
+  `nextRunAt` advance, so restarts and concurrent instances cannot
+  double-fire. Workers claim jobs atomically with a lease (expired
+  leases are reclaimed after a crash), dispatch into the existing
+  WorkflowService (no second engine; human-approval and sensitive-tool
+  gates apply unchanged), and retry dispatch failures that happen
+  before an execution exists with exponential backoff
+  (`TRIGGER_RETRY_BASE_MS`) up to the trigger's max attempts, then
+  dead-letter for manual retry from the UI. Once an execution exists
+  the job succeeds and the execution record owns the outcome — a
+  failed or sensitive run is never silently re-executed. Overlap
+  policy per trigger: `skip_if_running` (default) or `allow`.
+  Poll interval and per-process concurrency:
+  `TRIGGER_POLL_MS` / `TRIGGER_CONCURRENCY`.
+
+Not yet live-proven: trigger dispatch against a real MongoDB cluster
+with multiple API instances (atomic-claim logic is unit-tested against
+in-memory mirrors of the Mongo semantics and exercised by CI Compose
+startup, but no multi-instance live run was performed), and webhook
+delivery from a real external sender.
+
 
 ## Local development
 
@@ -377,13 +435,19 @@ routing, parallel fan-out/join, limits, real Stop), human approval and
 sensitive-tool approval via interrupt with MongoDB-persisted checkpoints
 and resume after restart, execution management (idempotent runs, rerun
 confirmation, SSE monitor), and the console UI for all of it.
-220 tests pass locally (vitest, 19 files).
+Done (Phase 6): manual/schedule/webhook/event triggers with cron +
+IANA time zones and DST handling, HMAC-signed webhooks with
+once-shown encrypted secrets, an organization-scoped event dispatcher
+(internal workflow.* events + external ingestion), and a durable
+MongoDB job queue with atomic claims, idempotency, backoff retry and
+dead-letter handling, plus the Triggers console UI.
+233 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 
 Next phases: live verification of the remaining providers (Claude,
 OpenAI) with real keys, Atlas Vector Search against a real Atlas cluster,
-scheduled/webhook workflow triggers, invitations and billing, Arabic
+invitations and billing, Arabic
 localization.
 
 ## Security notes

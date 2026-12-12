@@ -389,3 +389,116 @@ export const WorkflowModel = (mongoose.models.Workflow as mongoose.Model<Workflo
 export const WorkflowExecutionModel = (mongoose.models.WorkflowExecution as mongoose.Model<WorkflowExecutionDoc>) || mongoose.model<WorkflowExecutionDoc>('WorkflowExecution', workflowExecutionSchema);
 export const WorkflowCheckpointModel = (mongoose.models.WorkflowCheckpoint as mongoose.Model<WorkflowCheckpointDoc>) || mongoose.model<WorkflowCheckpointDoc>('WorkflowCheckpoint', workflowCheckpointSchema);
 export const WorkflowCheckpointWriteModel = (mongoose.models.WorkflowCheckpointWrite as mongoose.Model<WorkflowCheckpointWriteDoc>) || mongoose.model<WorkflowCheckpointWriteDoc>('WorkflowCheckpointWrite', workflowCheckpointWriteSchema);
+
+/* ------------------------------------------------- triggers (Phase 6) */
+import type {
+  TriggerConcurrencyPolicy, TriggerJobStatus, TriggerType,
+} from '@agentflow/shared';
+
+export interface WorkflowTriggerDoc {
+  _id: Types.ObjectId; organizationId: Types.ObjectId; workflowId: Types.ObjectId;
+  ownerId: Types.ObjectId; name: string; type: TriggerType; enabled: boolean;
+  input: string; concurrencyPolicy: TriggerConcurrencyPolicy; maxAttempts: number;
+  cronExpression?: string; timeZone?: string;
+  nextRunAt?: Date; lastRunAt?: Date; lastStatus?: TriggerJobStatus; lastError?: string;
+  eventType?: string; sourceWorkflowId?: Types.ObjectId;
+  /** SHA-256 of the public webhook token (lookup key, not a secret). */
+  webhookTokenHash?: string;
+  /** AES-256-GCM ciphertext of the HMAC secret; never API-exposed. */
+  webhookSecretCipher?: string;
+  createdAt: Date; updatedAt: Date;
+}
+export interface TriggerJobDoc {
+  _id: Types.ObjectId; organizationId: Types.ObjectId; triggerId: Types.ObjectId;
+  workflowId: Types.ObjectId; ownerId: Types.ObjectId;
+  status: TriggerJobStatus; source: TriggerType;
+  input: string; attempts: number; maxAttempts: number;
+  runAt: Date; leaseUntil?: Date; executionId?: Types.ObjectId; eventId?: Types.ObjectId;
+  idempotencyKey: string; lastError?: string;
+  finishedAt?: Date; createdAt: Date; updatedAt: Date;
+}
+export interface TriggerEventDoc {
+  _id: Types.ObjectId; organizationId: Types.ObjectId; type: string;
+  payload: Record<string, unknown>; sourceWorkflowId?: Types.ObjectId;
+  status: 'processed' | 'no_matching_triggers' | 'failed';
+  matchedTriggerIds: Types.ObjectId[]; jobIds: Types.ObjectId[];
+  idempotencyKey?: string; error?: string;
+  createdAt: Date; updatedAt: Date;
+}
+
+const workflowTriggerSchema = new Schema<WorkflowTriggerDoc>({
+  organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true },
+  workflowId: { type: Schema.Types.ObjectId, ref: 'Workflow', required: true },
+  ownerId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+  name: { type: String, required: true, trim: true, maxlength: 120 },
+  type: { type: String, enum: ['manual', 'schedule', 'webhook', 'event'], required: true },
+  enabled: { type: Boolean, default: true },
+  input: { type: String, default: '', maxlength: 8000 },
+  concurrencyPolicy: { type: String, enum: ['allow', 'skip_if_running'], default: 'skip_if_running' },
+  maxAttempts: { type: Number, default: 3, min: 1, max: 10 },
+  cronExpression: { type: String, maxlength: 120 },
+  timeZone: { type: String, maxlength: 64 },
+  nextRunAt: { type: Date },
+  lastRunAt: { type: Date },
+  lastStatus: { type: String },
+  lastError: { type: String, maxlength: 1000 },
+  eventType: { type: String, maxlength: 120 },
+  sourceWorkflowId: { type: Schema.Types.ObjectId, ref: 'Workflow' },
+  webhookTokenHash: { type: String },
+  webhookSecretCipher: { type: String },
+}, { timestamps: true });
+workflowTriggerSchema.index({ organizationId: 1, workflowId: 1, createdAt: -1 });
+workflowTriggerSchema.index({ type: 1, enabled: 1, nextRunAt: 1 });
+workflowTriggerSchema.index({ organizationId: 1, type: 1, eventType: 1, enabled: 1 });
+workflowTriggerSchema.index(
+  { webhookTokenHash: 1 },
+  { unique: true, partialFilterExpression: { webhookTokenHash: { $exists: true } } },
+);
+
+const triggerJobSchema = new Schema<TriggerJobDoc>({
+  organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true },
+  triggerId: { type: Schema.Types.ObjectId, ref: 'WorkflowTrigger', required: true },
+  workflowId: { type: Schema.Types.ObjectId, ref: 'Workflow', required: true },
+  ownerId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+  status: {
+    type: String,
+    enum: ['queued', 'running', 'succeeded', 'failed', 'dead_letter', 'skipped', 'cancelled'],
+    required: true, default: 'queued',
+  },
+  source: { type: String, enum: ['manual', 'schedule', 'webhook', 'event'], required: true },
+  input: { type: String, default: '', maxlength: 8000 },
+  attempts: { type: Number, default: 0 },
+  maxAttempts: { type: Number, default: 3 },
+  runAt: { type: Date, required: true },
+  leaseUntil: { type: Date },
+  executionId: { type: Schema.Types.ObjectId, ref: 'WorkflowExecution' },
+  eventId: { type: Schema.Types.ObjectId, ref: 'TriggerEvent' },
+  idempotencyKey: { type: String, required: true, maxlength: 200 },
+  lastError: { type: String, maxlength: 1000 },
+  finishedAt: { type: Date },
+}, { timestamps: true });
+// Durable queue claim scan + one job per (org, idempotency key) ever.
+triggerJobSchema.index({ status: 1, runAt: 1 });
+triggerJobSchema.index({ organizationId: 1, triggerId: 1, createdAt: -1 });
+triggerJobSchema.index({ organizationId: 1, idempotencyKey: 1 }, { unique: true });
+
+const triggerEventSchema = new Schema<TriggerEventDoc>({
+  organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true },
+  type: { type: String, required: true, maxlength: 120 },
+  payload: { type: Schema.Types.Mixed, default: {} },
+  sourceWorkflowId: { type: Schema.Types.ObjectId, ref: 'Workflow' },
+  status: { type: String, enum: ['processed', 'no_matching_triggers', 'failed'], required: true },
+  matchedTriggerIds: { type: [Schema.Types.ObjectId], default: [] },
+  jobIds: { type: [Schema.Types.ObjectId], default: [] },
+  idempotencyKey: { type: String, maxlength: 200 },
+  error: { type: String, maxlength: 1000 },
+}, { timestamps: true });
+triggerEventSchema.index({ organizationId: 1, createdAt: -1 });
+triggerEventSchema.index(
+  { organizationId: 1, idempotencyKey: 1 },
+  { unique: true, partialFilterExpression: { idempotencyKey: { $exists: true } } },
+);
+
+export const WorkflowTriggerModel = (mongoose.models.WorkflowTrigger as mongoose.Model<WorkflowTriggerDoc>) || mongoose.model<WorkflowTriggerDoc>('WorkflowTrigger', workflowTriggerSchema);
+export const TriggerJobModel = (mongoose.models.TriggerJob as mongoose.Model<TriggerJobDoc>) || mongoose.model<TriggerJobDoc>('TriggerJob', triggerJobSchema);
+export const TriggerEventModel = (mongoose.models.TriggerEvent as mongoose.Model<TriggerEventDoc>) || mongoose.model<TriggerEventDoc>('TriggerEvent', triggerEventSchema);

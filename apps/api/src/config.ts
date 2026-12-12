@@ -53,6 +53,17 @@ const envSchema = z.object({
   WORKFLOW_EXECUTION_TIMEOUT_MS: z.coerce.number().int().min(5000).max(3600000).default(900000),
   /** Human-approval requests expire after this long, milliseconds. */
   WORKFLOW_APPROVAL_TTL_MS: z.coerce.number().int().min(60000).max(7 * 24 * 3600 * 1000).default(24 * 3600 * 1000),
+  // --- Triggers & scheduling (Phase 6) ---
+  /** Scheduler/worker poll interval, milliseconds. */
+  TRIGGER_POLL_MS: z.coerce.number().int().min(250).max(300000).default(15000),
+  /** Max trigger jobs dispatched concurrently by one process. */
+  TRIGGER_CONCURRENCY: z.coerce.number().int().min(1).max(50).default(5),
+  /** Base for exponential retry backoff of dispatch failures, milliseconds. */
+  TRIGGER_RETRY_BASE_MS: z.coerce.number().int().min(100).max(3600000).default(30000),
+  /** Key material (>= 32 chars) encrypting webhook HMAC secrets at rest.
+   *  Unset = derived from JWT_SECRET (rotating JWT_SECRET then requires
+   *  rotating webhook secrets). */
+  TRIGGER_SECRET_ENCRYPTION_KEY: optionalString,
   /** Optional override for the built web app directory (default: apps/web/dist). */
   WEB_DIST_DIR: optionalString,
 });
@@ -90,6 +101,12 @@ export interface AppConfig {
     executionTimeoutMs: number;
     approvalTtlMs: number;
   };
+  triggers: {
+    pollMs: number;
+    concurrency: number;
+    retryBaseMs: number;
+    secretEncryptionKey?: string;
+  };
 }
 
 export class ConfigError extends Error {
@@ -123,6 +140,10 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   if (isProduction && !e.REDIS_URL) throw new ConfigError('REDIS_URL is required in production');
   if (e.JWT_SECRET && e.JWT_REFRESH_SECRET && e.JWT_SECRET === e.JWT_REFRESH_SECRET) {
     throw new ConfigError('JWT_SECRET and JWT_REFRESH_SECRET must be different');
+  }
+  if (e.TRIGGER_SECRET_ENCRYPTION_KEY !== undefined
+    && e.TRIGGER_SECRET_ENCRYPTION_KEY.length < 32) {
+    throw new ConfigError('TRIGGER_SECRET_ENCRYPTION_KEY must be at least 32 characters');
   }
 
   const modelOverrides: Array<[ProviderName, string | undefined, string]> = [
@@ -177,6 +198,12 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       stepTimeoutMs: e.WORKFLOW_STEP_TIMEOUT_MS,
       executionTimeoutMs: e.WORKFLOW_EXECUTION_TIMEOUT_MS,
       approvalTtlMs: e.WORKFLOW_APPROVAL_TTL_MS,
+    },
+    triggers: {
+      pollMs: e.TRIGGER_POLL_MS,
+      concurrency: e.TRIGGER_CONCURRENCY,
+      retryBaseMs: e.TRIGGER_RETRY_BASE_MS,
+      secretEncryptionKey: e.TRIGGER_SECRET_ENCRYPTION_KEY,
     },
   };
 }

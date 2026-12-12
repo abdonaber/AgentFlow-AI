@@ -745,3 +745,135 @@ export function validateWorkflowDefinition(definition: WorkflowDefinition): Work
   }
   return issues;
 }
+
+/* ------------------------------------------------- triggers (Phase 6) */
+
+export const TRIGGER_TYPES = ['manual', 'schedule', 'webhook', 'event'] as const;
+export type TriggerType = (typeof TRIGGER_TYPES)[number];
+export const TRIGGER_CONCURRENCY_POLICIES = ['allow', 'skip_if_running'] as const;
+export type TriggerConcurrencyPolicy = (typeof TRIGGER_CONCURRENCY_POLICIES)[number];
+export const TRIGGER_JOB_STATUSES = [
+  'queued', 'running', 'succeeded', 'failed', 'dead_letter', 'skipped', 'cancelled',
+] as const;
+export type TriggerJobStatus = (typeof TRIGGER_JOB_STATUSES)[number];
+
+const eventTypeSchema = z.string().trim().min(1).max(120)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'Event type may contain letters, digits, dot, dash and underscore');
+
+export const createTriggerSchema = z.object({
+  workflowId: z.string().trim().min(1).max(64),
+  name: z.string().trim().min(1).max(120),
+  type: z.enum(TRIGGER_TYPES),
+  enabled: z.boolean().default(true),
+  /** Default workflow input for schedule/manual/event firings. */
+  input: z.string().max(8000).default(''),
+  concurrencyPolicy: z.enum(TRIGGER_CONCURRENCY_POLICIES).default('skip_if_running'),
+  maxAttempts: z.number().int().min(1).max(10).default(3),
+  // schedule
+  cronExpression: z.string().trim().min(9).max(120).optional(),
+  timeZone: z.string().trim().min(1).max(64).optional(),
+  // event
+  eventType: eventTypeSchema.optional(),
+  /** Only fire for events emitted by this workflow (workflow.* events). */
+  sourceWorkflowId: z.string().trim().min(1).max(64).optional(),
+}).strict().superRefine((v, ctx) => {
+  if (v.type === 'schedule') {
+    if (!v.cronExpression) ctx.addIssue({ code: 'custom', path: ['cronExpression'], message: 'Schedule triggers require a cron expression' });
+    if (!v.timeZone) ctx.addIssue({ code: 'custom', path: ['timeZone'], message: 'Schedule triggers require an IANA time zone' });
+  }
+  if (v.type === 'event' && !v.eventType) {
+    ctx.addIssue({ code: 'custom', path: ['eventType'], message: 'Event triggers require an event type' });
+  }
+});
+export type CreateTriggerInput = z.infer<typeof createTriggerSchema>;
+
+export const updateTriggerSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  enabled: z.boolean().optional(),
+  input: z.string().max(8000).optional(),
+  concurrencyPolicy: z.enum(TRIGGER_CONCURRENCY_POLICIES).optional(),
+  maxAttempts: z.number().int().min(1).max(10).optional(),
+  cronExpression: z.string().trim().min(9).max(120).optional(),
+  timeZone: z.string().trim().min(1).max(64).optional(),
+  eventType: eventTypeSchema.optional(),
+  sourceWorkflowId: z.string().trim().min(1).max(64).nullable().optional(),
+}).strict().refine((v) => Object.values(v).some((x) => x !== undefined),
+  'At least one field must be provided');
+export type UpdateTriggerInput = z.infer<typeof updateTriggerSchema>;
+
+export const fireTriggerSchema = z.object({
+  input: z.string().max(8000).optional(),
+  idempotencyKey: z.string().trim().min(8).max(128).optional(),
+}).strict();
+export type FireTriggerInput = z.infer<typeof fireTriggerSchema>;
+
+export const emitEventSchema = z.object({
+  type: eventTypeSchema,
+  payload: z.record(z.string(), z.unknown()).default({}),
+  idempotencyKey: z.string().trim().min(8).max(128).optional(),
+}).strict();
+export type EmitEventInput = z.infer<typeof emitEventSchema>;
+
+/** Public trigger shape. Webhook secrets and token hashes NEVER appear. */
+export interface WorkflowTrigger {
+  id: string;
+  organizationId: string;
+  workflowId: string;
+  ownerId: string;
+  name: string;
+  type: TriggerType;
+  enabled: boolean;
+  input: string;
+  concurrencyPolicy: TriggerConcurrencyPolicy;
+  maxAttempts: number;
+  cronExpression?: string;
+  timeZone?: string;
+  nextRunAt?: string;
+  lastRunAt?: string;
+  lastStatus?: TriggerJobStatus;
+  lastError?: string;
+  eventType?: string;
+  sourceWorkflowId?: string;
+  /** Relative receive path for webhook triggers (token is not a secret;
+   *  requests still need the HMAC signature). */
+  webhookPath?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+/** Returned once at webhook creation/rotation: the only time the secret shows. */
+export interface WebhookSecretOnce {
+  webhookPath: string;
+  secret: string;
+  signatureHeader: string;
+  signatureScheme: string;
+}
+export interface TriggerJob {
+  id: string;
+  organizationId: string;
+  triggerId: string;
+  workflowId: string;
+  status: TriggerJobStatus;
+  source: TriggerType | 'event';
+  input: string;
+  attempts: number;
+  maxAttempts: number;
+  runAt: string;
+  executionId?: string;
+  eventId?: string;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+}
+export interface TriggerEventRecord {
+  id: string;
+  organizationId: string;
+  type: string;
+  payload: Record<string, unknown>;
+  sourceWorkflowId?: string;
+  status: 'processed' | 'no_matching_triggers' | 'failed';
+  matchedTriggerIds: string[];
+  jobIds: string[];
+  error?: string;
+  createdAt: string;
+}

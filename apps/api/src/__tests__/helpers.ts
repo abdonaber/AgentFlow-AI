@@ -110,10 +110,14 @@ export function makeDeps(config: AppConfig = testConfig()) {
   const workflows = new InMemoryWorkflows();
   const workflowExecutions = new InMemoryWorkflowExecutions();
   const workflowCheckpoints = new InMemoryCheckpointStorage();
+  const workflowTriggers = new InMemoryWorkflowTriggers();
+  const triggerJobs = new InMemoryTriggerJobs();
+  const triggerEvents = new InMemoryTriggerEvents();
   return {
     config, users, memberships, organizations, refreshTokens, tokenService, authService,
     agents, conversations, messages, memories, knowledgeBases, knowledgeDocuments, documentChunks,
     toolSettings, toolApprovals, workflows, workflowExecutions, workflowCheckpoints,
+    workflowTriggers, triggerJobs, triggerEvents,
   };
 }
 
@@ -666,6 +670,11 @@ export class InMemoryWorkflowExecutions implements WorkflowExecutionRepository {
     ids.forEach((id) => this.rows.delete(id));
     return ids.length;
   }
+  async countActiveForWorkflow(organizationId: string, workflowId: string) {
+    return [...this.rows.values()].filter((e) =>
+      e.organizationId === organizationId && e.workflowId === workflowId
+      && ['queued', 'running', 'waiting_approval'].includes(e.status)).length;
+  }
 }
 
 /** TEST ONLY checkpoint storage with production semantics (serialized
@@ -713,5 +722,155 @@ export class InMemoryCheckpointStorage implements CheckpointStorage {
   async deleteThread(threadId: string) {
     for (const [k, v] of this.checkpoints) if (v.threadId === threadId) this.checkpoints.delete(k);
     for (const [k, v] of this.writes) if (v.threadId === threadId) this.writes.delete(k);
+  }
+}
+
+/* ------------------------------------- Phase 6 in-memory repos (TEST ONLY) */
+import type {
+  TriggerEventRecordInternal, TriggerEventRepository, TriggerJobRecord,
+  TriggerJobRepository, WorkflowTriggerRecord, WorkflowTriggerRepository,
+} from '../repositories.js';
+
+function applyPatch<T extends object>(record: T, patch: Partial<T>): T {
+  const target = record as Record<string, unknown>;
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) delete target[key];
+    else target[key] = value;
+  }
+  return record;
+}
+
+export class InMemoryWorkflowTriggers implements WorkflowTriggerRepository {
+  rows = new Map<string, WorkflowTriggerRecord>();
+  async create(input: Omit<WorkflowTriggerRecord, 'id' | 'createdAt' | 'updatedAt'>) {
+    const t: WorkflowTriggerRecord = { id: randomUUID(), createdAt: now(), updatedAt: now(), ...input };
+    this.rows.set(t.id, t); return t;
+  }
+  async findById(organizationId: string, id: string) {
+    const t = this.rows.get(id);
+    return t && t.organizationId === organizationId ? t : null;
+  }
+  async findByWebhookTokenHash(tokenHash: string) {
+    return [...this.rows.values()].find((t) => t.webhookTokenHash === tokenHash) ?? null;
+  }
+  async list(organizationId: string, page: number, limit: number, workflowId?: string) {
+    const scoped = [...this.rows.values()]
+      .filter((t) => t.organizationId === organizationId
+        && (workflowId === undefined || t.workflowId === workflowId))
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    return { items: scoped.slice((page - 1) * limit, page * limit), total: scoped.length };
+  }
+  async update(organizationId: string, id: string, patch: Partial<WorkflowTriggerRecord>) {
+    const t = await this.findById(organizationId, id);
+    if (!t) return null;
+    applyPatch(t, patch); t.updatedAt = now(); return t;
+  }
+  async delete(organizationId: string, id: string) {
+    if (!(await this.findById(organizationId, id))) return false;
+    return this.rows.delete(id);
+  }
+  async deleteByWorkflow(organizationId: string, workflowId: string) {
+    const ids = [...this.rows.values()]
+      .filter((t) => t.organizationId === organizationId && t.workflowId === workflowId)
+      .map((t) => t.id);
+    ids.forEach((id) => this.rows.delete(id));
+    return ids.length;
+  }
+  async listDueSchedules(at: Date, limit: number) {
+    return [...this.rows.values()]
+      .filter((t) => t.type === 'schedule' && t.enabled
+        && t.nextRunAt !== undefined && t.nextRunAt.getTime() <= at.getTime())
+      .sort((a, b) => a.nextRunAt!.getTime() - b.nextRunAt!.getTime())
+      .slice(0, limit);
+  }
+  async claimScheduleOccurrence(
+    organizationId: string, id: string, expectedNextRunAt: Date,
+    patch: Partial<WorkflowTriggerRecord>,
+  ) {
+    const t = await this.findById(organizationId, id);
+    // Mirror the atomic conditional update: only the matching caller wins.
+    if (!t || !t.enabled || t.type !== 'schedule'
+      || t.nextRunAt?.getTime() !== expectedNextRunAt.getTime()) return null;
+    applyPatch(t, patch); t.updatedAt = now(); return t;
+  }
+  async listEventTriggers(organizationId: string, eventType: string) {
+    return [...this.rows.values()].filter((t) =>
+      t.organizationId === organizationId && t.type === 'event'
+      && t.enabled && t.eventType === eventType);
+  }
+}
+
+export class InMemoryTriggerJobs implements TriggerJobRepository {
+  rows = new Map<string, TriggerJobRecord>();
+  async createIdempotent(input: Omit<TriggerJobRecord, 'id' | 'createdAt' | 'updatedAt'>) {
+    const existing = [...this.rows.values()].find((j) =>
+      j.organizationId === input.organizationId && j.idempotencyKey === input.idempotencyKey);
+    if (existing) return { job: existing, created: false };
+    const job: TriggerJobRecord = { id: randomUUID(), createdAt: now(), updatedAt: now(), ...input };
+    this.rows.set(job.id, job);
+    return { job, created: true };
+  }
+  async findById(organizationId: string, id: string) {
+    const j = this.rows.get(id);
+    return j && j.organizationId === organizationId ? j : null;
+  }
+  async listForTrigger(organizationId: string, triggerId: string, page: number, limit: number) {
+    const scoped = [...this.rows.values()]
+      .filter((j) => j.organizationId === organizationId && j.triggerId === triggerId)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    return { items: scoped.slice((page - 1) * limit, page * limit), total: scoped.length };
+  }
+  async update(organizationId: string, id: string, patch: Partial<TriggerJobRecord>) {
+    const j = await this.findById(organizationId, id);
+    if (!j) return null;
+    applyPatch(j, patch); j.updatedAt = now(); return j;
+  }
+  async claimNextDue(at: Date, leaseUntil: Date) {
+    const due = [...this.rows.values()]
+      .filter((j) => (j.status === 'queued' && j.runAt.getTime() <= at.getTime())
+        || (j.status === 'running' && j.leaseUntil !== undefined
+          && j.leaseUntil.getTime() <= at.getTime()))
+      .sort((a, b) => a.runAt.getTime() - b.runAt.getTime())[0];
+    if (!due) return null;
+    due.status = 'running'; due.leaseUntil = leaseUntil;
+    due.attempts += 1; due.updatedAt = now();
+    return due;
+  }
+  async deleteByTrigger(organizationId: string, triggerId: string) {
+    const ids = [...this.rows.values()]
+      .filter((j) => j.organizationId === organizationId && j.triggerId === triggerId)
+      .map((j) => j.id);
+    ids.forEach((id) => this.rows.delete(id));
+    return ids.length;
+  }
+}
+
+export class InMemoryTriggerEvents implements TriggerEventRepository {
+  rows = new Map<string, TriggerEventRecordInternal>();
+  async createIdempotent(input: Omit<TriggerEventRecordInternal, 'id' | 'createdAt' | 'updatedAt'>) {
+    if (input.idempotencyKey) {
+      const existing = [...this.rows.values()].find((e) =>
+        e.organizationId === input.organizationId
+        && e.idempotencyKey === input.idempotencyKey);
+      if (existing) return { event: existing, created: false };
+    }
+    const event: TriggerEventRecordInternal = {
+      id: randomUUID(), createdAt: now(), updatedAt: now(), ...input,
+    };
+    this.rows.set(event.id, event);
+    return { event, created: true };
+  }
+  async update(
+    organizationId: string, id: string, patch: Partial<TriggerEventRecordInternal>,
+  ) {
+    const e = this.rows.get(id);
+    if (!e || e.organizationId !== organizationId) return null;
+    applyPatch(e, patch); e.updatedAt = now(); return e;
+  }
+  async list(organizationId: string, page: number, limit: number) {
+    const scoped = [...this.rows.values()]
+      .filter((e) => e.organizationId === organizationId)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    return { items: scoped.slice((page - 1) * limit, page * limit), total: scoped.length };
   }
 }

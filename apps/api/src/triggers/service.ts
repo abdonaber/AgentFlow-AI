@@ -1,0 +1,617 @@
+import {
+  createCipheriv, createDecipheriv, createHash, createHmac, randomBytes,
+  timingSafeEqual,
+} from 'node:crypto';
+import {
+  API_ERROR_CODES, hasRoleAtLeast, paginate,
+  type CreateTriggerInput, type Paginated, type Role, type TriggerEventRecord,
+  type TriggerJob, type UpdateTriggerInput, type WebhookSecretOnce,
+  type WorkflowTrigger,
+} from '@agentflow/shared';
+import { ApiError } from '../errors.js';
+import type {
+  TriggerEventRecordInternal, TriggerEventRepository, TriggerJobRecord,
+  TriggerJobRepository, WorkflowExecutionRecord, WorkflowExecutionRepository,
+  WorkflowRepository, WorkflowTriggerRecord, WorkflowTriggerRepository,
+} from '../repositories.js';
+import type { WorkflowService } from '../workflows/service.js';
+import { CronError, assertValidTimeZone, nextCronOccurrence, parseCron } from './cron.js';
+
+/**
+ * Phase 6 triggers & scheduling.
+ *
+ * One durable MongoDB-backed job queue (no BullMQ in this codebase and
+ * Redis is only a readiness check, so no new external service): every
+ * firing — schedule, webhook, event, manual — becomes a TriggerJob
+ * claimed atomically by a worker tick, then dispatched into the EXISTING
+ * WorkflowService.startRun. There is no second execution engine, and an
+ * automatically-started run goes through the same human-approval and
+ * sensitive-tool gates as a manual one.
+ *
+ * Idempotency: jobs are unique per (organization, idempotencyKey).
+ * Schedule occurrences key on trigger+scheduled instant and the
+ * occurrence is claimed by conditional nextRunAt advance, so restarts
+ * and concurrent instances cannot double-fire. Retry covers dispatch
+ * failures BEFORE an execution exists (exponential backoff, then
+ * dead-letter); once an execution is created the job succeeds and the
+ * execution record owns the outcome — a failed/sensitive run is never
+ * silently re-executed.
+ */
+
+export interface TriggerServiceDeps {
+  triggers: WorkflowTriggerRepository;
+  jobs: TriggerJobRepository;
+  events: TriggerEventRepository;
+  workflows: WorkflowRepository;
+  executions: WorkflowExecutionRepository;
+  workflowService: WorkflowService;
+  /** Key material for encrypting webhook secrets at rest. */
+  secretKeyMaterial: string;
+  concurrency: number;
+  retryBaseMs: number;
+  /** Injectable clock for tests. */
+  now?: () => Date;
+}
+
+const sha256Hex = (value: string | Buffer): string =>
+  createHash('sha256').update(value).digest('hex');
+
+export const toTriggerSummary = (t: WorkflowTriggerRecord): WorkflowTrigger => ({
+  id: t.id, organizationId: t.organizationId, workflowId: t.workflowId,
+  ownerId: t.ownerId, name: t.name, type: t.type, enabled: t.enabled,
+  input: t.input, concurrencyPolicy: t.concurrencyPolicy,
+  maxAttempts: t.maxAttempts, cronExpression: t.cronExpression,
+  timeZone: t.timeZone, nextRunAt: t.nextRunAt?.toISOString(),
+  lastRunAt: t.lastRunAt?.toISOString(), lastStatus: t.lastStatus,
+  lastError: t.lastError, eventType: t.eventType,
+  sourceWorkflowId: t.sourceWorkflowId,
+  // The token itself is only known at creation/rotation; afterwards the
+  // path cannot be reconstructed from its hash (by design).
+  webhookPath: undefined,
+  createdAt: t.createdAt.toISOString(), updatedAt: t.updatedAt.toISOString(),
+});
+export const toJobSummary = (j: TriggerJobRecord): TriggerJob => ({
+  id: j.id, organizationId: j.organizationId, triggerId: j.triggerId,
+  workflowId: j.workflowId, status: j.status, source: j.source,
+  input: j.input, attempts: j.attempts, maxAttempts: j.maxAttempts,
+  runAt: j.runAt.toISOString(), executionId: j.executionId, eventId: j.eventId,
+  lastError: j.lastError, createdAt: j.createdAt.toISOString(),
+  updatedAt: j.updatedAt.toISOString(), finishedAt: j.finishedAt?.toISOString(),
+});
+export const toEventSummary = (e: TriggerEventRecordInternal): TriggerEventRecord => ({
+  id: e.id, organizationId: e.organizationId, type: e.type, payload: e.payload,
+  sourceWorkflowId: e.sourceWorkflowId, status: e.status,
+  matchedTriggerIds: e.matchedTriggerIds, jobIds: e.jobIds, error: e.error,
+  createdAt: e.createdAt.toISOString(),
+});
+
+export class TriggerService {
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private ticking = false;
+
+  constructor(private readonly deps: TriggerServiceDeps) {}
+
+  private now(): Date { return this.deps.now?.() ?? new Date(); }
+
+  /* ------------------------------------------------------ secret box */
+  private encryptionKey(): Buffer {
+    return createHash('sha256')
+      .update(`agentflow-trigger-secrets:${this.deps.secretKeyMaterial}`).digest();
+  }
+  private encryptSecret(secret: string): string {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', this.encryptionKey(), iv);
+    const data = Buffer.concat([cipher.update(secret, 'utf8'), cipher.final()]);
+    return ['v1', iv.toString('base64url'), cipher.getAuthTag().toString('base64url'),
+      data.toString('base64url')].join('.');
+  }
+  private decryptSecret(cipherText: string): string {
+    const [version, iv, tag, data] = cipherText.split('.');
+    if (version !== 'v1' || !iv || !tag || !data) throw new Error('Unknown secret format');
+    const decipher = createDecipheriv(
+      'aes-256-gcm', this.encryptionKey(), Buffer.from(iv, 'base64url'));
+    decipher.setAuthTag(Buffer.from(tag, 'base64url'));
+    return Buffer.concat([
+      decipher.update(Buffer.from(data, 'base64url')), decipher.final(),
+    ]).toString('utf8');
+  }
+
+  /* ------------------------------------------------------------ CRUD */
+  async list(
+    organizationId: string, page: number, limit: number, workflowId?: string,
+  ): Promise<Paginated<WorkflowTrigger>> {
+    const { items, total } = await this.deps.triggers.list(organizationId, page, limit, workflowId);
+    return paginate(items.map(toTriggerSummary), page, limit, total);
+  }
+
+  async get(organizationId: string, id: string): Promise<WorkflowTrigger> {
+    return toTriggerSummary(await this.requireTrigger(organizationId, id));
+  }
+
+  async create(
+    organizationId: string, userId: string, input: CreateTriggerInput,
+  ): Promise<{ trigger: WorkflowTrigger; webhook?: WebhookSecretOnce }> {
+    const workflow = await this.deps.workflows.findById(organizationId, input.workflowId);
+    if (!workflow) throw ApiError.notFound('Workflow not found');
+    if (input.sourceWorkflowId) {
+      const source = await this.deps.workflows.findById(organizationId, input.sourceWorkflowId);
+      if (!source) throw ApiError.notFound('Source workflow not found');
+    }
+    let nextRunAt: Date | undefined;
+    if (input.type === 'schedule') {
+      nextRunAt = this.computeNextRun(input.cronExpression!, input.timeZone!, this.now());
+    }
+    let webhook: WebhookSecretOnce | undefined;
+    let webhookTokenHash: string | undefined;
+    let webhookSecretCipher: string | undefined;
+    if (input.type === 'webhook') {
+      const issued = this.issueWebhookCredentials();
+      webhook = issued.once;
+      webhookTokenHash = issued.tokenHash;
+      webhookSecretCipher = issued.secretCipher;
+    }
+    const record = await this.deps.triggers.create({
+      organizationId, workflowId: input.workflowId, ownerId: userId,
+      name: input.name, type: input.type, enabled: input.enabled,
+      input: input.input, concurrencyPolicy: input.concurrencyPolicy,
+      maxAttempts: input.maxAttempts,
+      cronExpression: input.type === 'schedule' ? input.cronExpression : undefined,
+      timeZone: input.type === 'schedule' ? input.timeZone : undefined,
+      nextRunAt: input.enabled ? nextRunAt : undefined,
+      eventType: input.type === 'event' ? input.eventType : undefined,
+      sourceWorkflowId: input.type === 'event' ? input.sourceWorkflowId : undefined,
+      webhookTokenHash, webhookSecretCipher,
+    });
+    const summary = toTriggerSummary(record);
+    if (webhook) summary.webhookPath = webhook.webhookPath;
+    return { trigger: summary, webhook };
+  }
+
+  async update(
+    organizationId: string, id: string, userId: string, role: Role,
+    input: UpdateTriggerInput,
+  ): Promise<WorkflowTrigger> {
+    const existing = await this.requireTrigger(organizationId, id);
+    this.assertCanModify(existing, userId, role);
+    if (input.sourceWorkflowId) {
+      const source = await this.deps.workflows.findById(organizationId, input.sourceWorkflowId);
+      if (!source) throw ApiError.notFound('Source workflow not found');
+    }
+    const patch: Record<string, unknown> = { ...input };
+    if (input.sourceWorkflowId === null) patch.sourceWorkflowId = undefined;
+    const cronExpression = input.cronExpression ?? existing.cronExpression;
+    const timeZone = input.timeZone ?? existing.timeZone;
+    const enabled = input.enabled ?? existing.enabled;
+    if (existing.type === 'schedule') {
+      if (enabled) {
+        patch.nextRunAt = this.computeNextRun(cronExpression!, timeZone!, this.now());
+      } else {
+        // Still validate the expression so re-enabling cannot fail later.
+        this.computeNextRun(cronExpression!, timeZone!, this.now());
+        patch.nextRunAt = undefined;
+      }
+    }
+    const updated = await this.deps.triggers.update(organizationId, id, patch);
+    return toTriggerSummary(updated ?? existing);
+  }
+
+  async delete(
+    organizationId: string, id: string, userId: string, role: Role,
+  ): Promise<void> {
+    const existing = await this.requireTrigger(organizationId, id);
+    this.assertCanModify(existing, userId, role);
+    await this.deps.jobs.deleteByTrigger(organizationId, id);
+    await this.deps.triggers.delete(organizationId, id);
+  }
+
+  /** Rotate webhook token+secret; the new secret is shown exactly once
+   *  and the old credentials stop working immediately. */
+  async rotateWebhookSecret(
+    organizationId: string, id: string, userId: string, role: Role,
+  ): Promise<WebhookSecretOnce> {
+    const existing = await this.requireTrigger(organizationId, id);
+    this.assertCanModify(existing, userId, role);
+    if (existing.type !== 'webhook') {
+      throw new ApiError(409, API_ERROR_CODES.CONFLICT, 'Only webhook triggers have a secret to rotate.');
+    }
+    const issued = this.issueWebhookCredentials();
+    await this.deps.triggers.update(organizationId, id, {
+      webhookTokenHash: issued.tokenHash, webhookSecretCipher: issued.secretCipher,
+    });
+    return issued.once;
+  }
+
+  private issueWebhookCredentials(): {
+    once: WebhookSecretOnce; tokenHash: string; secretCipher: string;
+  } {
+    const token = randomBytes(24).toString('base64url');
+    const secret = `whsec_${randomBytes(32).toString('base64url')}`;
+    return {
+      once: {
+        webhookPath: `/api/v1/webhooks/${token}`,
+        secret,
+        signatureHeader: 'x-agentflow-signature',
+        signatureScheme: 'sha256=<hex HMAC-SHA256 of the raw request body, keyed with the secret>',
+      },
+      tokenHash: sha256Hex(token),
+      secretCipher: this.encryptSecret(secret),
+    };
+  }
+
+  private computeNextRun(cronExpression: string, timeZone: string, after: Date): Date {
+    try {
+      assertValidTimeZone(timeZone);
+      return nextCronOccurrence(parseCron(cronExpression), timeZone, after);
+    } catch (err) {
+      if (err instanceof CronError) {
+        throw new ApiError(422, API_ERROR_CODES.VALIDATION_ERROR, err.message);
+      }
+      throw err;
+    }
+  }
+
+  private async requireTrigger(
+    organizationId: string, id: string,
+  ): Promise<WorkflowTriggerRecord> {
+    const trigger = await this.deps.triggers.findById(organizationId, id);
+    if (!trigger) throw ApiError.notFound('Trigger not found');
+    return trigger;
+  }
+  private assertCanModify(trigger: WorkflowTriggerRecord, userId: string, role: Role): void {
+    if (trigger.ownerId !== userId && !hasRoleAtLeast(role, 'admin')) {
+      throw ApiError.forbidden('Only the trigger owner or an organization admin can modify it');
+    }
+  }
+
+  /* --------------------------------------------------------- firing */
+  /** Manual fire (any trigger type may be test-fired by its owner/admin). */
+  async fire(
+    organizationId: string, id: string, userId: string, role: Role,
+    input: { input?: string; idempotencyKey?: string },
+  ): Promise<TriggerJob> {
+    const trigger = await this.requireTrigger(organizationId, id);
+    this.assertCanModify(trigger, userId, role);
+    const { job } = await this.enqueue(trigger, {
+      source: 'manual',
+      input: input.input ?? trigger.input,
+      idempotencyKey: input.idempotencyKey
+        ? `manual:${trigger.id}:${input.idempotencyKey}`
+        : `manual:${trigger.id}:${randomBytes(12).toString('base64url')}`,
+    });
+    return toJobSummary(job);
+  }
+
+  private async enqueue(
+    trigger: WorkflowTriggerRecord,
+    opts: { source: TriggerJobRecord['source']; input: string; idempotencyKey: string; eventId?: string },
+  ): Promise<{ job: TriggerJobRecord; created: boolean }> {
+    return this.deps.jobs.createIdempotent({
+      organizationId: trigger.organizationId, triggerId: trigger.id,
+      workflowId: trigger.workflowId, ownerId: trigger.ownerId,
+      status: 'queued', source: opts.source,
+      input: opts.input.slice(0, 8000),
+      attempts: 0, maxAttempts: trigger.maxAttempts,
+      runAt: this.now(), eventId: opts.eventId,
+      idempotencyKey: opts.idempotencyKey,
+    });
+  }
+
+  /**
+   * Webhook receive path. The token locates the trigger; the HMAC
+   * signature over the RAW body authenticates the sender. No outbound
+   * request is ever made from webhook input (no SSRF surface), and the
+   * run is owned by the trigger owner inside its organization — a
+   * webhook can never act as another tenant or user.
+   */
+  async receiveWebhook(
+    token: string, rawBody: Buffer, signatureHeader: string | undefined,
+    idempotencyHeader: string | undefined, body: unknown,
+  ): Promise<{ job: TriggerJob; duplicate: boolean }> {
+    const trigger = await this.deps.triggers.findByWebhookTokenHash(sha256Hex(token));
+    // Unknown token and bad signature look identical from outside.
+    if (!trigger || trigger.type !== 'webhook' || !trigger.webhookSecretCipher) {
+      throw ApiError.notFound('Webhook not found');
+    }
+    let secret: string;
+    try {
+      secret = this.decryptSecret(trigger.webhookSecretCipher);
+    } catch {
+      throw ApiError.notFound('Webhook not found');
+    }
+    const expected = `sha256=${createHmac('sha256', secret).update(rawBody).digest('hex')}`;
+    const provided = signatureHeader ?? '';
+    const a = Buffer.from(expected);
+    const b = Buffer.from(provided);
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      throw new ApiError(401, API_ERROR_CODES.UNAUTHORIZED, 'Invalid webhook signature');
+    }
+    if (!trigger.enabled) {
+      throw new ApiError(409, API_ERROR_CODES.CONFLICT, 'Webhook trigger is disabled');
+    }
+    const record = (body && typeof body === 'object' && !Array.isArray(body))
+      ? body as Record<string, unknown> : {};
+    const input = typeof record.input === 'string'
+      ? record.input
+      : JSON.stringify(record).slice(0, 8000);
+    const key = idempotencyHeader?.trim()
+      || (typeof record.idempotencyKey === 'string' ? record.idempotencyKey : '')
+      || sha256Hex(rawBody);
+    const { job, created } = await this.enqueue(trigger, {
+      source: 'webhook', input,
+      idempotencyKey: `webhook:${trigger.id}:${key.slice(0, 128)}`,
+    });
+    return { job: toJobSummary(job), duplicate: !created };
+  }
+
+  /* ---------------------------------------------------- event system */
+  /**
+   * Event dispatcher: records the event in its organization, matches
+   * enabled event triggers of that organization only, and enqueues one
+   * idempotent job per matched trigger. Internal workflow.* events and
+   * external integration events (POST /events) share this path; there is
+   * no dependency back into the workflow runtime beyond startRun.
+   */
+  async dispatchEvent(
+    organizationId: string,
+    input: {
+      type: string; payload: Record<string, unknown>;
+      sourceWorkflowId?: string; idempotencyKey?: string;
+    },
+  ): Promise<TriggerEventRecord> {
+    const { event, created } = await this.deps.events.createIdempotent({
+      organizationId, type: input.type,
+      payload: boundPayload(input.payload),
+      sourceWorkflowId: input.sourceWorkflowId,
+      status: 'processed', matchedTriggerIds: [], jobIds: [],
+      idempotencyKey: input.idempotencyKey
+        ? `event:${input.idempotencyKey}` : undefined,
+    });
+    if (!created) return toEventSummary(event);
+    try {
+      const candidates = await this.deps.triggers.listEventTriggers(organizationId, input.type);
+      const matched = candidates.filter((t) =>
+        !t.sourceWorkflowId || t.sourceWorkflowId === input.sourceWorkflowId);
+      const jobIds: string[] = [];
+      for (const trigger of matched) {
+        const payloadInput = typeof input.payload.input === 'string'
+          ? input.payload.input
+          : trigger.input || JSON.stringify(input.payload).slice(0, 8000);
+        const { job } = await this.enqueue(trigger, {
+          source: 'event', input: payloadInput, eventId: event.id,
+          idempotencyKey: `event:${event.id}:${trigger.id}`,
+        });
+        jobIds.push(job.id);
+      }
+      const updated = await this.deps.events.update(organizationId, event.id, {
+        status: matched.length > 0 ? 'processed' : 'no_matching_triggers',
+        matchedTriggerIds: matched.map((t) => t.id), jobIds,
+      });
+      return toEventSummary(updated ?? event);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Event dispatch failed';
+      const updated = await this.deps.events.update(organizationId, event.id, {
+        status: 'failed', error: message.slice(0, 1000),
+      }).catch(() => null);
+      return toEventSummary(updated ?? { ...event, status: 'failed', error: message });
+    }
+  }
+
+  /** Internal events from the workflow runtime (no circular dependency:
+   *  the runtime only calls this callback). Self-trigger loops are
+   *  prevented by source-workflow matching plus skip_if_running. */
+  onExecutionTerminal(execution: WorkflowExecutionRecord): void {
+    const type = execution.status === 'completed'
+      ? 'workflow.completed'
+      : execution.status === 'failed' ? 'workflow.failed' : 'workflow.cancelled';
+    void this.dispatchEvent(execution.organizationId, {
+      type,
+      sourceWorkflowId: execution.workflowId,
+      idempotencyKey: `execution:${execution.id}:${execution.status}`,
+      payload: {
+        executionId: execution.id, workflowId: execution.workflowId,
+        status: execution.status,
+        input: typeof execution.output === 'string'
+          ? execution.output.slice(0, 8000) : '',
+      },
+    }).catch(() => undefined);
+  }
+
+  async listEvents(
+    organizationId: string, page: number, limit: number,
+  ): Promise<Paginated<TriggerEventRecord>> {
+    const { items, total } = await this.deps.events.list(organizationId, page, limit);
+    return paginate(items.map(toEventSummary), page, limit, total);
+  }
+
+  /* ------------------------------------------------------------ jobs */
+  async listJobs(
+    organizationId: string, triggerId: string, page: number, limit: number,
+  ): Promise<Paginated<TriggerJob>> {
+    await this.requireTrigger(organizationId, triggerId);
+    const { items, total } = await this.deps.jobs
+      .listForTrigger(organizationId, triggerId, page, limit);
+    return paginate(items.map(toJobSummary), page, limit, total);
+  }
+
+  /** Re-queue a dead-letter/failed/skipped/cancelled job (owner/admin).
+   *  Sensitive steps in the new run still require fresh approval. */
+  async retryJob(
+    organizationId: string, jobId: string, userId: string, role: Role,
+  ): Promise<TriggerJob> {
+    const job = await this.deps.jobs.findById(organizationId, jobId);
+    if (!job) throw ApiError.notFound('Trigger job not found');
+    const trigger = await this.requireTrigger(organizationId, job.triggerId);
+    this.assertCanModify(trigger, userId, role);
+    if (!['dead_letter', 'failed', 'skipped', 'cancelled'].includes(job.status)) {
+      throw new ApiError(409, API_ERROR_CODES.CONFLICT,
+        'Only a finished unsuccessful job can be retried.');
+    }
+    const updated = await this.deps.jobs.update(organizationId, jobId, {
+      status: 'queued', attempts: 0, runAt: this.now(),
+      leaseUntil: undefined, lastError: undefined, finishedAt: undefined,
+    });
+    return toJobSummary(updated ?? job);
+  }
+
+  async cancelJob(
+    organizationId: string, jobId: string, userId: string, role: Role,
+  ): Promise<TriggerJob> {
+    const job = await this.deps.jobs.findById(organizationId, jobId);
+    if (!job) throw ApiError.notFound('Trigger job not found');
+    const trigger = await this.requireTrigger(organizationId, job.triggerId);
+    this.assertCanModify(trigger, userId, role);
+    if (job.status !== 'queued') {
+      throw new ApiError(409, API_ERROR_CODES.CONFLICT,
+        'Only a queued job can be cancelled; cancel the execution itself once running.');
+    }
+    const updated = await this.deps.jobs.update(organizationId, jobId, {
+      status: 'cancelled', finishedAt: this.now(),
+    });
+    return toJobSummary(updated ?? job);
+  }
+
+  /* ------------------------------------------- scheduler + worker */
+  start(pollMs: number): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => {
+      void this.tick().catch(() => undefined);
+    }, pollMs);
+    this.timer.unref?.();
+    void this.tick().catch(() => undefined);
+  }
+  stop(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  /**
+   * One scheduler+worker pass. Safe to run concurrently from several
+   * processes: schedule occurrences are claimed by conditional advance
+   * and jobs by atomic lease claim. A tick failure (e.g. Mongo briefly
+   * unavailable) leaves durable state untouched; the next tick recovers.
+   */
+  async tick(): Promise<{ schedulesFired: number; jobsProcessed: number }> {
+    if (this.ticking) return { schedulesFired: 0, jobsProcessed: 0 };
+    this.ticking = true;
+    try {
+      const schedulesFired = await this.fireDueSchedules();
+      let jobsProcessed = 0;
+      // Bounded concurrency per process; each claim is atomic globally.
+      for (;;) {
+        const batch: TriggerJobRecord[] = [];
+        for (let i = 0; i < this.deps.concurrency; i += 1) {
+          const now = this.now();
+          const job = await this.deps.jobs.claimNextDue(
+            now, new Date(now.getTime() + 5 * 60_000));
+          if (!job) break;
+          batch.push(job);
+        }
+        if (batch.length === 0) break;
+        await Promise.all(batch.map((job) => this.processJob(job)));
+        jobsProcessed += batch.length;
+      }
+      return { schedulesFired, jobsProcessed };
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  private async fireDueSchedules(): Promise<number> {
+    const now = this.now();
+    const due = await this.deps.triggers.listDueSchedules(now, 100);
+    let fired = 0;
+    for (const trigger of due) {
+      if (!trigger.nextRunAt || !trigger.cronExpression || !trigger.timeZone) continue;
+      const scheduledFor = trigger.nextRunAt;
+      // Enqueue first (idempotent on the occurrence), then claim-advance.
+      // Crash between the two: next tick re-enqueues the same key (no
+      // duplicate) and advances. Concurrent instance: same key, one job.
+      const { created } = await this.enqueue(trigger, {
+        source: 'schedule', input: trigger.input,
+        idempotencyKey: `schedule:${trigger.id}:${scheduledFor.toISOString()}`,
+      });
+      let nextRunAt: Date;
+      try {
+        nextRunAt = nextCronOccurrence(
+          parseCron(trigger.cronExpression), trigger.timeZone, now);
+      } catch {
+        nextRunAt = new Date(now.getTime() + 3600_000);
+      }
+      const claimed = await this.deps.triggers.claimScheduleOccurrence(
+        trigger.organizationId, trigger.id, scheduledFor,
+        { nextRunAt, lastRunAt: scheduledFor });
+      if (claimed && created) fired += 1;
+    }
+    return fired;
+  }
+
+  private async processJob(job: TriggerJobRecord): Promise<void> {
+    const now = this.now();
+    try {
+      const trigger = await this.deps.triggers.findById(job.organizationId, job.triggerId);
+      if (!trigger) throw new Error('Trigger no longer exists');
+      if (trigger.concurrencyPolicy === 'skip_if_running') {
+        const active = await this.deps.executions
+          .countActiveForWorkflow(job.organizationId, job.workflowId);
+        if (active > 0) {
+          await this.finishJob(job, 'skipped',
+            'Skipped: a previous execution of this workflow is still active.');
+          return;
+        }
+      }
+      // Dispatch into the existing runtime as the trigger owner. Human
+      // approval and sensitive-tool approval apply unchanged.
+      const execution = await this.deps.workflowService.startRun(
+        job.organizationId, job.workflowId, job.ownerId, 'member',
+        { input: job.input, idempotencyKey: `trigger-job:${job.id}`.slice(0, 128) });
+      await this.deps.jobs.update(job.organizationId, job.id, {
+        status: 'succeeded', executionId: execution.id,
+        leaseUntil: undefined, lastError: undefined, finishedAt: this.now(),
+      });
+      await this.deps.triggers.update(job.organizationId, job.triggerId, {
+        lastRunAt: now, lastStatus: 'succeeded', lastError: undefined,
+      }).catch(() => undefined);
+    } catch (err) {
+      const message = (err instanceof Error ? err.message : 'Dispatch failed').slice(0, 1000);
+      if (job.attempts >= job.maxAttempts) {
+        await this.finishJob(job, 'dead_letter', message);
+      } else {
+        const backoff = Math.min(
+          this.deps.retryBaseMs * 2 ** (job.attempts - 1), 3600_000);
+        await this.deps.jobs.update(job.organizationId, job.id, {
+          status: 'queued', runAt: new Date(this.now().getTime() + backoff),
+          leaseUntil: undefined, lastError: message,
+        }).catch(() => undefined);
+        await this.deps.triggers.update(job.organizationId, job.triggerId, {
+          lastStatus: 'failed', lastError: message,
+        }).catch(() => undefined);
+      }
+    }
+  }
+
+  private async finishJob(
+    job: TriggerJobRecord, status: 'skipped' | 'dead_letter', message: string,
+  ): Promise<void> {
+    await this.deps.jobs.update(job.organizationId, job.id, {
+      status, leaseUntil: undefined, lastError: message, finishedAt: this.now(),
+    }).catch(() => undefined);
+    await this.deps.triggers.update(job.organizationId, job.triggerId, {
+      lastRunAt: this.now(), lastStatus: status, lastError: message,
+    }).catch(() => undefined);
+  }
+
+  /** Workflow deleted: its triggers and queued jobs go with it. */
+  async deleteByWorkflow(organizationId: string, workflowId: string): Promise<void> {
+    const { items } = await this.deps.triggers.list(organizationId, 1, 100, workflowId);
+    for (const trigger of items) {
+      await this.deps.jobs.deleteByTrigger(organizationId, trigger.id);
+      await this.deps.triggers.delete(organizationId, trigger.id);
+    }
+  }
+}
+
+function boundPayload(payload: Record<string, unknown>): Record<string, unknown> {
+  const serialized = JSON.stringify(payload);
+  if (serialized.length <= 16000) return payload;
+  return { truncated: true, preview: serialized.slice(0, 16000) };
+}

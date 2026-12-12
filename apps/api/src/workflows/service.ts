@@ -53,6 +53,11 @@ export interface WorkflowServiceDeps {
   knowledge?: KnowledgeService;
   knowledgeBases?: KnowledgeBaseRepository;
   limits: { stepTimeoutMs: number; executionTimeoutMs: number; approvalTtlMs: number };
+  /** Phase 6: notified once when an execution reaches a terminal state
+   *  (event dispatcher hook; must not throw into the runtime). */
+  onExecutionTerminal?: (execution: WorkflowExecutionRecord) => void;
+  /** Phase 6: notified after a workflow is deleted (trigger cleanup). */
+  onWorkflowDeleted?: (organizationId: string, workflowId: string) => Promise<void> | void;
 }
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled']);
@@ -207,6 +212,7 @@ export class WorkflowService {
     }
     await this.deps.executions.deleteByWorkflow(organizationId, id);
     await this.deps.workflows.delete(organizationId, id);
+    await this.deps.onWorkflowDeleted?.(organizationId, id);
   }
 
   /** Structural + tenant-reference validation, also exposed for the builder. */
@@ -552,6 +558,9 @@ export class WorkflowService {
       }
     } finally {
       this.active.delete(execution.id);
+      if (TERMINAL.has(ctx.execution.status)) {
+        try { this.deps.onExecutionTerminal?.(ctx.execution); } catch { /* dispatcher must not break runs */ }
+      }
     }
   }
 

@@ -17,9 +17,13 @@ import type {
   StreamDone,
   ToolCallRecord,
   ToolInfo,
+  TriggerEventRecord,
+  TriggerJob,
+  WebhookSecretOnce,
   Workflow,
   WorkflowDefinition,
   WorkflowExecution,
+  WorkflowTrigger,
   WorkflowValidationIssue,
 } from './types';
 
@@ -752,4 +756,66 @@ export async function streamWorkflowExecution(
     if (cause instanceof DOMException && cause.name === 'AbortError') return;
     throw networkError(cause);
   }
+}
+
+/* ------------------------------------------------- triggers (Phase 6) */
+
+export interface CreateTriggerInput {
+  workflowId: string;
+  name: string;
+  type: WorkflowTrigger['type'];
+  enabled?: boolean;
+  input?: string;
+  concurrencyPolicy?: WorkflowTrigger['concurrencyPolicy'];
+  maxAttempts?: number;
+  cronExpression?: string;
+  timeZone?: string;
+  eventType?: string;
+  sourceWorkflowId?: string;
+}
+export function listTriggers(page = 1, limit = 50): Promise<Paginated<WorkflowTrigger>> {
+  return request<Paginated<WorkflowTrigger>>(`/triggers?page=${page}&limit=${limit}`);
+}
+export function createTrigger(
+  input: CreateTriggerInput,
+): Promise<{ trigger: WorkflowTrigger; webhook?: WebhookSecretOnce }> {
+  return request('/triggers', { method: 'POST', body: input });
+}
+export function updateTrigger(
+  id: string, input: Partial<Omit<CreateTriggerInput, 'workflowId' | 'type'>>,
+): Promise<WorkflowTrigger> {
+  return request<WorkflowTrigger>(`/triggers/${encodeURIComponent(id)}`, {
+    method: 'PATCH', body: input,
+  });
+}
+export function deleteTrigger(id: string): Promise<void> {
+  return request<void>(`/triggers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+export function fireTrigger(id: string, input?: string): Promise<TriggerJob> {
+  return request<TriggerJob>(`/triggers/${encodeURIComponent(id)}/fire`, {
+    method: 'POST', body: { input },
+  });
+}
+export function rotateWebhookSecret(id: string): Promise<WebhookSecretOnce> {
+  return request<WebhookSecretOnce>(
+    `/triggers/${encodeURIComponent(id)}/rotate-webhook-secret`,
+    { method: 'POST', body: {} });
+}
+export function listTriggerJobs(
+  triggerId: string, page = 1, limit = 20,
+): Promise<Paginated<TriggerJob>> {
+  return request(`/triggers/${encodeURIComponent(triggerId)}/jobs?page=${page}&limit=${limit}`);
+}
+export function retryTriggerJob(id: string): Promise<TriggerJob> {
+  return request<TriggerJob>(`/trigger-jobs/${encodeURIComponent(id)}/retry`, {
+    method: 'POST', body: {},
+  });
+}
+export function cancelTriggerJob(id: string): Promise<TriggerJob> {
+  return request<TriggerJob>(`/trigger-jobs/${encodeURIComponent(id)}/cancel`, {
+    method: 'POST', body: {},
+  });
+}
+export function listTriggerEvents(page = 1, limit = 20): Promise<Paginated<TriggerEventRecord>> {
+  return request(`/events?page=${page}&limit=${limit}`);
 }

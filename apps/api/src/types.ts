@@ -10,6 +10,8 @@ declare global {
       requestId: string;
       auth?: AuthContext;
       tenant?: TenantContext;
+      /** Raw JSON body bytes (webhook HMAC verification). */
+      rawBody?: Buffer;
     }
   }
 }

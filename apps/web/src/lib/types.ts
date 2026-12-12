@@ -361,3 +361,67 @@ export interface WorkflowValidationIssue {
   stepId?: string;
   edgeId?: string;
 }
+
+/* ------------------------------------------------- triggers (Phase 6) */
+export type TriggerType = 'manual' | 'schedule' | 'webhook' | 'event';
+export type TriggerJobStatus =
+  | 'queued' | 'running' | 'succeeded' | 'failed' | 'dead_letter' | 'skipped' | 'cancelled';
+export interface WorkflowTrigger {
+  id: string;
+  organizationId: string;
+  workflowId: string;
+  ownerId: string;
+  name: string;
+  type: TriggerType;
+  enabled: boolean;
+  input: string;
+  concurrencyPolicy: 'allow' | 'skip_if_running';
+  maxAttempts: number;
+  cronExpression?: string;
+  timeZone?: string;
+  nextRunAt?: string;
+  lastRunAt?: string;
+  lastStatus?: TriggerJobStatus;
+  lastError?: string;
+  eventType?: string;
+  sourceWorkflowId?: string;
+  webhookPath?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface WebhookSecretOnce {
+  webhookPath: string;
+  secret: string;
+  signatureHeader: string;
+  signatureScheme: string;
+}
+export interface TriggerJob {
+  id: string;
+  organizationId: string;
+  triggerId: string;
+  workflowId: string;
+  status: TriggerJobStatus;
+  source: TriggerType;
+  input: string;
+  attempts: number;
+  maxAttempts: number;
+  runAt: string;
+  executionId?: string;
+  eventId?: string;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+}
+export interface TriggerEventRecord {
+  id: string;
+  organizationId: string;
+  type: string;
+  payload: Record<string, unknown>;
+  sourceWorkflowId?: string;
+  status: 'processed' | 'no_matching_triggers' | 'failed';
+  matchedTriggerIds: string[];
+  jobIds: string[];
+  error?: string;
+  createdAt: string;
+}
