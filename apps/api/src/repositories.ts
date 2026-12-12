@@ -1183,6 +1183,10 @@ export interface TriggerJobRepository {
   listForTrigger(organizationId: string, triggerId: string, page: number, limit: number):
     Promise<{ items: TriggerJobRecord[]; total: number }>;
   update(organizationId: string, id: string, patch: TriggerJobPatch): Promise<TriggerJobRecord | null>;
+  /** Atomically cancel only if still queued; null when a worker claimed
+   *  it first (the caller reports a conflict, never false success). */
+  cancelIfQueued(organizationId: string, id: string, finishedAt: Date):
+    Promise<TriggerJobRecord | null>;
   /** Atomically claim the oldest due queued job (or an expired-lease
    *  running job, i.e. its worker died) for this worker. */
   claimNextDue(now: Date, leaseUntil: Date): Promise<TriggerJobRecord | null>;
@@ -1416,6 +1420,14 @@ export class MongooseTriggerJobRepository implements TriggerJobRepository {
     const j = await TriggerJobModel.findOneAndUpdate(
       { _id: oid(id), organizationId: oid(organizationId) },
       splitPatch(normalized), { new: true },
+    ).lean();
+    return j ? toJob(j as TriggerJobDoc) : null;
+  }
+  async cancelIfQueued(organizationId: string, id: string, finishedAt: Date) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const j = await TriggerJobModel.findOneAndUpdate(
+      { _id: oid(id), organizationId: oid(organizationId), status: 'queued' },
+      { $set: { status: 'cancelled', finishedAt } }, { new: true },
     ).lean();
     return j ? toJob(j as TriggerJobDoc) : null;
   }

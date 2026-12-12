@@ -849,6 +849,12 @@ export class InMemoryTriggerJobs implements TriggerJobRepository {
     if (!j) return null;
     applyPatch(j, patch); j.updatedAt = now(); return j;
   }
+  async cancelIfQueued(organizationId: string, id: string, finishedAt: Date) {
+    const j = await this.findById(organizationId, id);
+    if (!j || j.status !== 'queued') return null;
+    j.status = 'cancelled'; j.finishedAt = finishedAt; j.updatedAt = now();
+    return j;
+  }
   async claimNextDue(at: Date, leaseUntil: Date) {
     const due = [...this.rows.values()]
       .filter((j) => (j.status === 'queued' && j.runAt.getTime() <= at.getTime())

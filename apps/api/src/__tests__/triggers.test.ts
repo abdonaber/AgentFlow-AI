@@ -112,6 +112,14 @@ describe('cron parsing and time zones', () => {
     // never the repeated wall time.
     expect(next('30 1 * * *', 'America/New_York', '2026-11-01T05:30:00Z'))
       .toBe('2026-11-02T06:30:00.000Z');
+    // Positive-offset fold: 2026-04-05 02:30 in Sydney happens at
+    // 15:30Z (AEDT +11) and again 16:30Z (AEST +10); first wins.
+    expect(next('30 2 * * *', 'Australia/Sydney', '2026-04-04T00:00:00Z'))
+      .toBe('2026-04-04T15:30:00.000Z');
+    // Positive-offset gap: 2026-10-04 02:30 does not exist in Sydney
+    // (spring forward +10 -> +11); next day 02:30 AEDT = 15:30Z.
+    expect(next('30 2 * * *', 'Australia/Sydney', '2026-10-03T00:00:00Z'))
+      .toBe('2026-10-04T15:30:00.000Z');
   });
 
   it('rejects invalid expressions and zones', () => {
@@ -324,6 +332,69 @@ describe('event triggers and dispatcher', () => {
     // Second workflow completing must not re-trigger itself.
     await new Promise((r) => setTimeout(r, 150));
     expect(deps.triggerJobs.rows.size).toBe(1);
+  });
+
+  it('a workflow with an unfiltered completion trigger does not loop on itself', async () => {
+    const { app, deps, triggers } = makeApp();
+    const user = await registerUser(app, 'selfloop@example.com', 'Loop Org');
+    const workflow = await createWorkflow(app, user.headers);
+    // No sourceWorkflowId — exactly what the UI creates by default.
+    await request(app).post('/api/v1/triggers').set(user.headers)
+      .send({
+        workflowId: workflow.id, name: 'Self', type: 'event',
+        eventType: 'workflow.completed',
+      }).expect(201);
+    const run = await request(app).post(`/api/v1/workflows/${workflow.id}/run`)
+      .set(user.headers).send({ input: 'go' }).expect(202);
+    await waitExecution(app, user.headers, run.body.data.id);
+    await new Promise((r) => setTimeout(r, 200));
+    await triggers.tick();
+    expect(deps.triggerJobs.rows.size).toBe(0);
+  });
+
+  it('a workflow with an unfiltered failure trigger does not loop on itself', async () => {
+    const { app, deps, triggers } = makeApp();
+    const user = await registerUser(app, 'failloop@example.com', 'Fail Org');
+    const failing: WorkflowDefinition = {
+      steps: [
+        step('start', 'start'),
+        step('calc', 'tool', { toolName: 'calculator', toolArgs: { expression: '6/0' } }),
+        step('end', 'end'),
+      ] as WorkflowDefinition['steps'],
+      edges: [edge('start', 'calc'), edge('calc', 'end')],
+    };
+    const workflow = await createWorkflow(app, user.headers, failing);
+    await request(app).post('/api/v1/triggers').set(user.headers)
+      .send({
+        workflowId: workflow.id, name: 'SelfFail', type: 'event',
+        eventType: 'workflow.failed',
+      }).expect(201);
+    const run = await request(app).post(`/api/v1/workflows/${workflow.id}/run`)
+      .set(user.headers).send({ input: 'go' }).expect(202);
+    const execution = await waitExecution(app, user.headers, run.body.data.id);
+    expect(execution.status).toBe('failed');
+    await new Promise((r) => setTimeout(r, 200));
+    await triggers.tick();
+    expect(deps.triggerJobs.rows.size).toBe(0);
+  });
+
+  it('cancelling a job a worker just claimed conflicts instead of false success', async () => {
+    const { app, deps } = makeApp();
+    const user = await registerUser(app, 'cancelrace@example.com', 'Cancel Org');
+    const workflow = await createWorkflow(app, user.headers);
+    const res = await request(app).post('/api/v1/triggers').set(user.headers)
+      .send({ workflowId: workflow.id, name: 'Manual', type: 'manual' }).expect(201);
+    const fired = await request(app)
+      .post(`/api/v1/triggers/${res.body.data.trigger.id}/fire`)
+      .set(user.headers).send({}).expect(202);
+    const jobId = fired.body.data.id;
+    // Worker claims it before the cancel lands.
+    const claimed = await deps.triggerJobs.claimNextDue(
+      new Date(Date.now() + 60_000), new Date(Date.now() + 120_000));
+    expect(claimed?.id).toBe(jobId);
+    await request(app).post(`/api/v1/trigger-jobs/${jobId}/cancel`)
+      .set(user.headers).send({}).expect(409);
+    expect(deps.triggerJobs.rows.get(jobId)!.status).toBe('running');
   });
 });
 
