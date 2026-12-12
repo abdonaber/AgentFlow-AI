@@ -814,6 +814,15 @@ export interface WorkflowRepository {
   list(organizationId: string, page: number, limit: number): Promise<{ items: WorkflowRecord[]; total: number }>;
   update(organizationId: string, id: string, patch: Partial<Pick<WorkflowRecord, 'name' | 'description' | 'definition'>>): Promise<WorkflowRecord | null>;
   delete(organizationId: string, id: string): Promise<boolean>;
+  /** Atomically reserve the workflow for a skip_if_running dispatch:
+   *  exactly one caller wins while its lease is live, across processes.
+   *  'held' = another dispatch is checking/starting; 'missing' = the
+   *  workflow does not exist (dispatch must fail/retry, not skip). */
+  tryAcquireRunReservation(
+    organizationId: string, id: string, token: string, now: Date, leaseUntil: Date,
+  ): Promise<'acquired' | 'held' | 'missing'>;
+  /** Release only if the token still owns the reservation. */
+  releaseRunReservation(organizationId: string, id: string, token: string): Promise<boolean>;
 }
 
 export interface WorkflowExecutionRecord {
@@ -901,6 +910,40 @@ export class MongooseWorkflowRepository implements WorkflowRepository {
     if (!isValidId(organizationId) || !isValidId(id)) return false;
     const r = await WorkflowModel.deleteOne({ _id: oid(id), organizationId: oid(organizationId) });
     return r.deletedCount > 0;
+  }
+  async tryAcquireRunReservation(
+    organizationId: string, id: string, token: string, now: Date, leaseUntil: Date,
+  ) {
+    if (!isValidId(organizationId) || !isValidId(id)) return 'missing' as const;
+    // One conditional update on the workflow document: the check and the
+    // claim are the same atomic operation, so concurrent workers cannot
+    // both win. An expired lease (holder died) is reclaimable.
+    const w = await WorkflowModel.findOneAndUpdate(
+      {
+        _id: oid(id), organizationId: oid(organizationId),
+        $or: [
+          { runReservationLeaseUntil: { $exists: false } },
+          { runReservationLeaseUntil: { $lte: now } },
+          { runReservationToken: token },
+        ],
+      },
+      { $set: { runReservationToken: token, runReservationLeaseUntil: leaseUntil } },
+      { new: true, timestamps: false },
+    ).lean();
+    if (w) return 'acquired' as const;
+    const exists = await WorkflowModel.exists({
+      _id: oid(id), organizationId: oid(organizationId),
+    });
+    return exists ? 'held' as const : 'missing' as const;
+  }
+  async releaseRunReservation(organizationId: string, id: string, token: string) {
+    if (!isValidId(organizationId) || !isValidId(id)) return false;
+    const w = await WorkflowModel.findOneAndUpdate(
+      { _id: oid(id), organizationId: oid(organizationId), runReservationToken: token },
+      { $unset: { runReservationToken: '', runReservationLeaseUntil: '' } },
+      { new: true, timestamps: false },
+    ).lean();
+    return w !== null;
   }
 }
 
@@ -1144,14 +1187,19 @@ export interface TriggerJobRepository {
    *  running job, i.e. its worker died) for this worker. */
   claimNextDue(now: Date, leaseUntil: Date): Promise<TriggerJobRecord | null>;
   deleteByTrigger(organizationId: string, triggerId: string): Promise<number>;
+  /** Delete EVERY job of a workflow (no page limit). */
+  deleteByWorkflow(organizationId: string, workflowId: string): Promise<number>;
 }
 
 export interface TriggerEventRecordInternal {
   id: string; organizationId: string; type: string;
   payload: Record<string, unknown>; sourceWorkflowId?: string;
-  status: 'processed' | 'no_matching_triggers' | 'failed';
+  status: 'pending' | 'processed' | 'no_matching_triggers' | 'failed';
   matchedTriggerIds: string[]; jobIds: string[];
   idempotencyKey?: string; error?: string;
+  /** Internal fan-out claim; absent/expired on a pending/failed event
+   *  means an idempotent retry may resume the fan-out. */
+  fanoutToken?: string; fanoutLeaseUntil?: Date;
   createdAt: Date; updatedAt: Date;
 }
 export interface TriggerEventRepository {
@@ -1159,6 +1207,23 @@ export interface TriggerEventRepository {
     Promise<{ event: TriggerEventRecordInternal; created: boolean }>;
   update(organizationId: string, id: string, patch: Partial<Pick<TriggerEventRecordInternal,
     'status' | 'matchedTriggerIds' | 'jobIds' | 'error'>>): Promise<TriggerEventRecordInternal | null>;
+  /** Atomically claim fan-out of a pending/failed event whose previous
+   *  claim is absent or expired; null = another worker holds it (or the
+   *  event already finished). */
+  claimFanout(
+    organizationId: string, id: string, token: string, now: Date, leaseUntil: Date,
+  ): Promise<TriggerEventRecordInternal | null>;
+  /** Union fan-out progress into the record ($addToSet semantics) so a
+   *  crash mid-fan-out never loses which triggers/jobs are done. */
+  addFanoutProgress(
+    organizationId: string, id: string, triggerIds: string[], jobIds: string[],
+  ): Promise<TriggerEventRecordInternal | null>;
+  /** Finish fan-out only if the token still owns the claim; clears the
+   *  claim so a failed event can be resumed by the next retry. */
+  finishFanout(
+    organizationId: string, id: string, token: string,
+    status: 'processed' | 'no_matching_triggers' | 'failed', error?: string,
+  ): Promise<TriggerEventRecordInternal | null>;
   list(organizationId: string, page: number, limit: number):
     Promise<{ items: TriggerEventRecordInternal[]; total: number }>;
 }
@@ -1194,6 +1259,7 @@ const toEvent = (e: TriggerEventDoc): TriggerEventRecordInternal => ({
   matchedTriggerIds: (e.matchedTriggerIds ?? []).map(String),
   jobIds: (e.jobIds ?? []).map(String),
   idempotencyKey: e.idempotencyKey, error: e.error,
+  fanoutToken: e.fanoutToken, fanoutLeaseUntil: e.fanoutLeaseUntil,
   createdAt: e.createdAt, updatedAt: e.updatedAt,
 });
 
@@ -1374,6 +1440,13 @@ export class MongooseTriggerJobRepository implements TriggerJobRepository {
     });
     return r.deletedCount;
   }
+  async deleteByWorkflow(organizationId: string, workflowId: string) {
+    if (!isValidId(organizationId) || !isValidId(workflowId)) return 0;
+    const r = await TriggerJobModel.deleteMany({
+      organizationId: oid(organizationId), workflowId: oid(workflowId),
+    });
+    return r.deletedCount;
+  }
 }
 
 export class MongooseTriggerEventRepository implements TriggerEventRepository {
@@ -1408,6 +1481,55 @@ export class MongooseTriggerEventRepository implements TriggerEventRepository {
     const e = await TriggerEventModel.findOneAndUpdate(
       { _id: oid(id), organizationId: oid(organizationId) },
       splitPatch(normalized), { new: true },
+    ).lean();
+    return e ? toEvent(e as TriggerEventDoc) : null;
+  }
+  async claimFanout(
+    organizationId: string, id: string, token: string, now: Date, leaseUntil: Date,
+  ) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const e = await TriggerEventModel.findOneAndUpdate(
+      {
+        _id: oid(id), organizationId: oid(organizationId),
+        status: { $in: ['pending', 'failed'] },
+        $or: [
+          { fanoutLeaseUntil: { $exists: false } },
+          { fanoutLeaseUntil: { $lte: now } },
+          { fanoutToken: token },
+        ],
+      },
+      { $set: { status: 'pending', fanoutToken: token, fanoutLeaseUntil: leaseUntil } },
+      { new: true },
+    ).lean();
+    return e ? toEvent(e as TriggerEventDoc) : null;
+  }
+  async addFanoutProgress(
+    organizationId: string, id: string, triggerIds: string[], jobIds: string[],
+  ) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const $addToSet: Record<string, unknown> = {};
+    const triggers = triggerIds.filter(isValidId).map(oid);
+    const jobs = jobIds.filter(isValidId).map(oid);
+    if (triggers.length > 0) $addToSet.matchedTriggerIds = { $each: triggers };
+    if (jobs.length > 0) $addToSet.jobIds = { $each: jobs };
+    if (Object.keys($addToSet).length === 0) return null;
+    const e = await TriggerEventModel.findOneAndUpdate(
+      { _id: oid(id), organizationId: oid(organizationId) },
+      { $addToSet }, { new: true },
+    ).lean();
+    return e ? toEvent(e as TriggerEventDoc) : null;
+  }
+  async finishFanout(
+    organizationId: string, id: string, token: string,
+    status: 'processed' | 'no_matching_triggers' | 'failed', error?: string,
+  ) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const e = await TriggerEventModel.findOneAndUpdate(
+      { _id: oid(id), organizationId: oid(organizationId), fanoutToken: token },
+      splitPatch({
+        status, error, fanoutToken: undefined, fanoutLeaseUntil: undefined,
+      }),
+      { new: true },
     ).lean();
     return e ? toEvent(e as TriggerEventDoc) : null;
   }

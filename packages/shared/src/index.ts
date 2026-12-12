@@ -871,7 +871,7 @@ export interface TriggerEventRecord {
   type: string;
   payload: Record<string, unknown>;
   sourceWorkflowId?: string;
-  status: 'processed' | 'no_matching_triggers' | 'failed';
+  status: 'pending' | 'processed' | 'no_matching_triggers' | 'failed';
   matchedTriggerIds: string[];
   jobIds: string[];
   error?: string;

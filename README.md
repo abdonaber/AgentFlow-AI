@@ -248,6 +248,14 @@ event — managed in the console's Triggers section and the tenant-scoped
   the job succeeds and the execution record owns the outcome — a
   failed or sensitive run is never silently re-executed. Overlap
   policy per trigger: `skip_if_running` (default) or `allow`.
+  `skip_if_running` is enforced by an atomic per-workflow reservation
+  (conditional update on the workflow document, leased and
+  token-released) held across the active-execution check and run
+  creation, so a concurrent batch of jobs cannot all observe zero
+  active executions and all start. Event fan-out is resumable: events
+  stay `pending` with persisted matched-trigger/job progress until
+  fan-out completes, and an idempotent retry of a pending/failed event
+  resumes it without duplicating already-enqueued jobs.
   Poll interval and per-process concurrency:
   `TRIGGER_POLL_MS` / `TRIGGER_CONCURRENCY`.
 
@@ -441,7 +449,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-233 tests pass locally (vitest, 21 files).
+238 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

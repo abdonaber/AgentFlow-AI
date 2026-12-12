@@ -433,3 +433,184 @@ describe('trigger tenant isolation and RBAC', () => {
     expect(evt.body.data.status).toBe('no_matching_triggers');
   });
 });
+
+/* --------------------------------------- Codex review regressions (PR #7) */
+describe('trigger concurrency, fan-out recovery and deletion regressions', () => {
+  it('skip_if_running is atomic across a concurrent batch: one starts, the rest skip', async () => {
+    const { app, deps, triggers } = makeApp();
+    const user = await registerUser(app, 'batch@example.com', 'Batch Org');
+    // Approval workflow: the started execution stays active, so every
+    // later job must skip whether it loses the reservation or observes
+    // the active execution after the winner releases it.
+    const workflow = await createWorkflow(app, user.headers, approvalDefinition());
+    const res = await request(app).post('/api/v1/triggers').set(user.headers)
+      .send({ workflowId: workflow.id, name: 'Manual', type: 'manual' }).expect(201);
+    const triggerId = res.body.data.trigger.id;
+    for (let i = 0; i < 5; i += 1) {
+      await request(app).post(`/api/v1/triggers/${triggerId}/fire`)
+        .set(user.headers).send({ idempotencyKey: `batch-key-${i}` }).expect(202);
+    }
+    // One tick claims the whole batch (concurrency 5) and processes the
+    // jobs concurrently — the exact interleaving that used to let all
+    // of them observe zero active executions and all start.
+    await triggers.tick();
+    const jobs = [...deps.triggerJobs.rows.values()];
+    expect(jobs.filter((j) => j.status === 'succeeded')).toHaveLength(1);
+    expect(jobs.filter((j) => j.status === 'skipped')).toHaveLength(4);
+    expect([...deps.workflowExecutions.rows.values()]).toHaveLength(1);
+    // Reservation was released after dispatch, not leaked.
+    expect(deps.workflows.reservations.size).toBe(0);
+  });
+
+  it('run reservation: one holder, token-checked release, expired lease reclaim, missing workflow', async () => {
+    const { app, deps } = makeApp();
+    const user = await registerUser(app, 'lock@example.com', 'Lock Org');
+    const workflow = await createWorkflow(app, user.headers);
+    const org = user.organization.id;
+    const now = new Date();
+    const lease = new Date(now.getTime() + 60_000);
+    await expect(deps.workflows.tryAcquireRunReservation(org, workflow.id, 'a', now, lease))
+      .resolves.toBe('acquired');
+    await expect(deps.workflows.tryAcquireRunReservation(org, workflow.id, 'b', now, lease))
+      .resolves.toBe('held');
+    // Wrong token cannot release someone else's reservation.
+    await expect(deps.workflows.releaseRunReservation(org, workflow.id, 'b'))
+      .resolves.toBe(false);
+    await expect(deps.workflows.tryAcquireRunReservation(org, workflow.id, 'b', now, lease))
+      .resolves.toBe('held');
+    // After the lease expires (holder died) another worker reclaims it.
+    const later = new Date(now.getTime() + 61_000);
+    await expect(deps.workflows.tryAcquireRunReservation(
+      org, workflow.id, 'b', later, new Date(later.getTime() + 60_000)))
+      .resolves.toBe('acquired');
+    // The stale holder's release no longer clears the new reservation.
+    await expect(deps.workflows.releaseRunReservation(org, workflow.id, 'a'))
+      .resolves.toBe(false);
+    await expect(deps.workflows.releaseRunReservation(org, workflow.id, 'b'))
+      .resolves.toBe(true);
+    await expect(deps.workflows.tryAcquireRunReservation(org, 'missing-id', 'a', now, lease))
+      .resolves.toBe('missing');
+    // Cross-organization acquisition never touches the workflow.
+    await expect(deps.workflows.tryAcquireRunReservation('other-org', workflow.id, 'a', now, lease))
+      .resolves.toBe('missing');
+  });
+
+  it('event fan-out failure is resumable by idempotent retry without duplicating jobs', async () => {
+    const { app, deps, triggers } = makeApp();
+    const user = await registerUser(app, 'fanout@example.com', 'Fanout Org');
+    const first = await createWorkflow(app, user.headers);
+    const second = await createWorkflow(app, user.headers);
+    for (const workflow of [first, second]) {
+      await request(app).post('/api/v1/triggers').set(user.headers)
+        .send({
+          workflowId: workflow.id, name: 'On signup', type: 'event',
+          eventType: 'user.signed_up', concurrencyPolicy: 'allow',
+        }).expect(201);
+    }
+    // Fail the second enqueue of the first fan-out (simulated crash /
+    // transient store failure after the first job was inserted).
+    const original = deps.triggerJobs.createIdempotent.bind(deps.triggerJobs);
+    let calls = 0;
+    deps.triggerJobs.createIdempotent = async (input) => {
+      calls += 1;
+      if (calls === 2) throw new Error('store unavailable');
+      return original(input);
+    };
+    const failed = await triggers.dispatchEvent(user.organization.id, {
+      type: 'user.signed_up', payload: { input: 'welcome' },
+      idempotencyKey: 'fanout-key-1',
+    });
+    expect(failed.status).toBe('failed');
+    expect(failed.matchedTriggerIds).toHaveLength(2);
+    expect(failed.jobIds).toHaveLength(1);
+    expect([...deps.triggerJobs.rows.values()]).toHaveLength(1);
+    // Retry with the same key resumes the fan-out: the remaining job is
+    // inserted, the existing one is not duplicated.
+    deps.triggerJobs.createIdempotent = original;
+    const resumed = await triggers.dispatchEvent(user.organization.id, {
+      type: 'user.signed_up', payload: { input: 'welcome' },
+      idempotencyKey: 'fanout-key-1',
+    });
+    expect(resumed.id).toBe(failed.id);
+    expect(resumed.status).toBe('processed');
+    expect(resumed.jobIds).toHaveLength(2);
+    expect(new Set(resumed.jobIds).size).toBe(2);
+    expect([...deps.triggerJobs.rows.values()]).toHaveLength(2);
+    // A further replay of the finished event is a pure no-op.
+    const replay = await triggers.dispatchEvent(user.organization.id, {
+      type: 'user.signed_up', payload: { input: 'welcome' },
+      idempotencyKey: 'fanout-key-1',
+    });
+    expect(replay.status).toBe('processed');
+    expect([...deps.triggerJobs.rows.values()]).toHaveLength(2);
+    await triggers.tick();
+    expect([...deps.triggerJobs.rows.values()]
+      .every((j) => j.status === 'succeeded')).toBe(true);
+  });
+
+  it('a pending event left by a crash (expired fan-out lease) resumes on retry', async () => {
+    const { app, deps, triggers } = makeApp();
+    const user = await registerUser(app, 'crash@example.com', 'Crash Org');
+    const workflow = await createWorkflow(app, user.headers);
+    const res = await request(app).post('/api/v1/triggers').set(user.headers)
+      .send({
+        workflowId: workflow.id, name: 'On signup', type: 'event',
+        eventType: 'user.signed_up', concurrencyPolicy: 'allow',
+      }).expect(201);
+    // Durable state a crashed process would leave: event recorded,
+    // matched set persisted, fan-out claim held by the dead process.
+    const { event } = await deps.triggerEvents.createIdempotent({
+      organizationId: user.organization.id, type: 'user.signed_up',
+      payload: { input: 'welcome' }, status: 'pending',
+      matchedTriggerIds: [res.body.data.trigger.id], jobIds: [],
+      idempotencyKey: 'event:crash-key-1',
+      fanoutToken: 'dead-process',
+      fanoutLeaseUntil: new Date(Date.now() - 1000),
+    });
+    const resumed = await triggers.dispatchEvent(user.organization.id, {
+      type: 'user.signed_up', payload: { input: 'welcome' },
+      idempotencyKey: 'crash-key-1',
+    });
+    expect(resumed.id).toBe(event.id);
+    expect(resumed.status).toBe('processed');
+    expect(resumed.jobIds).toHaveLength(1);
+    expect([...deps.triggerJobs.rows.values()]).toHaveLength(1);
+  });
+
+  it('deleting a workflow removes more than 100 triggers and all their jobs', async () => {
+    const { app, deps, triggers } = makeApp();
+    const user = await registerUser(app, 'many@example.com', 'Many Org');
+    const workflow = await createWorkflow(app, user.headers);
+    const other = await createWorkflow(app, user.headers);
+    const org = user.organization.id;
+    for (let i = 0; i < 105; i += 1) {
+      const trigger = await deps.workflowTriggers.create({
+        organizationId: org, workflowId: workflow.id, ownerId: user.user.id,
+        name: `Sched ${i}`, type: 'schedule', enabled: true, input: '',
+        concurrencyPolicy: 'skip_if_running', maxAttempts: 3,
+        cronExpression: '0 9 * * *', timeZone: 'UTC',
+        nextRunAt: new Date(Date.now() - 1000),
+      });
+      await deps.triggerJobs.createIdempotent({
+        organizationId: org, triggerId: trigger.id, workflowId: workflow.id,
+        ownerId: user.user.id, status: 'queued', source: 'schedule', input: '',
+        attempts: 0, maxAttempts: 3, runAt: new Date(),
+        idempotencyKey: `many-${i}`,
+      });
+    }
+    const survivor = await deps.workflowTriggers.create({
+      organizationId: org, workflowId: other.id, ownerId: user.user.id,
+      name: 'Survivor', type: 'manual', enabled: true, input: '',
+      concurrencyPolicy: 'allow', maxAttempts: 3,
+    });
+    await triggers.deleteByWorkflow(org, workflow.id);
+    expect([...deps.workflowTriggers.rows.values()]
+      .filter((t) => t.workflowId === workflow.id)).toHaveLength(0);
+    expect([...deps.triggerJobs.rows.values()]
+      .filter((j) => j.workflowId === workflow.id)).toHaveLength(0);
+    expect(deps.workflowTriggers.rows.get(survivor.id)).toBeTruthy();
+    // No leftover schedule can enqueue work for the deleted workflow.
+    await triggers.tick();
+    expect([...deps.triggerJobs.rows.values()]).toHaveLength(0);
+  });
+});

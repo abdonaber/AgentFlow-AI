@@ -362,37 +362,85 @@ export class TriggerService {
       organizationId, type: input.type,
       payload: boundPayload(input.payload),
       sourceWorkflowId: input.sourceWorkflowId,
-      status: 'processed', matchedTriggerIds: [], jobIds: [],
+      // Pending until fan-out completes: if the process dies or the
+      // fan-out fails partway, an idempotent retry resumes it instead
+      // of returning a half-dispatched event as final.
+      status: 'pending', matchedTriggerIds: [], jobIds: [],
       idempotencyKey: input.idempotencyKey
         ? `event:${input.idempotencyKey}` : undefined,
     });
-    if (!created) return toEventSummary(event);
+    if (!created && event.status !== 'pending' && event.status !== 'failed') {
+      return toEventSummary(event);
+    }
+    return this.fanOutEvent(event);
+  }
+
+  /**
+   * Fan an event out to its matched triggers, resumably. The matched
+   * trigger set is persisted before any job is enqueued and each job id
+   * is unioned into the record as it is created, so a crash/failure at
+   * any point leaves recoverable state: a retry claims the event again
+   * (claim lease), re-enqueues per trigger under the same idempotency
+   * key (existing jobs return as-is, never duplicated) and completes
+   * the remainder. The stored event — not the retry's payload — is
+   * authoritative for type/source/payload.
+   */
+  private async fanOutEvent(
+    event: TriggerEventRecordInternal,
+  ): Promise<TriggerEventRecord> {
+    const organizationId = event.organizationId;
+    const token = randomBytes(16).toString('base64url');
+    const now = this.now();
+    const claimed = await this.deps.events.claimFanout(
+      organizationId, event.id, token, now, new Date(now.getTime() + 2 * 60_000));
+    // Another worker is fanning this event out right now; report the
+    // current durable state rather than racing it.
+    if (!claimed) return toEventSummary(event);
     try {
-      const candidates = await this.deps.triggers.listEventTriggers(organizationId, input.type);
-      const matched = candidates.filter((t) =>
-        !t.sourceWorkflowId || t.sourceWorkflowId === input.sourceWorkflowId);
-      const jobIds: string[] = [];
-      for (const trigger of matched) {
-        const payloadInput = typeof input.payload.input === 'string'
-          ? input.payload.input
-          : trigger.input || JSON.stringify(input.payload).slice(0, 8000);
+      let matchedIds = claimed.matchedTriggerIds;
+      if (matchedIds.length === 0) {
+        const candidates = await this.deps.triggers
+          .listEventTriggers(organizationId, claimed.type);
+        matchedIds = candidates
+          .filter((t) => !t.sourceWorkflowId
+            || t.sourceWorkflowId === claimed.sourceWorkflowId)
+          .map((t) => t.id);
+        if (matchedIds.length > 0) {
+          await this.deps.events.addFanoutProgress(
+            organizationId, event.id, matchedIds, []);
+        }
+      }
+      if (matchedIds.length === 0) {
+        const done = await this.deps.events.finishFanout(
+          organizationId, event.id, token, 'no_matching_triggers');
+        return toEventSummary(done ?? claimed);
+      }
+      for (const triggerId of matchedIds) {
+        // A trigger deleted since matching takes its jobs with it; there
+        // is nothing left to enqueue for it.
+        const trigger = await this.deps.triggers.findById(organizationId, triggerId);
+        if (!trigger) continue;
+        const payloadInput = typeof claimed.payload.input === 'string'
+          ? claimed.payload.input
+          : trigger.input || JSON.stringify(claimed.payload).slice(0, 8000);
         const { job } = await this.enqueue(trigger, {
           source: 'event', input: payloadInput, eventId: event.id,
           idempotencyKey: `event:${event.id}:${trigger.id}`,
         });
-        jobIds.push(job.id);
+        await this.deps.events.addFanoutProgress(
+          organizationId, event.id, [], [job.id]);
       }
-      const updated = await this.deps.events.update(organizationId, event.id, {
-        status: matched.length > 0 ? 'processed' : 'no_matching_triggers',
-        matchedTriggerIds: matched.map((t) => t.id), jobIds,
-      });
-      return toEventSummary(updated ?? event);
+      const done = await this.deps.events.finishFanout(
+        organizationId, event.id, token, 'processed');
+      return toEventSummary(done ?? claimed);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Event dispatch failed';
-      const updated = await this.deps.events.update(organizationId, event.id, {
-        status: 'failed', error: message.slice(0, 1000),
-      }).catch(() => null);
-      return toEventSummary(updated ?? { ...event, status: 'failed', error: message });
+      const message = (err instanceof Error ? err.message : 'Event dispatch failed')
+        .slice(0, 1000);
+      // finishFanout clears the claim, so the next idempotent retry
+      // resumes from the persisted matched/job progress.
+      const updated = await this.deps.events.finishFanout(
+        organizationId, event.id, token, 'failed', message).catch(() => null);
+      return toEventSummary(updated ?? { ...claimed, status: 'failed', error: message });
     }
   }
 
@@ -547,10 +595,33 @@ export class TriggerService {
 
   private async processJob(job: TriggerJobRecord): Promise<void> {
     const now = this.now();
+    let reservationToken: string | undefined;
     try {
       const trigger = await this.deps.triggers.findById(job.organizationId, job.triggerId);
       if (!trigger) throw new Error('Trigger no longer exists');
       if (trigger.concurrencyPolicy === 'skip_if_running') {
+        // Atomic per-workflow reservation across workers: without it, a
+        // batch of jobs for one workflow would all count zero active
+        // executions before any of them creates one, and all would
+        // start. The reservation serializes check + start; it is
+        // released in finally (success, skip or failure) and its lease
+        // (matching the job lease) makes a dead holder reclaimable.
+        // Once startRun returns, the queued execution itself is the
+        // active record later jobs observe.
+        reservationToken = randomBytes(16).toString('base64url');
+        const reservation = await this.deps.workflows.tryAcquireRunReservation(
+          job.organizationId, job.workflowId, reservationToken,
+          now, new Date(now.getTime() + 5 * 60_000));
+        if (reservation === 'missing') {
+          reservationToken = undefined;
+          throw new Error('Workflow no longer exists');
+        }
+        if (reservation === 'held') {
+          reservationToken = undefined;
+          await this.finishJob(job, 'skipped',
+            'Skipped: another dispatch of this workflow is already starting.');
+          return;
+        }
         const active = await this.deps.executions
           .countActiveForWorkflow(job.organizationId, job.workflowId);
         if (active > 0) {
@@ -586,6 +657,11 @@ export class TriggerService {
           lastStatus: 'failed', lastError: message,
         }).catch(() => undefined);
       }
+    } finally {
+      if (reservationToken) {
+        await this.deps.workflows.releaseRunReservation(
+          job.organizationId, job.workflowId, reservationToken).catch(() => undefined);
+      }
     }
   }
 
@@ -600,13 +676,15 @@ export class TriggerService {
     }).catch(() => undefined);
   }
 
-  /** Workflow deleted: its triggers and queued jobs go with it. */
+  /** Workflow deleted: ALL its triggers and jobs go with it, with no
+   *  page limit — a leftover enabled schedule would otherwise keep
+   *  enqueueing jobs for a deleted workflow forever. Jobs are swept
+   *  again after the triggers so a firing that raced the deletion is
+   *  removed too. */
   async deleteByWorkflow(organizationId: string, workflowId: string): Promise<void> {
-    const { items } = await this.deps.triggers.list(organizationId, 1, 100, workflowId);
-    for (const trigger of items) {
-      await this.deps.jobs.deleteByTrigger(organizationId, trigger.id);
-      await this.deps.triggers.delete(organizationId, trigger.id);
-    }
+    await this.deps.jobs.deleteByWorkflow(organizationId, workflowId);
+    await this.deps.triggers.deleteByWorkflow(organizationId, workflowId);
+    await this.deps.jobs.deleteByWorkflow(organizationId, workflowId);
   }
 }
 

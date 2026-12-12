@@ -278,6 +278,11 @@ import type {
 export interface WorkflowDoc {
   _id: Types.ObjectId; organizationId: Types.ObjectId; ownerId: Types.ObjectId;
   name: string; description: string; definition: WorkflowDefinition;
+  /** Internal skip_if_running reservation (never API-exposed): held only
+   *  while a trigger job checks for active executions and starts its
+   *  run, so concurrent jobs cannot all observe zero active runs. */
+  runReservationToken?: string;
+  runReservationLeaseUntil?: Date;
   createdAt: Date; updatedAt: Date;
 }
 export interface WorkflowExecutionDoc {
@@ -321,6 +326,8 @@ const workflowSchema = new Schema<WorkflowDoc>({
   name: { type: String, required: true, trim: true, maxlength: 120 },
   description: { type: String, default: '', maxlength: 2000 },
   definition: { type: Schema.Types.Mixed, required: true },
+  runReservationToken: { type: String },
+  runReservationLeaseUntil: { type: Date },
 }, { timestamps: true });
 workflowSchema.index({ organizationId: 1, createdAt: -1 });
 
@@ -420,9 +427,12 @@ export interface TriggerJobDoc {
 export interface TriggerEventDoc {
   _id: Types.ObjectId; organizationId: Types.ObjectId; type: string;
   payload: Record<string, unknown>; sourceWorkflowId?: Types.ObjectId;
-  status: 'processed' | 'no_matching_triggers' | 'failed';
+  status: 'pending' | 'processed' | 'no_matching_triggers' | 'failed';
   matchedTriggerIds: Types.ObjectId[]; jobIds: Types.ObjectId[];
   idempotencyKey?: string; error?: string;
+  /** Internal fan-out claim (never API-exposed): a pending/failed event
+   *  whose lease expired can be resumed by an idempotent retry. */
+  fanoutToken?: string; fanoutLeaseUntil?: Date;
   createdAt: Date; updatedAt: Date;
 }
 
@@ -487,11 +497,13 @@ const triggerEventSchema = new Schema<TriggerEventDoc>({
   type: { type: String, required: true, maxlength: 120 },
   payload: { type: Schema.Types.Mixed, default: {} },
   sourceWorkflowId: { type: Schema.Types.ObjectId, ref: 'Workflow' },
-  status: { type: String, enum: ['processed', 'no_matching_triggers', 'failed'], required: true },
+  status: { type: String, enum: ['pending', 'processed', 'no_matching_triggers', 'failed'], required: true },
   matchedTriggerIds: { type: [Schema.Types.ObjectId], default: [] },
   jobIds: { type: [Schema.Types.ObjectId], default: [] },
   idempotencyKey: { type: String, maxlength: 200 },
   error: { type: String, maxlength: 1000 },
+  fanoutToken: { type: String },
+  fanoutLeaseUntil: { type: Date },
 }, { timestamps: true });
 triggerEventSchema.index({ organizationId: 1, createdAt: -1 });
 triggerEventSchema.index(

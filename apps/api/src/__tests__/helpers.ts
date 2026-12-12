@@ -576,6 +576,9 @@ import type {
 
 export class InMemoryWorkflows implements WorkflowRepository {
   rows = new Map<string, WorkflowRecord>();
+  /** skip_if_running reservations, keyed by workflow id (TEST ONLY
+   *  mirror of the atomic conditional update on the workflow doc). */
+  reservations = new Map<string, { token: string; leaseUntil: Date }>();
   async create(input: Omit<WorkflowRecord, 'id' | 'createdAt' | 'updatedAt'>) {
     const w: WorkflowRecord = { id: randomUUID(), createdAt: now(), updatedAt: now(), ...input };
     this.rows.set(w.id, w); return w;
@@ -598,7 +601,28 @@ export class InMemoryWorkflows implements WorkflowRepository {
   }
   async delete(organizationId: string, id: string) {
     if (!(await this.findById(organizationId, id))) return false;
+    this.reservations.delete(id);
     return this.rows.delete(id);
+  }
+  async tryAcquireRunReservation(
+    organizationId: string, id: string, token: string, at: Date, leaseUntil: Date,
+  ) {
+    // Synchronous check-and-set (no await in between) mirrors the atomic
+    // conditional update: exactly one concurrent caller wins.
+    const w = this.rows.get(id);
+    if (!w || w.organizationId !== organizationId) return 'missing' as const;
+    const held = this.reservations.get(id);
+    if (held && held.token !== token && held.leaseUntil.getTime() > at.getTime()) {
+      return 'held' as const;
+    }
+    this.reservations.set(id, { token, leaseUntil });
+    return 'acquired' as const;
+  }
+  async releaseRunReservation(organizationId: string, id: string, token: string) {
+    const w = this.rows.get(id);
+    if (!w || w.organizationId !== organizationId) return false;
+    if (this.reservations.get(id)?.token !== token) return false;
+    return this.reservations.delete(id);
   }
 }
 
@@ -843,6 +867,13 @@ export class InMemoryTriggerJobs implements TriggerJobRepository {
     ids.forEach((id) => this.rows.delete(id));
     return ids.length;
   }
+  async deleteByWorkflow(organizationId: string, workflowId: string) {
+    const ids = [...this.rows.values()]
+      .filter((j) => j.organizationId === organizationId && j.workflowId === workflowId)
+      .map((j) => j.id);
+    ids.forEach((id) => this.rows.delete(id));
+    return ids.length;
+  }
 }
 
 export class InMemoryTriggerEvents implements TriggerEventRepository {
@@ -866,6 +897,45 @@ export class InMemoryTriggerEvents implements TriggerEventRepository {
     const e = this.rows.get(id);
     if (!e || e.organizationId !== organizationId) return null;
     applyPatch(e, patch); e.updatedAt = now(); return e;
+  }
+  async claimFanout(
+    organizationId: string, id: string, token: string, at: Date, leaseUntil: Date,
+  ) {
+    // Synchronous check-and-set mirrors the atomic conditional update.
+    const e = this.rows.get(id);
+    if (!e || e.organizationId !== organizationId) return null;
+    if (e.status !== 'pending' && e.status !== 'failed') return null;
+    if (e.fanoutToken !== token && e.fanoutLeaseUntil !== undefined
+      && e.fanoutLeaseUntil.getTime() > at.getTime()) return null;
+    e.status = 'pending'; e.fanoutToken = token; e.fanoutLeaseUntil = leaseUntil;
+    e.updatedAt = now();
+    return e;
+  }
+  async addFanoutProgress(
+    organizationId: string, id: string, triggerIds: string[], jobIds: string[],
+  ) {
+    const e = this.rows.get(id);
+    if (!e || e.organizationId !== organizationId) return null;
+    for (const t of triggerIds) {
+      if (!e.matchedTriggerIds.includes(t)) e.matchedTriggerIds.push(t);
+    }
+    for (const j of jobIds) {
+      if (!e.jobIds.includes(j)) e.jobIds.push(j);
+    }
+    e.updatedAt = now();
+    return e;
+  }
+  async finishFanout(
+    organizationId: string, id: string, token: string,
+    status: 'processed' | 'no_matching_triggers' | 'failed', error?: string,
+  ) {
+    const e = this.rows.get(id);
+    if (!e || e.organizationId !== organizationId || e.fanoutToken !== token) return null;
+    e.status = status;
+    if (error === undefined) delete e.error; else e.error = error;
+    delete e.fanoutToken; delete e.fanoutLeaseUntil;
+    e.updatedAt = now();
+    return e;
   }
   async list(organizationId: string, page: number, limit: number) {
     const scoped = [...this.rows.values()]
