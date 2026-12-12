@@ -814,6 +814,15 @@ export interface WorkflowRepository {
   list(organizationId: string, page: number, limit: number): Promise<{ items: WorkflowRecord[]; total: number }>;
   update(organizationId: string, id: string, patch: Partial<Pick<WorkflowRecord, 'name' | 'description' | 'definition'>>): Promise<WorkflowRecord | null>;
   delete(organizationId: string, id: string): Promise<boolean>;
+  /** Atomically reserve the workflow for a skip_if_running dispatch:
+   *  exactly one caller wins while its lease is live, across processes.
+   *  'held' = another dispatch is checking/starting; 'missing' = the
+   *  workflow does not exist (dispatch must fail/retry, not skip). */
+  tryAcquireRunReservation(
+    organizationId: string, id: string, token: string, now: Date, leaseUntil: Date,
+  ): Promise<'acquired' | 'held' | 'missing'>;
+  /** Release only if the token still owns the reservation. */
+  releaseRunReservation(organizationId: string, id: string, token: string): Promise<boolean>;
 }
 
 export interface WorkflowExecutionRecord {
@@ -847,6 +856,8 @@ export interface WorkflowExecutionRepository {
    *  and return the ids of ALL executions of the workflow. */
   requestCancellationForWorkflow(organizationId: string, workflowId: string): Promise<string[]>;
   deleteByWorkflow(organizationId: string, workflowId: string): Promise<number>;
+  /** Non-terminal executions of a workflow (trigger concurrency policy). */
+  countActiveForWorkflow(organizationId: string, workflowId: string): Promise<number>;
 }
 
 const toWorkflow = (w: WorkflowDoc): WorkflowRecord => ({
@@ -899,6 +910,40 @@ export class MongooseWorkflowRepository implements WorkflowRepository {
     if (!isValidId(organizationId) || !isValidId(id)) return false;
     const r = await WorkflowModel.deleteOne({ _id: oid(id), organizationId: oid(organizationId) });
     return r.deletedCount > 0;
+  }
+  async tryAcquireRunReservation(
+    organizationId: string, id: string, token: string, now: Date, leaseUntil: Date,
+  ) {
+    if (!isValidId(organizationId) || !isValidId(id)) return 'missing' as const;
+    // One conditional update on the workflow document: the check and the
+    // claim are the same atomic operation, so concurrent workers cannot
+    // both win. An expired lease (holder died) is reclaimable.
+    const w = await WorkflowModel.findOneAndUpdate(
+      {
+        _id: oid(id), organizationId: oid(organizationId),
+        $or: [
+          { runReservationLeaseUntil: { $exists: false } },
+          { runReservationLeaseUntil: { $lte: now } },
+          { runReservationToken: token },
+        ],
+      },
+      { $set: { runReservationToken: token, runReservationLeaseUntil: leaseUntil } },
+      { new: true, timestamps: false },
+    ).lean();
+    if (w) return 'acquired' as const;
+    const exists = await WorkflowModel.exists({
+      _id: oid(id), organizationId: oid(organizationId),
+    });
+    return exists ? 'held' as const : 'missing' as const;
+  }
+  async releaseRunReservation(organizationId: string, id: string, token: string) {
+    if (!isValidId(organizationId) || !isValidId(id)) return false;
+    const w = await WorkflowModel.findOneAndUpdate(
+      { _id: oid(id), organizationId: oid(organizationId), runReservationToken: token },
+      { $unset: { runReservationToken: '', runReservationLeaseUntil: '' } },
+      { new: true, timestamps: false },
+    ).lean();
+    return w !== null;
   }
 }
 
@@ -987,6 +1032,13 @@ export class MongooseWorkflowExecutionRepository implements WorkflowExecutionRep
     });
     return r.deletedCount;
   }
+  async countActiveForWorkflow(organizationId: string, workflowId: string) {
+    if (!isValidId(organizationId) || !isValidId(workflowId)) return 0;
+    return WorkflowExecutionModel.countDocuments({
+      organizationId: oid(organizationId), workflowId: oid(workflowId),
+      status: { $in: ['queued', 'running', 'waiting_approval'] },
+    });
+  }
 }
 
 /** Durable LangGraph checkpoint storage over MongoDB (thread = execution). */
@@ -1067,5 +1119,428 @@ export class MongooseCheckpointStorage implements CheckpointStorage {
       checkpointId: row.checkpointId, taskId: row.taskId, idx: row.idx,
       channel: row.channel, valueType: row.valueType, valueData: row.valueData,
     };
+  }
+}
+
+/* ------------------------------------------------- triggers (Phase 6) */
+import type {
+  TriggerConcurrencyPolicy, TriggerJobStatus, TriggerType,
+} from '@agentflow/shared';
+import {
+  TriggerEventModel, TriggerJobModel, WorkflowTriggerModel,
+  type TriggerEventDoc, type TriggerJobDoc, type WorkflowTriggerDoc,
+} from './models.js';
+
+export interface WorkflowTriggerRecord {
+  id: string; organizationId: string; workflowId: string; ownerId: string;
+  name: string; type: TriggerType; enabled: boolean; input: string;
+  concurrencyPolicy: TriggerConcurrencyPolicy; maxAttempts: number;
+  cronExpression?: string; timeZone?: string;
+  nextRunAt?: Date; lastRunAt?: Date; lastStatus?: TriggerJobStatus; lastError?: string;
+  eventType?: string; sourceWorkflowId?: string;
+  webhookTokenHash?: string; webhookSecretCipher?: string;
+  createdAt: Date; updatedAt: Date;
+}
+export type WorkflowTriggerPatch = Partial<Omit<WorkflowTriggerRecord,
+  'id' | 'organizationId' | 'workflowId' | 'ownerId' | 'type' | 'createdAt' | 'updatedAt'>>;
+export interface WorkflowTriggerRepository {
+  create(input: Omit<WorkflowTriggerRecord, 'id' | 'createdAt' | 'updatedAt'>): Promise<WorkflowTriggerRecord>;
+  findById(organizationId: string, id: string): Promise<WorkflowTriggerRecord | null>;
+  /** Webhook receive path: token hash is globally unique; the returned
+   *  record still carries its organization for every downstream check. */
+  findByWebhookTokenHash(tokenHash: string): Promise<WorkflowTriggerRecord | null>;
+  list(organizationId: string, page: number, limit: number, workflowId?: string): Promise<{ items: WorkflowTriggerRecord[]; total: number }>;
+  update(organizationId: string, id: string, patch: WorkflowTriggerPatch): Promise<WorkflowTriggerRecord | null>;
+  delete(organizationId: string, id: string): Promise<boolean>;
+  deleteByWorkflow(organizationId: string, workflowId: string): Promise<number>;
+  /** Enabled schedule triggers whose nextRunAt is due (scheduler scan). */
+  listDueSchedules(now: Date, limit: number): Promise<WorkflowTriggerRecord[]>;
+  /** Atomically advance a due schedule: only the caller whose expected
+   *  nextRunAt still matches wins, so concurrent instances/restarts
+   *  cannot fire the same occurrence twice. */
+  claimScheduleOccurrence(
+    organizationId: string, id: string, expectedNextRunAt: Date, patch: WorkflowTriggerPatch,
+  ): Promise<WorkflowTriggerRecord | null>;
+  listEventTriggers(organizationId: string, eventType: string): Promise<WorkflowTriggerRecord[]>;
+}
+
+export interface TriggerJobRecord {
+  id: string; organizationId: string; triggerId: string; workflowId: string;
+  ownerId: string; status: TriggerJobStatus; source: TriggerType;
+  input: string; attempts: number; maxAttempts: number;
+  runAt: Date; leaseUntil?: Date; executionId?: string; eventId?: string;
+  idempotencyKey: string; lastError?: string;
+  finishedAt?: Date; createdAt: Date; updatedAt: Date;
+}
+export type TriggerJobPatch = Partial<Pick<TriggerJobRecord,
+  'status' | 'attempts' | 'runAt' | 'leaseUntil' | 'executionId' | 'lastError' | 'finishedAt'>>;
+export interface TriggerJobRepository {
+  /** Idempotent create: an existing (org, idempotencyKey) returns the
+   *  existing job with created=false instead of duplicating. */
+  createIdempotent(input: Omit<TriggerJobRecord, 'id' | 'createdAt' | 'updatedAt'>):
+    Promise<{ job: TriggerJobRecord; created: boolean }>;
+  findById(organizationId: string, id: string): Promise<TriggerJobRecord | null>;
+  listForTrigger(organizationId: string, triggerId: string, page: number, limit: number):
+    Promise<{ items: TriggerJobRecord[]; total: number }>;
+  update(organizationId: string, id: string, patch: TriggerJobPatch): Promise<TriggerJobRecord | null>;
+  /** Atomically claim the oldest due queued job (or an expired-lease
+   *  running job, i.e. its worker died) for this worker. */
+  claimNextDue(now: Date, leaseUntil: Date): Promise<TriggerJobRecord | null>;
+  deleteByTrigger(organizationId: string, triggerId: string): Promise<number>;
+  /** Delete EVERY job of a workflow (no page limit). */
+  deleteByWorkflow(organizationId: string, workflowId: string): Promise<number>;
+}
+
+export interface TriggerEventRecordInternal {
+  id: string; organizationId: string; type: string;
+  payload: Record<string, unknown>; sourceWorkflowId?: string;
+  status: 'pending' | 'processed' | 'no_matching_triggers' | 'failed';
+  matchedTriggerIds: string[]; jobIds: string[];
+  idempotencyKey?: string; error?: string;
+  /** Internal fan-out claim; absent/expired on a pending/failed event
+   *  means an idempotent retry may resume the fan-out. */
+  fanoutToken?: string; fanoutLeaseUntil?: Date;
+  createdAt: Date; updatedAt: Date;
+}
+export interface TriggerEventRepository {
+  createIdempotent(input: Omit<TriggerEventRecordInternal, 'id' | 'createdAt' | 'updatedAt'>):
+    Promise<{ event: TriggerEventRecordInternal; created: boolean }>;
+  update(organizationId: string, id: string, patch: Partial<Pick<TriggerEventRecordInternal,
+    'status' | 'matchedTriggerIds' | 'jobIds' | 'error'>>): Promise<TriggerEventRecordInternal | null>;
+  /** Atomically claim fan-out of a pending/failed event whose previous
+   *  claim is absent or expired; null = another worker holds it (or the
+   *  event already finished). */
+  claimFanout(
+    organizationId: string, id: string, token: string, now: Date, leaseUntil: Date,
+  ): Promise<TriggerEventRecordInternal | null>;
+  /** Union fan-out progress into the record ($addToSet semantics) so a
+   *  crash mid-fan-out never loses which triggers/jobs are done. */
+  addFanoutProgress(
+    organizationId: string, id: string, triggerIds: string[], jobIds: string[],
+  ): Promise<TriggerEventRecordInternal | null>;
+  /** Finish fan-out only if the token still owns the claim; clears the
+   *  claim so a failed event can be resumed by the next retry. */
+  finishFanout(
+    organizationId: string, id: string, token: string,
+    status: 'processed' | 'no_matching_triggers' | 'failed', error?: string,
+  ): Promise<TriggerEventRecordInternal | null>;
+  list(organizationId: string, page: number, limit: number):
+    Promise<{ items: TriggerEventRecordInternal[]; total: number }>;
+}
+
+const toTrigger = (t: WorkflowTriggerDoc): WorkflowTriggerRecord => ({
+  id: String(t._id), organizationId: String(t.organizationId),
+  workflowId: String(t.workflowId), ownerId: String(t.ownerId),
+  name: t.name, type: t.type, enabled: t.enabled, input: t.input ?? '',
+  concurrencyPolicy: t.concurrencyPolicy, maxAttempts: t.maxAttempts,
+  cronExpression: t.cronExpression, timeZone: t.timeZone,
+  nextRunAt: t.nextRunAt, lastRunAt: t.lastRunAt, lastStatus: t.lastStatus,
+  lastError: t.lastError, eventType: t.eventType,
+  sourceWorkflowId: t.sourceWorkflowId ? String(t.sourceWorkflowId) : undefined,
+  webhookTokenHash: t.webhookTokenHash, webhookSecretCipher: t.webhookSecretCipher,
+  createdAt: t.createdAt, updatedAt: t.updatedAt,
+});
+const toJob = (j: TriggerJobDoc): TriggerJobRecord => ({
+  id: String(j._id), organizationId: String(j.organizationId),
+  triggerId: String(j.triggerId), workflowId: String(j.workflowId),
+  ownerId: String(j.ownerId), status: j.status, source: j.source,
+  input: j.input ?? '', attempts: j.attempts, maxAttempts: j.maxAttempts,
+  runAt: j.runAt, leaseUntil: j.leaseUntil,
+  executionId: j.executionId ? String(j.executionId) : undefined,
+  eventId: j.eventId ? String(j.eventId) : undefined,
+  idempotencyKey: j.idempotencyKey, lastError: j.lastError,
+  finishedAt: j.finishedAt, createdAt: j.createdAt, updatedAt: j.updatedAt,
+});
+const toEvent = (e: TriggerEventDoc): TriggerEventRecordInternal => ({
+  id: String(e._id), organizationId: String(e.organizationId), type: e.type,
+  payload: e.payload ?? {},
+  sourceWorkflowId: e.sourceWorkflowId ? String(e.sourceWorkflowId) : undefined,
+  status: e.status,
+  matchedTriggerIds: (e.matchedTriggerIds ?? []).map(String),
+  jobIds: (e.jobIds ?? []).map(String),
+  idempotencyKey: e.idempotencyKey, error: e.error,
+  fanoutToken: e.fanoutToken, fanoutLeaseUntil: e.fanoutLeaseUntil,
+  createdAt: e.createdAt, updatedAt: e.updatedAt,
+});
+
+/** $set/$unset split so clearing optional fields really clears them. */
+function splitPatch(patch: Record<string, unknown>): Record<string, unknown> {
+  const $set: Record<string, unknown> = {};
+  const $unset: Record<string, ''> = {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) $unset[key] = '';
+    else $set[key] = value;
+  }
+  const update: Record<string, unknown> = {};
+  if (Object.keys($set).length > 0) update.$set = $set;
+  if (Object.keys($unset).length > 0) update.$unset = $unset;
+  return update;
+}
+const isDuplicateKey = (err: unknown): boolean =>
+  typeof err === 'object' && err !== null && (err as { code?: number }).code === 11000;
+
+export class MongooseWorkflowTriggerRepository implements WorkflowTriggerRepository {
+  async create(input: Omit<WorkflowTriggerRecord, 'id' | 'createdAt' | 'updatedAt'>) {
+    const t = await WorkflowTriggerModel.create({
+      ...input,
+      organizationId: oid(input.organizationId), workflowId: oid(input.workflowId),
+      ownerId: oid(input.ownerId),
+      sourceWorkflowId: input.sourceWorkflowId && isValidId(input.sourceWorkflowId)
+        ? oid(input.sourceWorkflowId) : undefined,
+    });
+    return toTrigger(t);
+  }
+  async findById(organizationId: string, id: string) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const t = await WorkflowTriggerModel.findOne({
+      _id: oid(id), organizationId: oid(organizationId),
+    }).lean();
+    return t ? toTrigger(t as WorkflowTriggerDoc) : null;
+  }
+  async findByWebhookTokenHash(tokenHash: string) {
+    const t = await WorkflowTriggerModel.findOne({ webhookTokenHash: tokenHash }).lean();
+    return t ? toTrigger(t as WorkflowTriggerDoc) : null;
+  }
+  async list(organizationId: string, page: number, limit: number, workflowId?: string) {
+    if (!isValidId(organizationId)) return { items: [], total: 0 };
+    if (workflowId !== undefined && !isValidId(workflowId)) return { items: [], total: 0 };
+    const filter: Record<string, unknown> = { organizationId: oid(organizationId) };
+    if (workflowId !== undefined) filter.workflowId = oid(workflowId);
+    const [total, rows] = await Promise.all([
+      WorkflowTriggerModel.countDocuments(filter),
+      WorkflowTriggerModel.find(filter).sort({ createdAt: -1 })
+        .skip((page - 1) * limit).limit(limit).lean(),
+    ]);
+    return { items: rows.map((r) => toTrigger(r as WorkflowTriggerDoc)), total };
+  }
+  async update(organizationId: string, id: string, patch: WorkflowTriggerPatch) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const { sourceWorkflowId, ...rest } = patch;
+    const normalized: Record<string, unknown> = { ...rest };
+    if ('sourceWorkflowId' in patch) {
+      normalized.sourceWorkflowId = sourceWorkflowId && isValidId(sourceWorkflowId)
+        ? oid(sourceWorkflowId) : undefined;
+    }
+    const t = await WorkflowTriggerModel.findOneAndUpdate(
+      { _id: oid(id), organizationId: oid(organizationId) },
+      splitPatch(normalized), { new: true },
+    ).lean();
+    return t ? toTrigger(t as WorkflowTriggerDoc) : null;
+  }
+  async delete(organizationId: string, id: string) {
+    if (!isValidId(organizationId) || !isValidId(id)) return false;
+    const r = await WorkflowTriggerModel.deleteOne({
+      _id: oid(id), organizationId: oid(organizationId),
+    });
+    return r.deletedCount > 0;
+  }
+  async deleteByWorkflow(organizationId: string, workflowId: string) {
+    if (!isValidId(organizationId) || !isValidId(workflowId)) return 0;
+    const r = await WorkflowTriggerModel.deleteMany({
+      organizationId: oid(organizationId), workflowId: oid(workflowId),
+    });
+    return r.deletedCount;
+  }
+  async listDueSchedules(now: Date, limit: number) {
+    const rows = await WorkflowTriggerModel.find({
+      type: 'schedule', enabled: true, nextRunAt: { $lte: now },
+    }).sort({ nextRunAt: 1 }).limit(limit).lean();
+    return rows.map((r) => toTrigger(r as WorkflowTriggerDoc));
+  }
+  async claimScheduleOccurrence(
+    organizationId: string, id: string, expectedNextRunAt: Date, patch: WorkflowTriggerPatch,
+  ) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const t = await WorkflowTriggerModel.findOneAndUpdate(
+      {
+        _id: oid(id), organizationId: oid(organizationId),
+        type: 'schedule', enabled: true, nextRunAt: expectedNextRunAt,
+      },
+      splitPatch({ ...patch }), { new: true },
+    ).lean();
+    return t ? toTrigger(t as WorkflowTriggerDoc) : null;
+  }
+  async listEventTriggers(organizationId: string, eventType: string) {
+    if (!isValidId(organizationId)) return [];
+    const rows = await WorkflowTriggerModel.find({
+      organizationId: oid(organizationId), type: 'event', enabled: true, eventType,
+    }).lean();
+    return rows.map((r) => toTrigger(r as WorkflowTriggerDoc));
+  }
+}
+
+export class MongooseTriggerJobRepository implements TriggerJobRepository {
+  async createIdempotent(input: Omit<TriggerJobRecord, 'id' | 'createdAt' | 'updatedAt'>) {
+    try {
+      const j = await TriggerJobModel.create({
+        ...input,
+        organizationId: oid(input.organizationId), triggerId: oid(input.triggerId),
+        workflowId: oid(input.workflowId), ownerId: oid(input.ownerId),
+        executionId: input.executionId && isValidId(input.executionId) ? oid(input.executionId) : undefined,
+        eventId: input.eventId && isValidId(input.eventId) ? oid(input.eventId) : undefined,
+      });
+      return { job: toJob(j), created: true };
+    } catch (err) {
+      if (!isDuplicateKey(err)) throw err;
+      const existing = await TriggerJobModel.findOne({
+        organizationId: oid(input.organizationId), idempotencyKey: input.idempotencyKey,
+      }).lean();
+      if (!existing) throw err;
+      return { job: toJob(existing as TriggerJobDoc), created: false };
+    }
+  }
+  async findById(organizationId: string, id: string) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const j = await TriggerJobModel.findOne({
+      _id: oid(id), organizationId: oid(organizationId),
+    }).lean();
+    return j ? toJob(j as TriggerJobDoc) : null;
+  }
+  async listForTrigger(organizationId: string, triggerId: string, page: number, limit: number) {
+    if (!isValidId(organizationId) || !isValidId(triggerId)) return { items: [], total: 0 };
+    const filter = { organizationId: oid(organizationId), triggerId: oid(triggerId) };
+    const [total, rows] = await Promise.all([
+      TriggerJobModel.countDocuments(filter),
+      TriggerJobModel.find(filter).sort({ createdAt: -1 })
+        .skip((page - 1) * limit).limit(limit).lean(),
+    ]);
+    return { items: rows.map((r) => toJob(r as TriggerJobDoc)), total };
+  }
+  async update(organizationId: string, id: string, patch: TriggerJobPatch) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const { executionId, ...rest } = patch;
+    const normalized: Record<string, unknown> = { ...rest };
+    if ('executionId' in patch) {
+      normalized.executionId = executionId && isValidId(executionId) ? oid(executionId) : undefined;
+    }
+    const j = await TriggerJobModel.findOneAndUpdate(
+      { _id: oid(id), organizationId: oid(organizationId) },
+      splitPatch(normalized), { new: true },
+    ).lean();
+    return j ? toJob(j as TriggerJobDoc) : null;
+  }
+  async claimNextDue(now: Date, leaseUntil: Date) {
+    const j = await TriggerJobModel.findOneAndUpdate(
+      {
+        $or: [
+          { status: 'queued', runAt: { $lte: now } },
+          // Worker died mid-dispatch: lease expired, reclaim the job.
+          { status: 'running', leaseUntil: { $lte: now } },
+        ],
+      },
+      { $set: { status: 'running', leaseUntil }, $inc: { attempts: 1 } },
+      { new: true, sort: { runAt: 1 } },
+    ).lean();
+    return j ? toJob(j as TriggerJobDoc) : null;
+  }
+  async deleteByTrigger(organizationId: string, triggerId: string) {
+    if (!isValidId(organizationId) || !isValidId(triggerId)) return 0;
+    const r = await TriggerJobModel.deleteMany({
+      organizationId: oid(organizationId), triggerId: oid(triggerId),
+    });
+    return r.deletedCount;
+  }
+  async deleteByWorkflow(organizationId: string, workflowId: string) {
+    if (!isValidId(organizationId) || !isValidId(workflowId)) return 0;
+    const r = await TriggerJobModel.deleteMany({
+      organizationId: oid(organizationId), workflowId: oid(workflowId),
+    });
+    return r.deletedCount;
+  }
+}
+
+export class MongooseTriggerEventRepository implements TriggerEventRepository {
+  async createIdempotent(input: Omit<TriggerEventRecordInternal, 'id' | 'createdAt' | 'updatedAt'>) {
+    try {
+      const e = await TriggerEventModel.create({
+        ...input,
+        organizationId: oid(input.organizationId),
+        sourceWorkflowId: input.sourceWorkflowId && isValidId(input.sourceWorkflowId)
+          ? oid(input.sourceWorkflowId) : undefined,
+        matchedTriggerIds: input.matchedTriggerIds.filter(isValidId).map(oid),
+        jobIds: input.jobIds.filter(isValidId).map(oid),
+      });
+      return { event: toEvent(e), created: true };
+    } catch (err) {
+      if (!isDuplicateKey(err) || !input.idempotencyKey) throw err;
+      const existing = await TriggerEventModel.findOne({
+        organizationId: oid(input.organizationId), idempotencyKey: input.idempotencyKey,
+      }).lean();
+      if (!existing) throw err;
+      return { event: toEvent(existing as TriggerEventDoc), created: false };
+    }
+  }
+  async update(
+    organizationId: string, id: string,
+    patch: Partial<Pick<TriggerEventRecordInternal, 'status' | 'matchedTriggerIds' | 'jobIds' | 'error'>>,
+  ) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const normalized: Record<string, unknown> = { ...patch };
+    if (patch.matchedTriggerIds) normalized.matchedTriggerIds = patch.matchedTriggerIds.filter(isValidId).map(oid);
+    if (patch.jobIds) normalized.jobIds = patch.jobIds.filter(isValidId).map(oid);
+    const e = await TriggerEventModel.findOneAndUpdate(
+      { _id: oid(id), organizationId: oid(organizationId) },
+      splitPatch(normalized), { new: true },
+    ).lean();
+    return e ? toEvent(e as TriggerEventDoc) : null;
+  }
+  async claimFanout(
+    organizationId: string, id: string, token: string, now: Date, leaseUntil: Date,
+  ) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const e = await TriggerEventModel.findOneAndUpdate(
+      {
+        _id: oid(id), organizationId: oid(organizationId),
+        status: { $in: ['pending', 'failed'] },
+        $or: [
+          { fanoutLeaseUntil: { $exists: false } },
+          { fanoutLeaseUntil: { $lte: now } },
+          { fanoutToken: token },
+        ],
+      },
+      { $set: { status: 'pending', fanoutToken: token, fanoutLeaseUntil: leaseUntil } },
+      { new: true },
+    ).lean();
+    return e ? toEvent(e as TriggerEventDoc) : null;
+  }
+  async addFanoutProgress(
+    organizationId: string, id: string, triggerIds: string[], jobIds: string[],
+  ) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const $addToSet: Record<string, unknown> = {};
+    const triggers = triggerIds.filter(isValidId).map(oid);
+    const jobs = jobIds.filter(isValidId).map(oid);
+    if (triggers.length > 0) $addToSet.matchedTriggerIds = { $each: triggers };
+    if (jobs.length > 0) $addToSet.jobIds = { $each: jobs };
+    if (Object.keys($addToSet).length === 0) return null;
+    const e = await TriggerEventModel.findOneAndUpdate(
+      { _id: oid(id), organizationId: oid(organizationId) },
+      { $addToSet }, { new: true },
+    ).lean();
+    return e ? toEvent(e as TriggerEventDoc) : null;
+  }
+  async finishFanout(
+    organizationId: string, id: string, token: string,
+    status: 'processed' | 'no_matching_triggers' | 'failed', error?: string,
+  ) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const e = await TriggerEventModel.findOneAndUpdate(
+      { _id: oid(id), organizationId: oid(organizationId), fanoutToken: token },
+      splitPatch({
+        status, error, fanoutToken: undefined, fanoutLeaseUntil: undefined,
+      }),
+      { new: true },
+    ).lean();
+    return e ? toEvent(e as TriggerEventDoc) : null;
+  }
+  async list(organizationId: string, page: number, limit: number) {
+    if (!isValidId(organizationId)) return { items: [], total: 0 };
+    const filter = { organizationId: oid(organizationId) };
+    const [total, rows] = await Promise.all([
+      TriggerEventModel.countDocuments(filter),
+      TriggerEventModel.find(filter).sort({ createdAt: -1 })
+        .skip((page - 1) * limit).limit(limit).lean(),
+    ]);
+    return { items: rows.map((r) => toEvent(r as TriggerEventDoc)), total };
   }
 }

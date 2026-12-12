@@ -20,8 +20,10 @@ import {
   MongooseKnowledgeBaseRepository, MongooseKnowledgeDocumentRepository,
   MongooseMembershipRepository, MongooseMemoryRepository, MongooseMessageRepository,
   MongooseOrganizationRepository, MongooseRefreshTokenStore, MongooseToolApprovalRepository,
-  MongooseCheckpointStorage, MongooseToolSettingRepository, MongooseUserRepository,
+  MongooseCheckpointStorage, MongooseToolSettingRepository,
+  MongooseTriggerEventRepository, MongooseTriggerJobRepository, MongooseUserRepository,
   MongooseWorkflowExecutionRepository, MongooseWorkflowRepository,
+  MongooseWorkflowTriggerRepository,
 } from './repositories.js';
 
 async function main(): Promise<void> {
@@ -58,6 +60,9 @@ async function main(): Promise<void> {
     workflows: new MongooseWorkflowRepository(),
     workflowExecutions: new MongooseWorkflowExecutionRepository(),
     workflowCheckpoints: new MongooseCheckpointStorage(),
+    workflowTriggers: new MongooseWorkflowTriggerRepository(),
+    triggerJobs: new MongooseTriggerJobRepository(),
+    triggerEvents: new MongooseTriggerEventRepository(),
     readiness: { mongo: mongoReady, redis: () => redisPing(redis) },
   });
 

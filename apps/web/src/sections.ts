@@ -4,6 +4,7 @@ import {
   LayoutDashboard,
   Library,
   Settings,
+  CalendarClock,
   Workflow,
   Wrench,
   type LucideIcon,
@@ -13,6 +14,7 @@ export type SectionId =
   | 'overview'
   | 'agents'
   | 'workflows'
+  | 'triggers'
   | 'knowledge'
   | 'tools'
   | 'memory'
@@ -60,6 +62,16 @@ export const SECTIONS: Section[] = [
     tagline: 'Automate multi-step agent tasks',
     description:
       'Workflows chain agents, LLMs, tools, knowledge and memory into repeatable automations, orchestrated by LangGraph with conditional branches, human approval and live execution monitoring.',
+    status: 'Available',
+    upcoming: [],
+  },
+  {
+    id: 'triggers',
+    label: 'Triggers',
+    icon: CalendarClock,
+    tagline: 'Run workflows automatically',
+    description:
+      'Schedule workflows with cron expressions and time zones, receive signed webhooks, or react to internal and external events — with a durable job queue, retries and dead-letter handling.',
     status: 'Available',
     upcoming: [],
   },

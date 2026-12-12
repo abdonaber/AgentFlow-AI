@@ -1,0 +1,616 @@
+import { createHmac } from 'node:crypto';
+import request from 'supertest';
+import { describe, expect, it } from 'vitest';
+import type { WorkflowDefinition } from '@agentflow/shared';
+import { createApp } from '../app.js';
+import { CronError, nextCronOccurrence, parseCron } from '../triggers/cron.js';
+import type { TriggerService } from '../triggers/service.js';
+import {
+  makeDeps, makeFakeEmbedder, makeFakeProviderFactory, testConfig,
+} from './helpers.js';
+
+/**
+ * Phase 6 tests. The LLM provider is a TEST ONLY fake; repositories are
+ * in-memory mirrors of the Mongo semantics (atomic claims, unique
+ * idempotency). These prove scheduling/webhook/event/queue logic and
+ * isolation — not a live Mongo/Redis/provider integration.
+ */
+function makeApp() {
+  const deps = makeDeps(testConfig({ TRIGGER_RETRY_BASE_MS: '100' }));
+  const fake = makeFakeProviderFactory();
+  const app = createApp({
+    ...deps,
+    readiness: { mongo: () => true, redis: () => true },
+    providerFactory: fake.factory,
+    embedder: makeFakeEmbedder(),
+    sseHeartbeatMs: 50,
+  });
+  const triggers = app.locals.triggerService as TriggerService;
+  return { app, deps, fake, triggers };
+}
+type App = ReturnType<typeof makeApp>['app'];
+type Headers = Record<string, string>;
+
+async function registerUser(app: App, email: string, org: string) {
+  const res = await request(app).post('/api/v1/auth/register')
+    .send({ name: 'User', email, password: 'long-enough-123', organizationName: org }).expect(201);
+  const { tokens, organization, user } = res.body.data;
+  return {
+    tokens, organization, user,
+    headers: { authorization: `Bearer ${tokens.accessToken}`, 'x-organization-id': organization.id } as Headers,
+  };
+}
+const step = (id: string, type: string, config: Record<string, unknown> = {}) =>
+  ({ id, type, name: id, config });
+const edge = (from: string, to: string, label?: string) =>
+  ({ id: `${from}-${to}-${label ?? 'x'}`, from, to, label });
+
+function calcDefinition(): WorkflowDefinition {
+  return {
+    steps: [
+      step('start', 'start'),
+      step('calc', 'tool', { toolName: 'calculator', toolArgs: { expression: '6*7' } }),
+      step('end', 'end'),
+    ] as WorkflowDefinition['steps'],
+    edges: [edge('start', 'calc'), edge('calc', 'end')],
+  };
+}
+function approvalDefinition(): WorkflowDefinition {
+  return {
+    steps: [
+      step('start', 'start'),
+      step('approve', 'human_approval', { approvalMessage: 'Proceed?' }),
+      step('calc', 'tool', { toolName: 'calculator', toolArgs: { expression: '2+2' } }),
+      step('end', 'end'),
+    ] as WorkflowDefinition['steps'],
+    edges: [edge('start', 'approve'), edge('approve', 'calc'), edge('calc', 'end')],
+  };
+}
+async function createWorkflow(app: App, headers: Headers, definition = calcDefinition()) {
+  const res = await request(app).post('/api/v1/workflows').set(headers)
+    .send({ name: 'Flow', description: '', definition }).expect(201);
+  return res.body.data;
+}
+async function waitExecution(app: App, headers: Headers, executionId: string) {
+  for (let i = 0; i < 100; i += 1) {
+    const res = await request(app).get(`/api/v1/workflow-executions/${executionId}`)
+      .set(headers).expect(200);
+    if (['completed', 'failed', 'cancelled', 'waiting_approval'].includes(res.body.data.status)) {
+      return res.body.data;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error('execution did not settle');
+}
+
+/* ------------------------------------------------------------------ cron */
+describe('cron parsing and time zones', () => {
+  const next = (expr: string, tz: string, after: string) =>
+    nextCronOccurrence(parseCron(expr), tz, new Date(after)).toISOString();
+
+  it('computes daily/weekly/monthly occurrences in the given zone', () => {
+    expect(next('0 9 * * *', 'Asia/Dubai', '2026-12-12T00:00:00Z'))
+      .toBe('2026-12-12T05:00:00.000Z');
+    expect(next('0 9 * * MON-FRI', 'Europe/London', '2026-12-12T10:00:00Z'))
+      .toBe('2026-12-14T09:00:00.000Z');
+    expect(next('30 8 1 * *', 'UTC', '2026-12-12T00:00:00Z'))
+      .toBe('2027-01-01T08:30:00.000Z');
+    expect(next('*/15 * * * *', 'UTC', '2026-01-01T00:07:30Z'))
+      .toBe('2026-01-01T00:15:00.000Z');
+    expect(next('0 0 29 2 *', 'UTC', '2026-01-01T00:00:00Z'))
+      .toBe('2028-02-29T00:00:00.000Z');
+  });
+
+  it('handles DST: gap times are skipped, fold times fire once (first)', () => {
+    // 2026-03-08 02:30 does not exist in New York (spring forward).
+    expect(next('30 2 * * *', 'America/New_York', '2026-03-07T12:00:00Z'))
+      .toBe('2026-03-09T06:30:00.000Z');
+    // 2026-11-01 01:30 happens twice; first occurrence (EDT) wins.
+    expect(next('30 1 * * *', 'America/New_York', '2026-10-31T12:00:00Z'))
+      .toBe('2026-11-01T05:30:00.000Z');
+    // After the first fold occurrence, the next is the following day —
+    // never the repeated wall time.
+    expect(next('30 1 * * *', 'America/New_York', '2026-11-01T05:30:00Z'))
+      .toBe('2026-11-02T06:30:00.000Z');
+  });
+
+  it('rejects invalid expressions and zones', () => {
+    expect(() => parseCron('61 * * * *')).toThrow(CronError);
+    expect(() => parseCron('* * * *')).toThrow(CronError);
+    expect(() => parseCron('0 9 * FOO *')).toThrow(CronError);
+    expect(() => nextCronOccurrence(parseCron('0 9 * * *'), 'Not/AZone', new Date()))
+      .toThrow(CronError);
+  });
+});
+
+/* -------------------------------------------------------------- schedule */
+describe('schedule triggers', () => {
+  it('creates, computes next run, fires once per occurrence across concurrent ticks, and survives a restart', async () => {
+    const { app, deps, triggers } = makeApp();
+    const user = await registerUser(app, 'sched@example.com', 'Sched Org');
+    const workflow = await createWorkflow(app, user.headers);
+    const res = await request(app).post('/api/v1/triggers').set(user.headers)
+      .send({
+        workflowId: workflow.id, name: 'Daily', type: 'schedule',
+        cronExpression: '0 9 * * *', timeZone: 'Asia/Dubai', input: 'daily run',
+      }).expect(201);
+    const trigger = res.body.data.trigger;
+    expect(trigger.nextRunAt).toBeTruthy();
+    expect(new Date(trigger.nextRunAt).getUTCHours()).toBe(5);
+
+    // Force due, then race two ticks (two instances): one job, one run.
+    const record = deps.workflowTriggers.rows.get(trigger.id)!;
+    record.nextRunAt = new Date(Date.now() - 1000);
+    await Promise.all([triggers.tick(), triggers.tick()]);
+    const jobs = [...deps.triggerJobs.rows.values()];
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]!.status).toBe('succeeded');
+    expect(jobs[0]!.executionId).toBeTruthy();
+    const execution = await waitExecution(app, user.headers, jobs[0]!.executionId!);
+    expect(execution.status).toBe('completed');
+    expect(execution.input).toBe('daily run');
+
+    // Restart simulation: a fresh service over the same durable stores
+    // sees the advanced nextRunAt and does not re-fire the occurrence.
+    const { TriggerService } = await import('../triggers/service.js');
+    const restarted = new TriggerService({
+      triggers: deps.workflowTriggers, jobs: deps.triggerJobs, events: deps.triggerEvents,
+      workflows: deps.workflows, executions: deps.workflowExecutions,
+      workflowService: (app.locals as { workflowService?: never }).workflowService as never
+        ?? (triggers as unknown as { deps: { workflowService: never } }).deps.workflowService,
+      secretKeyMaterial: 'test', concurrency: 5, retryBaseMs: 100,
+    });
+    const result = await restarted.tick();
+    expect(result.schedulesFired).toBe(0);
+    expect([...deps.triggerJobs.rows.values()]).toHaveLength(1);
+    expect(record.nextRunAt!.getTime()).toBeGreaterThan(Date.now());
+    expect(record.lastStatus).toBe('succeeded');
+  });
+
+  it('rejects invalid cron/zone and disabled schedules do not fire', async () => {
+    const { app, deps, triggers } = makeApp();
+    const user = await registerUser(app, 'bad@example.com', 'Bad Org');
+    const workflow = await createWorkflow(app, user.headers);
+    await request(app).post('/api/v1/triggers').set(user.headers)
+      .send({
+        workflowId: workflow.id, name: 'Bad', type: 'schedule',
+        cronExpression: '99 9 * * *', timeZone: 'UTC',
+      }).expect(422);
+    await request(app).post('/api/v1/triggers').set(user.headers)
+      .send({
+        workflowId: workflow.id, name: 'Bad zone', type: 'schedule',
+        cronExpression: '0 9 * * *', timeZone: 'Mars/Olympus',
+      }).expect(422);
+    const res = await request(app).post('/api/v1/triggers').set(user.headers)
+      .send({
+        workflowId: workflow.id, name: 'Off', type: 'schedule', enabled: false,
+        cronExpression: '0 9 * * *', timeZone: 'UTC',
+      }).expect(201);
+    expect(res.body.data.trigger.nextRunAt).toBeUndefined();
+    const record = deps.workflowTriggers.rows.get(res.body.data.trigger.id)!;
+    record.nextRunAt = new Date(Date.now() - 1000);
+    await triggers.tick();
+    expect([...deps.triggerJobs.rows.values()]).toHaveLength(0);
+  });
+});
+
+/* --------------------------------------------------------------- webhook */
+describe('webhook triggers', () => {
+  it('authenticates by HMAC, dedupes replays, never exposes the secret again, and rotation revokes old credentials', async () => {
+    const { app, deps, triggers } = makeApp();
+    const user = await registerUser(app, 'hook@example.com', 'Hook Org');
+    const workflow = await createWorkflow(app, user.headers);
+    const res = await request(app).post('/api/v1/triggers').set(user.headers)
+      .send({ workflowId: workflow.id, name: 'Hook', type: 'webhook' }).expect(201);
+    const { trigger, webhook } = res.body.data;
+    expect(webhook.secret).toMatch(/^whsec_/);
+    expect(webhook.webhookPath).toMatch(/^\/api\/v1\/webhooks\//);
+    // Secret is encrypted at rest, not stored in plaintext.
+    const stored = deps.workflowTriggers.rows.get(trigger.id)!;
+    expect(stored.webhookSecretCipher).not.toContain(webhook.secret);
+    // Later reads never include secret or token hash.
+    const listed = await request(app).get('/api/v1/triggers').set(user.headers).expect(200);
+    expect(JSON.stringify(listed.body)).not.toContain(webhook.secret);
+    expect(JSON.stringify(listed.body)).not.toContain('webhookSecretCipher');
+
+    const payload = JSON.stringify({ input: 'from webhook' });
+    const sign = (secret: string, body: string) =>
+      `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`;
+    // Bad signature and unknown token are rejected.
+    await request(app).post(webhook.webhookPath)
+      .set('content-type', 'application/json')
+      .set('x-agentflow-signature', sign('wrong', payload))
+      .send(payload).expect(401);
+    await request(app).post('/api/v1/webhooks/unknown-token')
+      .set('content-type', 'application/json')
+      .set('x-agentflow-signature', sign(webhook.secret, payload))
+      .send(payload).expect(404);
+    // Valid delivery accepted; exact replay deduped by idempotency.
+    const first = await request(app).post(webhook.webhookPath)
+      .set('content-type', 'application/json')
+      .set('x-agentflow-signature', sign(webhook.secret, payload))
+      .set('x-idempotency-key', 'delivery-1')
+      .send(payload).expect(202);
+    expect(first.body.data.accepted).toBe(true);
+    const replay = await request(app).post(webhook.webhookPath)
+      .set('content-type', 'application/json')
+      .set('x-agentflow-signature', sign(webhook.secret, payload))
+      .set('x-idempotency-key', 'delivery-1')
+      .send(payload).expect(200);
+    expect(replay.body.data.duplicate).toBe(true);
+    expect(replay.body.data.jobId).toBe(first.body.data.jobId);
+
+    await triggers.tick();
+    const jobs = [...deps.triggerJobs.rows.values()];
+    expect(jobs).toHaveLength(1);
+    const execution = await waitExecution(app, user.headers, jobs[0]!.executionId!);
+    expect(execution.status).toBe('completed');
+    expect(execution.input).toBe('from webhook');
+
+    // Rotation: old path/secret die immediately.
+    const rotated = await request(app)
+      .post(`/api/v1/triggers/${trigger.id}/rotate-webhook-secret`)
+      .set(user.headers).send({}).expect(200);
+    expect(rotated.body.data.secret).not.toBe(webhook.secret);
+    await request(app).post(webhook.webhookPath)
+      .set('content-type', 'application/json')
+      .set('x-agentflow-signature', sign(webhook.secret, payload))
+      .send(payload).expect(404);
+  });
+});
+
+/* ---------------------------------------------------------------- events */
+describe('event triggers and dispatcher', () => {
+  it('dispatches external events to matching triggers only, with idempotency and an event log', async () => {
+    const { app, deps, triggers } = makeApp();
+    const user = await registerUser(app, 'evt@example.com', 'Evt Org');
+    const workflow = await createWorkflow(app, user.headers);
+    await request(app).post('/api/v1/triggers').set(user.headers)
+      .send({
+        workflowId: workflow.id, name: 'On signup', type: 'event',
+        eventType: 'user.signed_up',
+      }).expect(201);
+    const res = await request(app).post('/api/v1/events').set(user.headers)
+      .send({ type: 'user.signed_up', payload: { input: 'welcome' }, idempotencyKey: 'evt-key-1' })
+      .expect(202);
+    expect(res.body.data.status).toBe('processed');
+    expect(res.body.data.jobIds).toHaveLength(1);
+    // Replay with same key: same event, no second job.
+    const replay = await request(app).post('/api/v1/events').set(user.headers)
+      .send({ type: 'user.signed_up', payload: { input: 'welcome' }, idempotencyKey: 'evt-key-1' })
+      .expect(202);
+    expect(replay.body.data.id).toBe(res.body.data.id);
+    expect([...deps.triggerJobs.rows.values()]).toHaveLength(1);
+    // Unmatched event is logged honestly; workflow.* cannot be forged.
+    const unmatched = await request(app).post('/api/v1/events').set(user.headers)
+      .send({ type: 'nothing.matches', payload: {} }).expect(202);
+    expect(unmatched.body.data.status).toBe('no_matching_triggers');
+    await request(app).post('/api/v1/events').set(user.headers)
+      .send({ type: 'workflow.completed', payload: {} }).expect(403);
+
+    await triggers.tick();
+    const job = [...deps.triggerJobs.rows.values()][0]!;
+    const execution = await waitExecution(app, user.headers, job.executionId!);
+    expect(execution.status).toBe('completed');
+    expect(execution.input).toBe('welcome');
+    const log = await request(app).get('/api/v1/events').set(user.headers).expect(200);
+    expect(log.body.data.items.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('workflow.completed internal event fires a chained workflow without loops', async () => {
+    const { app, deps, triggers } = makeApp();
+    const user = await registerUser(app, 'chain@example.com', 'Chain Org');
+    const first = await createWorkflow(app, user.headers);
+    const second = await createWorkflow(app, user.headers);
+    await request(app).post('/api/v1/triggers').set(user.headers)
+      .send({
+        workflowId: second.id, name: 'After first', type: 'event',
+        eventType: 'workflow.completed', sourceWorkflowId: first.id,
+        concurrencyPolicy: 'allow',
+      }).expect(201);
+    const run = await request(app).post(`/api/v1/workflows/${first.id}/run`)
+      .set(user.headers).send({ input: 'go' }).expect(202);
+    await waitExecution(app, user.headers, run.body.data.id);
+    // Dispatcher callback is async; wait for the chained job to appear.
+    for (let i = 0; i < 50 && deps.triggerJobs.rows.size === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(deps.triggerJobs.rows.size).toBe(1);
+    await triggers.tick();
+    const job = [...deps.triggerJobs.rows.values()][0]!;
+    expect(job.workflowId).toBe(second.id);
+    const chained = await waitExecution(app, user.headers, job.executionId!);
+    expect(chained.status).toBe('completed');
+    // Second workflow completing must not re-trigger itself.
+    await new Promise((r) => setTimeout(r, 150));
+    expect(deps.triggerJobs.rows.size).toBe(1);
+  });
+});
+
+/* ------------------------------------------- reliability: retry / DLQ */
+describe('job reliability', () => {
+  it('retries dispatch failures with backoff, dead-letters, and manual retry recovers', async () => {
+    const { app, deps, triggers } = makeApp();
+    const user = await registerUser(app, 'retry@example.com', 'Retry Org');
+    const workflow = await createWorkflow(app, user.headers);
+    const res = await request(app).post('/api/v1/triggers').set(user.headers)
+      .send({ workflowId: workflow.id, name: 'Manual', type: 'manual', maxAttempts: 2 })
+      .expect(201);
+    const triggerId = res.body.data.trigger.id;
+    // Break dispatch: delete the workflow definition validity by removing
+    // the workflow record (startRun then fails before creating a run).
+    const saved = deps.workflows.rows.get(workflow.id)!;
+    deps.workflows.rows.delete(workflow.id);
+    const fired = await request(app).post(`/api/v1/triggers/${triggerId}/fire`)
+      .set(user.headers).send({ input: 'x', idempotencyKey: 'fire-key-1' }).expect(202);
+    const jobId = fired.body.data.id;
+    await triggers.tick();
+    let job = deps.triggerJobs.rows.get(jobId)!;
+    expect(job.status).toBe('queued'); // retry scheduled with backoff
+    expect(job.attempts).toBe(1);
+    expect(job.runAt.getTime()).toBeGreaterThan(Date.now());
+    job.runAt = new Date(Date.now() - 1000);
+    await triggers.tick();
+    job = deps.triggerJobs.rows.get(jobId)!;
+    expect(job.status).toBe('dead_letter');
+    expect(job.attempts).toBe(2);
+    expect(job.lastError).toBeTruthy();
+    // Restore and manually retry from dead-letter.
+    deps.workflows.rows.set(workflow.id, saved);
+    await request(app).post(`/api/v1/trigger-jobs/${jobId}/retry`)
+      .set(user.headers).send({}).expect(202);
+    await triggers.tick();
+    job = deps.triggerJobs.rows.get(jobId)!;
+    expect(job.status).toBe('succeeded');
+    const execution = await waitExecution(app, user.headers, job.executionId!);
+    expect(execution.status).toBe('completed');
+  });
+
+  it('skip_if_running policy skips overlapping firings; expired leases are reclaimed', async () => {
+    const { app, deps, triggers } = makeApp();
+    const user = await registerUser(app, 'skip@example.com', 'Skip Org');
+    const workflow = await createWorkflow(app, user.headers, approvalDefinition());
+    const res = await request(app).post('/api/v1/triggers').set(user.headers)
+      .send({ workflowId: workflow.id, name: 'Manual', type: 'manual' }).expect(201);
+    const triggerId = res.body.data.trigger.id;
+    await request(app).post(`/api/v1/triggers/${triggerId}/fire`)
+      .set(user.headers).send({}).expect(202);
+    await triggers.tick();
+    const firstJob = [...deps.triggerJobs.rows.values()][0]!;
+    const waiting = await waitExecution(app, user.headers, firstJob.executionId!);
+    expect(waiting.status).toBe('waiting_approval');
+    // Second firing while the first waits for approval: skipped, and the
+    // approval gate is untouched (no bypass, no duplicate run).
+    await request(app).post(`/api/v1/triggers/${triggerId}/fire`)
+      .set(user.headers).send({}).expect(202);
+    await triggers.tick();
+    const jobs = [...deps.triggerJobs.rows.values()];
+    expect(jobs).toHaveLength(2);
+    expect(jobs[1]!.status).toBe('skipped');
+    expect([...deps.workflowExecutions.rows.values()]).toHaveLength(1);
+    // Approve: checkpoint resume completes the automatically-started run.
+    await request(app).post(`/api/v1/workflow-executions/${waiting.id}/approval`)
+      .set(user.headers).send({ decision: 'approve' }).expect(202);
+    const done = await waitExecution(app, user.headers, waiting.id);
+    expect(done.status).toBe('completed');
+
+    // Expired lease (worker died mid-dispatch) is reclaimed next tick.
+    const { job: stuck } = await deps.triggerJobs.createIdempotent({
+      organizationId: user.organization.id, triggerId, workflowId: workflow.id,
+      ownerId: user.user.id, status: 'running', source: 'manual', input: 'reclaim',
+      attempts: 1, maxAttempts: 3, runAt: new Date(Date.now() - 60_000),
+      leaseUntil: new Date(Date.now() - 1000), idempotencyKey: 'stuck-1',
+    });
+    await triggers.tick();
+    expect(deps.triggerJobs.rows.get(stuck.id)!.status).toBe('succeeded');
+  });
+});
+
+/* ------------------------------------------------------- tenant isolation */
+describe('trigger tenant isolation and RBAC', () => {
+  it('other organizations cannot read, modify, fire or retry triggers/jobs; members cannot modify others\' triggers', async () => {
+    const { app } = makeApp();
+    const alice = await registerUser(app, 'alice@example.com', 'Alice Org');
+    const bob = await registerUser(app, 'bob@example.com', 'Bob Org');
+    const workflow = await createWorkflow(app, alice.headers);
+    const res = await request(app).post('/api/v1/triggers').set(alice.headers)
+      .send({ workflowId: workflow.id, name: 'Hook', type: 'webhook' }).expect(201);
+    const triggerId = res.body.data.trigger.id;
+    await request(app).get(`/api/v1/triggers/${triggerId}`).set(bob.headers).expect(404);
+    await request(app).patch(`/api/v1/triggers/${triggerId}`).set(bob.headers)
+      .send({ enabled: false }).expect(404);
+    await request(app).post(`/api/v1/triggers/${triggerId}/fire`).set(bob.headers)
+      .send({}).expect(404);
+    await request(app).delete(`/api/v1/triggers/${triggerId}`).set(bob.headers).expect(404);
+    const bobList = await request(app).get('/api/v1/triggers').set(bob.headers).expect(200);
+    expect(bobList.body.data.items).toHaveLength(0);
+    // Bob cannot attach a trigger to Alice's workflow.
+    await request(app).post('/api/v1/triggers').set(bob.headers)
+      .send({ workflowId: workflow.id, name: 'Steal', type: 'manual' }).expect(404);
+    // Events dispatched in Bob's org never match Alice's triggers.
+    const evt = await request(app).post('/api/v1/events').set(bob.headers)
+      .send({ type: 'user.signed_up', payload: {} }).expect(202);
+    expect(evt.body.data.status).toBe('no_matching_triggers');
+  });
+});
+
+/* --------------------------------------- Codex review regressions (PR #7) */
+describe('trigger concurrency, fan-out recovery and deletion regressions', () => {
+  it('skip_if_running is atomic across a concurrent batch: one starts, the rest skip', async () => {
+    const { app, deps, triggers } = makeApp();
+    const user = await registerUser(app, 'batch@example.com', 'Batch Org');
+    // Approval workflow: the started execution stays active, so every
+    // later job must skip whether it loses the reservation or observes
+    // the active execution after the winner releases it.
+    const workflow = await createWorkflow(app, user.headers, approvalDefinition());
+    const res = await request(app).post('/api/v1/triggers').set(user.headers)
+      .send({ workflowId: workflow.id, name: 'Manual', type: 'manual' }).expect(201);
+    const triggerId = res.body.data.trigger.id;
+    for (let i = 0; i < 5; i += 1) {
+      await request(app).post(`/api/v1/triggers/${triggerId}/fire`)
+        .set(user.headers).send({ idempotencyKey: `batch-key-${i}` }).expect(202);
+    }
+    // One tick claims the whole batch (concurrency 5) and processes the
+    // jobs concurrently — the exact interleaving that used to let all
+    // of them observe zero active executions and all start.
+    await triggers.tick();
+    const jobs = [...deps.triggerJobs.rows.values()];
+    expect(jobs.filter((j) => j.status === 'succeeded')).toHaveLength(1);
+    expect(jobs.filter((j) => j.status === 'skipped')).toHaveLength(4);
+    expect([...deps.workflowExecutions.rows.values()]).toHaveLength(1);
+    // Reservation was released after dispatch, not leaked.
+    expect(deps.workflows.reservations.size).toBe(0);
+  });
+
+  it('run reservation: one holder, token-checked release, expired lease reclaim, missing workflow', async () => {
+    const { app, deps } = makeApp();
+    const user = await registerUser(app, 'lock@example.com', 'Lock Org');
+    const workflow = await createWorkflow(app, user.headers);
+    const org = user.organization.id;
+    const now = new Date();
+    const lease = new Date(now.getTime() + 60_000);
+    await expect(deps.workflows.tryAcquireRunReservation(org, workflow.id, 'a', now, lease))
+      .resolves.toBe('acquired');
+    await expect(deps.workflows.tryAcquireRunReservation(org, workflow.id, 'b', now, lease))
+      .resolves.toBe('held');
+    // Wrong token cannot release someone else's reservation.
+    await expect(deps.workflows.releaseRunReservation(org, workflow.id, 'b'))
+      .resolves.toBe(false);
+    await expect(deps.workflows.tryAcquireRunReservation(org, workflow.id, 'b', now, lease))
+      .resolves.toBe('held');
+    // After the lease expires (holder died) another worker reclaims it.
+    const later = new Date(now.getTime() + 61_000);
+    await expect(deps.workflows.tryAcquireRunReservation(
+      org, workflow.id, 'b', later, new Date(later.getTime() + 60_000)))
+      .resolves.toBe('acquired');
+    // The stale holder's release no longer clears the new reservation.
+    await expect(deps.workflows.releaseRunReservation(org, workflow.id, 'a'))
+      .resolves.toBe(false);
+    await expect(deps.workflows.releaseRunReservation(org, workflow.id, 'b'))
+      .resolves.toBe(true);
+    await expect(deps.workflows.tryAcquireRunReservation(org, 'missing-id', 'a', now, lease))
+      .resolves.toBe('missing');
+    // Cross-organization acquisition never touches the workflow.
+    await expect(deps.workflows.tryAcquireRunReservation('other-org', workflow.id, 'a', now, lease))
+      .resolves.toBe('missing');
+  });
+
+  it('event fan-out failure is resumable by idempotent retry without duplicating jobs', async () => {
+    const { app, deps, triggers } = makeApp();
+    const user = await registerUser(app, 'fanout@example.com', 'Fanout Org');
+    const first = await createWorkflow(app, user.headers);
+    const second = await createWorkflow(app, user.headers);
+    for (const workflow of [first, second]) {
+      await request(app).post('/api/v1/triggers').set(user.headers)
+        .send({
+          workflowId: workflow.id, name: 'On signup', type: 'event',
+          eventType: 'user.signed_up', concurrencyPolicy: 'allow',
+        }).expect(201);
+    }
+    // Fail the second enqueue of the first fan-out (simulated crash /
+    // transient store failure after the first job was inserted).
+    const original = deps.triggerJobs.createIdempotent.bind(deps.triggerJobs);
+    let calls = 0;
+    deps.triggerJobs.createIdempotent = async (input) => {
+      calls += 1;
+      if (calls === 2) throw new Error('store unavailable');
+      return original(input);
+    };
+    const failed = await triggers.dispatchEvent(user.organization.id, {
+      type: 'user.signed_up', payload: { input: 'welcome' },
+      idempotencyKey: 'fanout-key-1',
+    });
+    expect(failed.status).toBe('failed');
+    expect(failed.matchedTriggerIds).toHaveLength(2);
+    expect(failed.jobIds).toHaveLength(1);
+    expect([...deps.triggerJobs.rows.values()]).toHaveLength(1);
+    // Retry with the same key resumes the fan-out: the remaining job is
+    // inserted, the existing one is not duplicated.
+    deps.triggerJobs.createIdempotent = original;
+    const resumed = await triggers.dispatchEvent(user.organization.id, {
+      type: 'user.signed_up', payload: { input: 'welcome' },
+      idempotencyKey: 'fanout-key-1',
+    });
+    expect(resumed.id).toBe(failed.id);
+    expect(resumed.status).toBe('processed');
+    expect(resumed.jobIds).toHaveLength(2);
+    expect(new Set(resumed.jobIds).size).toBe(2);
+    expect([...deps.triggerJobs.rows.values()]).toHaveLength(2);
+    // A further replay of the finished event is a pure no-op.
+    const replay = await triggers.dispatchEvent(user.organization.id, {
+      type: 'user.signed_up', payload: { input: 'welcome' },
+      idempotencyKey: 'fanout-key-1',
+    });
+    expect(replay.status).toBe('processed');
+    expect([...deps.triggerJobs.rows.values()]).toHaveLength(2);
+    await triggers.tick();
+    expect([...deps.triggerJobs.rows.values()]
+      .every((j) => j.status === 'succeeded')).toBe(true);
+  });
+
+  it('a pending event left by a crash (expired fan-out lease) resumes on retry', async () => {
+    const { app, deps, triggers } = makeApp();
+    const user = await registerUser(app, 'crash@example.com', 'Crash Org');
+    const workflow = await createWorkflow(app, user.headers);
+    const res = await request(app).post('/api/v1/triggers').set(user.headers)
+      .send({
+        workflowId: workflow.id, name: 'On signup', type: 'event',
+        eventType: 'user.signed_up', concurrencyPolicy: 'allow',
+      }).expect(201);
+    // Durable state a crashed process would leave: event recorded,
+    // matched set persisted, fan-out claim held by the dead process.
+    const { event } = await deps.triggerEvents.createIdempotent({
+      organizationId: user.organization.id, type: 'user.signed_up',
+      payload: { input: 'welcome' }, status: 'pending',
+      matchedTriggerIds: [res.body.data.trigger.id], jobIds: [],
+      idempotencyKey: 'event:crash-key-1',
+      fanoutToken: 'dead-process',
+      fanoutLeaseUntil: new Date(Date.now() - 1000),
+    });
+    const resumed = await triggers.dispatchEvent(user.organization.id, {
+      type: 'user.signed_up', payload: { input: 'welcome' },
+      idempotencyKey: 'crash-key-1',
+    });
+    expect(resumed.id).toBe(event.id);
+    expect(resumed.status).toBe('processed');
+    expect(resumed.jobIds).toHaveLength(1);
+    expect([...deps.triggerJobs.rows.values()]).toHaveLength(1);
+  });
+
+  it('deleting a workflow removes more than 100 triggers and all their jobs', async () => {
+    const { app, deps, triggers } = makeApp();
+    const user = await registerUser(app, 'many@example.com', 'Many Org');
+    const workflow = await createWorkflow(app, user.headers);
+    const other = await createWorkflow(app, user.headers);
+    const org = user.organization.id;
+    for (let i = 0; i < 105; i += 1) {
+      const trigger = await deps.workflowTriggers.create({
+        organizationId: org, workflowId: workflow.id, ownerId: user.user.id,
+        name: `Sched ${i}`, type: 'schedule', enabled: true, input: '',
+        concurrencyPolicy: 'skip_if_running', maxAttempts: 3,
+        cronExpression: '0 9 * * *', timeZone: 'UTC',
+        nextRunAt: new Date(Date.now() - 1000),
+      });
+      await deps.triggerJobs.createIdempotent({
+        organizationId: org, triggerId: trigger.id, workflowId: workflow.id,
+        ownerId: user.user.id, status: 'queued', source: 'schedule', input: '',
+        attempts: 0, maxAttempts: 3, runAt: new Date(),
+        idempotencyKey: `many-${i}`,
+      });
+    }
+    const survivor = await deps.workflowTriggers.create({
+      organizationId: org, workflowId: other.id, ownerId: user.user.id,
+      name: 'Survivor', type: 'manual', enabled: true, input: '',
+      concurrencyPolicy: 'allow', maxAttempts: 3,
+    });
+    await triggers.deleteByWorkflow(org, workflow.id);
+    expect([...deps.workflowTriggers.rows.values()]
+      .filter((t) => t.workflowId === workflow.id)).toHaveLength(0);
+    expect([...deps.triggerJobs.rows.values()]
+      .filter((j) => j.workflowId === workflow.id)).toHaveLength(0);
+    expect(deps.workflowTriggers.rows.get(survivor.id)).toBeTruthy();
+    // No leftover schedule can enqueue work for the deleted workflow.
+    await triggers.tick();
+    expect([...deps.triggerJobs.rows.values()]).toHaveLength(0);
+  });
+});
