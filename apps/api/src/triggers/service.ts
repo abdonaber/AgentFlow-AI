@@ -402,6 +402,11 @@ export class TriggerService {
         const candidates = await this.deps.triggers
           .listEventTriggers(organizationId, claimed.type);
         matchedIds = candidates
+          // A workflow never triggers itself from its own terminal event:
+          // without a source filter its completion would match its own
+          // trigger and loop unbounded (skip_if_running cannot stop it,
+          // the run is already finished when the event fires).
+          .filter((t) => t.workflowId !== claimed.sourceWorkflowId)
           .filter((t) => !t.sourceWorkflowId
             || t.sourceWorkflowId === claimed.sourceWorkflowId)
           .map((t) => t.id);
@@ -512,10 +517,16 @@ export class TriggerService {
       throw new ApiError(409, API_ERROR_CODES.CONFLICT,
         'Only a queued job can be cancelled; cancel the execution itself once running.');
     }
-    const updated = await this.deps.jobs.update(organizationId, jobId, {
-      status: 'cancelled', finishedAt: this.now(),
-    });
-    return toJobSummary(updated ?? job);
+    // Conditional on still-queued: if a worker claimed the job after the
+    // read above, cancellation loses the race and must say so instead of
+    // reporting success while the execution runs.
+    const updated = await this.deps.jobs.cancelIfQueued(
+      organizationId, jobId, this.now());
+    if (!updated) {
+      throw new ApiError(409, API_ERROR_CODES.CONFLICT,
+        'Job was claimed by a worker and is no longer queued; cancel the execution itself.');
+    }
+    return toJobSummary(updated);
   }
 
   /* ------------------------------------------- scheduler + worker */

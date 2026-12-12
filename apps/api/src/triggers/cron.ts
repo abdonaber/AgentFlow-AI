@@ -144,7 +144,11 @@ function offsetAt(instantMs: number, timeZone: string): number {
 function wallToUtc(wall: WallTime, timeZone: string): number | null {
   const wallAsUtc = Date.UTC(wall.year, wall.month - 1, wall.day, wall.hour, wall.minute);
   const candidates = new Set<number>();
-  for (const probe of [wallAsUtc - 3 * 3600_000, wallAsUtc, wallAsUtc + 3 * 3600_000]) {
+  // Probe widely on both sides: for large positive offsets (e.g. Sydney
+  // +11) the pre-fold offset only appears many hours before wallAsUtc,
+  // and narrow probes would miss the first fold occurrence entirely.
+  for (let h = -18; h <= 18; h += 3) {
+    const probe = wallAsUtc + h * 3600_000;
     const candidate = wallAsUtc - offsetAt(probe, timeZone);
     const back = wallOf(new Date(candidate), timeZone);
     if (back.year === wall.year && back.month === wall.month && back.day === wall.day
