@@ -18,7 +18,7 @@ done
 # replaced a valid operator secret that merely contained e.g. "secret",
 # silently breaking webhook decryption — a real secret is never rotated
 # by this script just for containing a word.
-PLACEHOLDERS="dev-only-change-me dev-only-refresh-change-me change-me changeme placeholder example secret password"
+PLACEHOLDERS="dev-only-change-me dev-only-refresh-change-me change-me changeme placeholder example secret password change-me-generate-a-long-random-secret change-me-generate-another-long-random-secret dev-only-secret-change-me-32-chars-minimum dev-only-refresh-secret-32-chars-minimum ci-only-fake-jwt-secret-32-chars-minimum ci-only-fake-refresh-secret-32-chars-min"
 is_placeholder() {
   local v="$1" p
   [ -z "$v" ] && return 0
