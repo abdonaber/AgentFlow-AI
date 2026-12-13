@@ -70,12 +70,21 @@ describe('docker-compose structure', () => {
     expect(composeSmoke).toContain('--project-name "$COMPOSE_SMOKE_PROJECT"');
   });
 
-  it('CI runs compose-smoke as a mandatory, isolated job', () => {
+  it('CI runs compose-smoke and migration-smoke as mandatory, isolated jobs', () => {
     expect(workflow).toContain('compose-smoke:');
     expect(workflow).toContain('bash scripts/compose-smoke.sh');
     expect(workflow).toContain('COMPOSE_SMOKE_PROJECT: agentflow-compose-${{ github.run_id }}');
-    expect(workflow).toContain('needs: [audit-typecheck-test-build, docker-smoke, compose-smoke]');
+    expect(workflow).toContain('migration-smoke:');
+    expect(workflow).toContain('COMPOSE_SMOKE_PROJECT: agentflow-migration-${{ github.run_id }}');
+    expect(workflow).toContain('bash scripts/migrate-mongo-auth.sh');
+    // CI Success requires all four jobs, including migration-smoke.
+    expect(workflow).toContain(
+      'needs: [audit-typecheck-test-build, docker-smoke, compose-smoke, migration-smoke]',
+    );
+    expect(workflow).toContain('needs.audit-typecheck-test-build.result');
+    expect(workflow).toContain('needs.docker-smoke.result');
     expect(workflow).toContain('needs.compose-smoke.result');
+    expect(workflow).toContain('needs.migration-smoke.result');
   });
 
   it('CI actions run on the supported Node.js 24 runtime', () => {
