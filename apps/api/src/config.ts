@@ -73,6 +73,14 @@ const envSchema = z.object({
    *  decrypt-only during rotation. Remove an entry only after the
    *  cipher-status check reports zero ciphers not on the current key. */
   TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: optionalString,
+  /** Next trigger key, decrypt-only during the distribute stage of a
+   *  rolling rotation. It must reach every replica before promotion. */
+  TRIGGER_SECRET_ENCRYPTION_KEY_NEXT: optionalString,
+  /** Rotation gate: stable (no rotation), distribute (NEXT decrypt-only
+   *  everywhere, current still encrypts), promote (new current encrypts,
+   *  old key retained in PREVIOUS; requires fleet-ready attestation). */
+  TRIGGER_SECRET_KEY_ROTATION_STAGE: z.enum(['stable', 'distribute', 'promote']).default('stable'),
+  TRIGGER_SECRET_KEY_ROTATION_FLEET_READY: z.enum(['true', 'false']).default('false'),
   /** Cipher format for NEW webhook secret writes. Default v1 keeps writes
    *  readable by pre-keyring replicas during a rolling deploy; set v2
    *  only after every replica runs keyring code (expand/contract). */
@@ -120,6 +128,8 @@ export interface AppConfig {
     retryBaseMs: number;
     secretEncryptionKey?: string;
     previousSecretEncryptionKeys: string[];
+    nextSecretEncryptionKey?: string;
+    keyRotationStage: 'stable' | 'distribute' | 'promote';
     /** Keyring, current first: [dedicated key or JWT_SECRET, ...previous,
      *  JWT_SECRET as legacy decrypt-only when a dedicated key is set],
      *  de-duplicated. Only the first entry ever encrypts. */
@@ -234,12 +244,32 @@ const isLocalHost = (host: string): boolean =>
  * legitimate, and rejecting it would break existing installs. Managed
  * production services should use authenticated TLS URIs.
  */
+const encodeUserinfo = (value: string): string =>
+  [...new TextEncoder().encode(value)].map((b) => {
+    const c = String.fromCharCode(b);
+    return /[A-Za-z0-9._~-]/.test(c) ? c : `%${b.toString(16).toUpperCase().padStart(2, '0')}`;
+  }).join('');
+
+/**
+ * Inject a RAW password (separate env var) into URI userinfo, encoding
+ * the complete component exactly once. The URL password setter is not
+ * sufficient: it leaves literal escapes such as %40 and reserved $ in
+ * place, so parsers decode %40 to @ and MongoDB rejects $. Building
+ * userinfo manually also preserves multi-host MongoDB URIs that the
+ * URL constructor cannot represent. A password already embedded in the
+ * URI (no separate env var) is left untouched, never double-encoded.
+ */
 function withPassword(uri: string, password: string | undefined, username?: string): string {
   if (!password) return uri;
-  const url = new URL(uri);
-  if (username && !url.username) url.username = username;
-  url.password = password;
-  return url.toString();
+  const match = /^([a-z][a-z0-9+.-]*:\/\/)([^/?#]*)([\s\S]*)$/i.exec(uri.trim());
+  if (!match) throw new ConfigError('Service URI could not be parsed for credential injection');
+  const [, prefix, authority, rest] = match as unknown as [string, string, string, string];
+  const at = authority.lastIndexOf('@');
+  const hosts = at >= 0 ? authority.slice(at + 1) : authority;
+  const existingUser = at > 0 ? authority.slice(0, at).split(':')[0] : undefined;
+  const user = existingUser || (username ? encodeUserinfo(username) : '');
+  const userinfo = user ? `${user}:${encodeUserinfo(password)}@` : `:${encodeUserinfo(password)}@`;
+  return `${prefix}${userinfo}${hosts}${rest}`;
 }
 
 function uriWarnings(name: string, uri: string | undefined): string[] {
@@ -295,6 +325,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     ['TRIGGER_SECRET_ENCRYPTION_KEY', e.TRIGGER_SECRET_ENCRYPTION_KEY],
     ...previousTriggerKeys.map((v, i): [string, string] =>
       [`TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS[${i}]`, v]),
+    ['TRIGGER_SECRET_ENCRYPTION_KEY_NEXT', e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT],
   ];
   for (const [name, value] of namedSecrets) {
     if (value === undefined) continue;
@@ -333,6 +364,33 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       if (other) throw new ConfigError(`${name} and ${other} must be different`);
       seen.set(value, name);
     }
+  }
+
+  // Safe rolling rotation gate. NEXT is decrypt-only while distributed;
+  // promotion (new current + old in PREVIOUS) is refused unless the
+  // operator explicitly attests every replica already decrypts NEXT.
+  // Legacy PREVIOUS-only configs must declare promote+ready too, so a
+  // one-step promotion cannot silently bypass distribution.
+  const rotationStage = e.TRIGGER_SECRET_KEY_ROTATION_STAGE;
+  const fleetReady = e.TRIGGER_SECRET_KEY_ROTATION_FLEET_READY === 'true';
+  if (rotationStage === 'distribute') {
+    if (!e.TRIGGER_SECRET_ENCRYPTION_KEY) throw new ConfigError('TRIGGER_SECRET_KEY_ROTATION_STAGE=distribute requires a dedicated current TRIGGER_SECRET_ENCRYPTION_KEY');
+    if (!e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT) throw new ConfigError('TRIGGER_SECRET_KEY_ROTATION_STAGE=distribute requires TRIGGER_SECRET_ENCRYPTION_KEY_NEXT (decrypt-only)');
+    if (fleetReady) throw new ConfigError('TRIGGER_SECRET_KEY_ROTATION_FLEET_READY must stay false during distribute; set stage=promote only after every replica decrypts NEXT');
+  } else if (rotationStage === 'promote') {
+    if (!e.TRIGGER_SECRET_ENCRYPTION_KEY) throw new ConfigError('TRIGGER_SECRET_KEY_ROTATION_STAGE=promote requires the new dedicated TRIGGER_SECRET_ENCRYPTION_KEY');
+    if (e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT) throw new ConfigError('TRIGGER_SECRET_ENCRYPTION_KEY_NEXT must be removed at promote (move it to TRIGGER_SECRET_ENCRYPTION_KEY and the old key to PREVIOUS)');
+    if (previousTriggerKeys.length === 0) throw new ConfigError('TRIGGER_SECRET_KEY_ROTATION_STAGE=promote requires the old key in TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS');
+    if (!fleetReady) throw new ConfigError('Refusing trigger key promotion: set TRIGGER_SECRET_KEY_ROTATION_FLEET_READY=true only after every replica runs stage=distribute with this key as NEXT');
+  } else {
+    if (e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT) throw new ConfigError('TRIGGER_SECRET_ENCRYPTION_KEY_NEXT requires TRIGGER_SECRET_KEY_ROTATION_STAGE=distribute');
+    if (previousTriggerKeys.length > 0) throw new ConfigError('TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS requires TRIGGER_SECRET_KEY_ROTATION_STAGE=promote and fleet-ready attestation; distribute the new key as NEXT first');
+    if (fleetReady) throw new ConfigError('TRIGGER_SECRET_KEY_ROTATION_FLEET_READY is only valid with stage=promote');
+  }
+  if (e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT
+    && (e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT === e.TRIGGER_SECRET_ENCRYPTION_KEY
+      || previousTriggerKeys.includes(e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT))) {
+    throw new ConfigError('TRIGGER_SECRET_ENCRYPTION_KEY_NEXT must differ from current and previous trigger keys');
   }
 
   const corsAllowedOrigins = (e.CORS_ALLOWED_ORIGINS ?? 'http://localhost:5173')
@@ -378,6 +436,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   // keep decrypting until lazy re-wrap moves them to the current key.
   const secretKeyMaterials = [...new Set([
     e.TRIGGER_SECRET_ENCRYPTION_KEY ?? jwtSecret,
+    ...(e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT ? [e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT] : []),
     ...previousTriggerKeys,
     ...(e.TRIGGER_SECRET_ENCRYPTION_KEY ? [jwtSecret] : []),
   ])];
@@ -427,6 +486,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       retryBaseMs: e.TRIGGER_RETRY_BASE_MS,
       secretEncryptionKey: e.TRIGGER_SECRET_ENCRYPTION_KEY,
       previousSecretEncryptionKeys: previousTriggerKeys,
+      nextSecretEncryptionKey: e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT,
+      keyRotationStage: rotationStage,
       secretKeyMaterials,
       cipherWriteVersion: e.TRIGGER_SECRET_CIPHER_WRITE_VERSION,
     },

@@ -101,14 +101,16 @@ describe('production secret hardening (PR1)', () => {
     const config = loadConfig({
       ...prodBase, TRIGGER_SECRET_ENCRYPTION_KEY: TRIGGER_KEY,
       TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: `${PREVIOUS_1}, ${PREVIOUS_2}`,
+      TRIGGER_SECRET_KEY_ROTATION_STAGE: 'promote', TRIGGER_SECRET_KEY_ROTATION_FLEET_READY: 'true',
     });
     expect(config.triggers.previousSecretEncryptionKeys).toEqual([PREVIOUS_1, PREVIOUS_2]);
     expect(config.triggers.secretKeyMaterials).toEqual([TRIGGER_KEY, PREVIOUS_1, PREVIOUS_2, JWT]);
 
-    const legacy = loadConfig({
+    // PREVIOUS without a dedicated current/promotion gate is refused:
+    // one-step promotion must not bypass decrypt-only distribution.
+    expect(() => loadConfig({
       ...prodBase, TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: PREVIOUS_1,
-    });
-    expect(legacy.triggers.secretKeyMaterials).toEqual([JWT, PREVIOUS_1]);
+    })).toThrow(/distribute the new key as NEXT first/);
 
     expect(() => loadConfig({
       ...prodBase, TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: 'short',
@@ -144,6 +146,60 @@ describe('production secret hardening (PR1)', () => {
     expect(decodeURIComponent(new URL(config.mongoUri).password)).toBe('p@ss:w/rd#1');
     expect(new URL(config.redisUrl).password).toBe('r%40d%3Ais');
     expect(config.warnings.join(' ')).not.toMatch(/without credentials/);
+  });
+
+  it('encodes the complete password component exactly once (% $ @ : / together)', () => {
+    for (const password of ['%40', '$', 'p@ss', 'a:b', 'a/b', '%40$@:/x#y?z']) {
+      const config = loadConfig({
+        ...prodBase, TRIGGER_SECRET_ENCRYPTION_KEY: TRIGGER_KEY,
+        MONGODB_URI: 'mongodb://agentflow@mongo:27017/agentflow?authSource=agentflow',
+        MONGO_APP_PASSWORD: password,
+        REDIS_URL: 'redis://redis:6379',
+        REDIS_PASSWORD: password,
+      });
+      expect(decodeURIComponent(new URL(config.mongoUri).password)).toBe(password);
+      expect(decodeURIComponent(new URL(config.redisUrl).password)).toBe(password);
+      expect(new URL(config.mongoUri).password).not.toContain('$');
+      expect(new URL(config.redisUrl).password).not.toContain('$');
+    }
+    // Already-encoded embedded credentials are left untouched (no
+    // double-encoding) when no separate raw password is supplied.
+    const embedded = loadConfig({
+      ...prodBase, TRIGGER_SECRET_ENCRYPTION_KEY: TRIGGER_KEY,
+      MONGODB_URI: 'mongodb://agentflow:p%2540%24@mongo:27017/agentflow',
+      REDIS_URL: 'redis://:p%2540%24@redis:6379',
+    });
+    expect(embedded.mongoUri).toContain('p%2540%24');
+    expect(decodeURIComponent(new URL(embedded.mongoUri).password)).toBe('p%40$');
+  });
+
+  it('gates trigger key rotation: distribute NEXT decrypt-only, promote only fleet-ready', () => {
+    const distribute = loadConfig({
+      ...prodBase, TRIGGER_SECRET_ENCRYPTION_KEY: TRIGGER_KEY,
+      TRIGGER_SECRET_ENCRYPTION_KEY_NEXT: PREVIOUS_1,
+      TRIGGER_SECRET_KEY_ROTATION_STAGE: 'distribute',
+    });
+    // Current still encrypts (first); NEXT is decrypt-only in keyring.
+    expect(distribute.triggers.secretKeyMaterials[0]).toBe(TRIGGER_KEY);
+    expect(distribute.triggers.secretKeyMaterials).toContain(PREVIOUS_1);
+    expect(distribute.triggers.keyRotationStage).toBe('distribute');
+    expect(() => loadConfig({
+      ...prodBase, TRIGGER_SECRET_ENCRYPTION_KEY: TRIGGER_KEY,
+      TRIGGER_SECRET_ENCRYPTION_KEY_NEXT: PREVIOUS_1,
+    })).toThrow(/STAGE=distribute/);
+    expect(() => loadConfig({
+      ...prodBase, TRIGGER_SECRET_ENCRYPTION_KEY: PREVIOUS_1,
+      TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: TRIGGER_KEY,
+      TRIGGER_SECRET_KEY_ROTATION_STAGE: 'promote',
+    })).toThrow(/FLEET_READY=true only after every replica/);
+    const promote = loadConfig({
+      ...prodBase, TRIGGER_SECRET_ENCRYPTION_KEY: PREVIOUS_1,
+      TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: TRIGGER_KEY,
+      TRIGGER_SECRET_KEY_ROTATION_STAGE: 'promote',
+      TRIGGER_SECRET_KEY_ROTATION_FLEET_READY: 'true',
+    });
+    expect(promote.triggers.secretKeyMaterials[0]).toBe(PREVIOUS_1);
+    expect(promote.triggers.secretKeyMaterials).toContain(TRIGGER_KEY);
   });
 
   it('warns instead of rejecting when the dedicated trigger key is absent in production', () => {

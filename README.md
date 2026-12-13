@@ -305,14 +305,24 @@ migration script, restart normally. Never delete the volume.
   runs keyring code, set TRIGGER_SECRET_CIPHER_WRITE_VERSION=v2 and
   redeploy; ciphers then upgrade lazily on delivery. Do not rotate the
   trigger key itself until that rollout completes.
-- Trigger key: move current TRIGGER_SECRET_ENCRYPTION_KEY into
-  TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS, set the new current, deploy.
-  Webhook ciphers are v2.<keyId> once v2 writes are enabled; v1/old-key
-  ciphers decrypt via previous keys and lazily re-wrap (CAS) on next
-  delivery. Remove a previous key
-  ONLY after verifying zero ciphers still need it (count triggers whose
-  webhookSecretCipher is not v2 with the current keyId — see the
-  cipher-version report in triggers service / logs).
+- Trigger key (rolling-safe, three stages): (1) distribute — set
+  TRIGGER_SECRET_ENCRYPTION_KEY_NEXT to the new key and
+  TRIGGER_SECRET_KEY_ROTATION_STAGE=distribute on EVERY replica; the
+  old current still encrypts and NEXT only decrypts. (2) Verify every
+  replica runs that config. (3) promote — NEXT becomes
+  TRIGGER_SECRET_ENCRYPTION_KEY, the old key moves to
+  TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS, stage=promote and
+  TRIGGER_SECRET_KEY_ROTATION_FLEET_READY=true; boot refuses promotion
+  without the attestation, and a still-distributing replica decrypts
+  promoted writes via NEXT without downgrading them. Rollback before
+  promotion: drop NEXT/stage. Rollback after: reverse current/PREVIOUS
+  under the same gate. Webhook ciphers lazily re-wrap (CAS) on
+  delivery; remove a previous key ONLY after verifying zero ciphers
+  still need it (not-current count is 0 — cipher status in triggers
+  service). Passwords with reserved chars (% $ @ : /) are supported:
+  keep them in the separate *_PASSWORD variables (the API encodes the
+  complete URI component); in a Compose .env file write a literal $
+  as $$ so Compose interpolation passes one $ through.
 - JWT_SECRET rotation never breaks webhook decryption when a dedicated
   trigger key is set (JWT remains a decrypt-only legacy key otherwise
   until v1 count is zero).
@@ -499,7 +509,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-264 tests pass locally (vitest, 21 files).
+267 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

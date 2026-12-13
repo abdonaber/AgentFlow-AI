@@ -184,6 +184,9 @@ describe('PR1 hardening structure', () => {
     expect(api).not.toContain('MONGO_ROOT_PASSWORD');
     // Cipher write version must reach the API or v2 opt-in is a no-op.
     expect(api).toContain('TRIGGER_SECRET_CIPHER_WRITE_VERSION: ${TRIGGER_SECRET_CIPHER_WRITE_VERSION:-v1}');
+    expect(api).toContain('TRIGGER_SECRET_ENCRYPTION_KEY_NEXT:');
+    expect(api).toContain('TRIGGER_SECRET_KEY_ROTATION_STAGE:');
+    expect(api).toContain('TRIGGER_SECRET_KEY_ROTATION_FLEET_READY:');
     // Passwords travel separately, never interpolated raw into URIs
     // (reserved chars like @ and : would break URI parsing).
     expect(api).toContain('MONGO_APP_PASSWORD: ${MONGO_APP_PASSWORD:?');

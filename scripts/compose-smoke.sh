@@ -27,6 +27,11 @@ MARKER="compose-smoke-$(date +%s)-$$"
 
 # Isolated temp env/secrets: never touches the developer's .env/.secrets.
 bash scripts/init-env.sh --output "$WORK/.env" --secrets-dir "$WORK/.secrets" >/dev/null
+# Prove reserved-char passwords connect end-to-end (Mongo app + Redis +
+# API URI encoding). Shell env wins over .env in Compose interpolation,
+# so the literal $ below is the actual password everywhere.
+export MONGO_APP_PASSWORD='p%40$@:/smoke'
+export REDIS_PASSWORD='r%24$@:/smoke'
 # Compose resolves ./.secrets relative to the project dir; point the keyfile
 # mount at the temp copy via a bind override is complex, so copy only if absent
 # is wrong — instead run from a temp overlay: set COMPOSE_FILE with override.
@@ -121,7 +126,7 @@ verify_stack "clean boot"
 
 # Write a marker document, then restart against the same volume: the
 # marker must survive, proving mongo-init is non-destructive on restart.
-APP_PW="$(grep -E '^MONGO_APP_PASSWORD=' "$WORK/.env" | cut -d= -f2-)"
+APP_PW="$MONGO_APP_PASSWORD"
 "${COMPOSE[@]}" exec -T -e APP_PW="$APP_PW" mongo mongosh --quiet -u agentflow -p "$APP_PW" --authenticationDatabase agentflow agentflow --eval \
   "db.compose_smoke_markers.insertOne({ marker: '$MARKER', at: new Date() })" >/dev/null \
   || fail "could not write persistence marker to MongoDB"

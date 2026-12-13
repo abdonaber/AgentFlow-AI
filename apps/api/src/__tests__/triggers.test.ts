@@ -745,7 +745,7 @@ describe('webhook secret keyring, v2 ciphers and lazy re-wrap', () => {
       new RegExp(`^v2\\.${keyIdOf(NEW_KEY)}\\.[^.]+\\.[^.]+\\.[^.]+$`));
     expect(await triggers.webhookSecretCipherStatus()).toEqual({
       currentKeyId: keyIdOf(NEW_KEY), total: 1, notCurrent: 0,
-      readyToRemovePreviousKeys: true, writeVersion: 'v2',
+      readyToRemovePreviousKeys: true, writeVersion: 'v2', keyRotationStage: 'stable', nextKeyId: undefined,
     });
     await deliver(app, webhook.webhookPath, webhook.secret, 'v2-1').expect(202);
   });
@@ -754,6 +754,7 @@ describe('webhook secret keyring, v2 ciphers and lazy re-wrap', () => {
     const { app, deps, triggers } = makeApp({ TRIGGER_SECRET_CIPHER_WRITE_VERSION: 'v2',
       TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY,
       TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: OLD_KEY,
+      TRIGGER_SECRET_KEY_ROTATION_STAGE: 'promote', TRIGGER_SECRET_KEY_ROTATION_FLEET_READY: 'true',
     });
     const user = await registerUser(app, 'v1@example.com', 'V1 Org');
     const { trigger, webhook } = await createWebhook(app, user.headers);
@@ -781,6 +782,7 @@ describe('webhook secret keyring, v2 ciphers and lazy re-wrap', () => {
     const rotated = restartApp(first.deps, {
       TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY,
       TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: OLD_KEY,
+      TRIGGER_SECRET_KEY_ROTATION_STAGE: 'promote', TRIGGER_SECRET_KEY_ROTATION_FLEET_READY: 'true',
     });
     await deliver(rotated.app, webhook.webhookPath, webhook.secret, 'rot-1').expect(202);
     expect(stored.webhookSecretCipher).toContain(`v2.${keyIdOf(NEW_KEY)}.`);
@@ -804,6 +806,7 @@ describe('webhook secret keyring, v2 ciphers and lazy re-wrap', () => {
     const { app, deps } = makeApp({ TRIGGER_SECRET_CIPHER_WRITE_VERSION: 'v2',
       TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY,
       TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: OLD_KEY,
+      TRIGGER_SECRET_KEY_ROTATION_STAGE: 'promote', TRIGGER_SECRET_KEY_ROTATION_FLEET_READY: 'true',
     });
     const user = await registerUser(app, 'cas@example.com', 'CAS Org');
     const { trigger, webhook } = await createWebhook(app, user.headers);
@@ -840,6 +843,36 @@ describe('webhook secret keyring, v2 ciphers and lazy re-wrap', () => {
 
     stored.webhookSecretCipher = v1Cipher(webhook.secret, OLD_KEY);
     await deliver(wrong.app, webhook.webhookPath, webhook.secret, 'wrong-2').expect(404);
+  });
+
+  it('rolling key rotation has no unreadable window: distribute decrypts promoted writes', async () => {
+    // Replica A still encrypts with OLD while NEW is decrypt-only NEXT.
+    const distributing = makeApp({ TRIGGER_SECRET_CIPHER_WRITE_VERSION: 'v2',
+      TRIGGER_SECRET_ENCRYPTION_KEY: OLD_KEY,
+      TRIGGER_SECRET_ENCRYPTION_KEY_NEXT: NEW_KEY,
+      TRIGGER_SECRET_KEY_ROTATION_STAGE: 'distribute',
+    });
+    const user = await registerUser(distributing.app, 'dist@example.com', 'Dist Org');
+    const { trigger, webhook } = await createWebhook(distributing.app, user.headers);
+    const stored = distributing.deps.workflowTriggers.rows.get(trigger.id)!;
+    expect(stored.webhookSecretCipher).toContain(`v2.${keyIdOf(OLD_KEY)}.`);
+
+    // Replica B promotes only after fleet-ready attestation; it decrypts
+    // OLD writes (PREVIOUS retained) and re-wraps to NEW on delivery.
+    const promoted = restartApp(distributing.deps, {
+      TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY,
+      TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: OLD_KEY,
+      TRIGGER_SECRET_KEY_ROTATION_STAGE: 'promote',
+      TRIGGER_SECRET_KEY_ROTATION_FLEET_READY: 'true',
+    });
+    await deliver(promoted.app, webhook.webhookPath, webhook.secret, 'dist-1').expect(202);
+    expect(stored.webhookSecretCipher).toContain(`v2.${keyIdOf(NEW_KEY)}.`);
+
+    // The not-yet-promoted replica reads the NEW cipher via NEXT, and
+    // its delivery does not downgrade the cipher back to OLD.
+    await deliver(distributing.app, webhook.webhookPath, webhook.secret, 'dist-2').expect(202);
+    expect(stored.webhookSecretCipher).toContain(`v2.${keyIdOf(NEW_KEY)}.`);
+    expect((await promoted.triggers.webhookSecretCipherStatus()).notCurrent).toBe(0);
   });
 
   it('default writes stay v1 for rolling deploy, then v2 opt-in re-wraps', async () => {

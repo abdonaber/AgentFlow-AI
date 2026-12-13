@@ -53,6 +53,10 @@ export interface TriggerServiceDeps {
    *  pre-keyring replicas can still decrypt); 'v2' only once every
    *  replica runs keyring code. Decryption accepts both always. */
   cipherWriteVersion?: 'v1' | 'v2';
+  /** Next key material (decrypt-only, distribute stage). Ciphers on it
+   *  are never re-wrapped back to the current key. */
+  nextSecretEncryptionKey?: string;
+  keyRotationStage?: 'stable' | 'distribute' | 'promote';
   /** Safe structured logger (never receives secrets/ciphers/material). */
   logger?: {
     warn: (obj: Record<string, unknown>, msg: string) => void;
@@ -185,7 +189,8 @@ export class TriggerService {
       try {
         return {
           secret: decryptWith(material, iv, tag, data),
-          needsRewrap: keyId !== this.currentKeyId(),
+          needsRewrap: keyId !== this.currentKeyId()
+            && keyId !== (this.deps.nextSecretEncryptionKey ? triggerSecretKeyId(this.deps.nextSecretEncryptionKey) : ''),
           version, keyId,
         };
       } catch {
@@ -204,8 +209,9 @@ export class TriggerService {
             // In v1-write mode only re-wrap when the key actually
             // changed; v1-on-current-key is already the target state
             // until the operator enables v2 writes.
-            needsRewrap: this.writeVersion() === 'v2'
-              || triggerSecretKeyId(material) !== this.currentKeyId(),
+            needsRewrap: material !== this.deps.nextSecretEncryptionKey
+              && (this.writeVersion() === 'v2'
+                || triggerSecretKeyId(material) !== this.currentKeyId()),
             version,
             keyId: triggerSecretKeyId(material),
           };
@@ -218,10 +224,17 @@ export class TriggerService {
 
   /**
    * Operator rotation check (internal only, no HTTP endpoint): how many
-   * webhook ciphers are not yet on the current key. Rotation procedure:
-   * move the current key to TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS, set
-   * the new current key, deploy; ciphers re-wrap lazily on each valid
-   * webhook delivery. Remove a previous key ONLY when notCurrent is 0 —
+   * webhook ciphers are not yet on the current key. Safe rolling
+   * rotation: (1) distribute the new key decrypt-only as
+   * TRIGGER_SECRET_ENCRYPTION_KEY_NEXT with stage=distribute to EVERY
+   * replica (current still encrypts); (2) verify every replica runs it;
+   * (3) promote: NEXT becomes current, old key moves to PREVIOUS,
+   * stage=promote + FLEET_READY=true (boot refuses promotion without
+   * the attestation); ciphers re-wrap lazily on delivery and a
+   * still-distributing replica decrypts promoted writes via NEXT
+   * without downgrading them. Rollback before promotion: drop NEXT.
+   * Rollback after promotion: reverse current/PREVIOUS with the same
+   * gate. Remove a previous key ONLY when notCurrent is 0 —
    * before that, removing it makes the remaining ciphers undecryptable
    * (their webhooks answer 404). Same rule for the JWT legacy entry:
    * rotate JWT_SECRET freely only once notCurrent is 0.
@@ -229,6 +242,7 @@ export class TriggerService {
   async webhookSecretCipherStatus(): Promise<{
     currentKeyId: string; total: number; notCurrent: number;
     readyToRemovePreviousKeys: boolean; writeVersion: 'v1' | 'v2';
+    keyRotationStage: 'stable' | 'distribute' | 'promote'; nextKeyId?: string;
   }> {
     const currentKeyId = this.currentKeyId();
     const { total, notCurrent } = await this.deps.triggers
@@ -237,6 +251,8 @@ export class TriggerService {
       currentKeyId, total, notCurrent,
       readyToRemovePreviousKeys: notCurrent === 0,
       writeVersion: this.writeVersion(),
+      keyRotationStage: this.deps.keyRotationStage ?? 'stable',
+      nextKeyId: this.deps.nextSecretEncryptionKey ? triggerSecretKeyId(this.deps.nextSecretEncryptionKey) : undefined,
     };
   }
 
