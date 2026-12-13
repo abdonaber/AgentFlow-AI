@@ -45,8 +45,15 @@ export interface TriggerServiceDeps {
   workflows: WorkflowRepository;
   executions: WorkflowExecutionRepository;
   workflowService: WorkflowService;
-  /** Key material for encrypting webhook secrets at rest. */
-  secretKeyMaterial: string;
+  /** Keyring encrypting webhook secrets at rest, current first. Only
+   *  the first material encrypts (v2); the rest are decrypt-only
+   *  (previous keys, legacy JWT-derived material) for rotation. */
+  secretKeyMaterials: string[];
+  /** Safe structured logger (never receives secrets/ciphers/material). */
+  logger?: {
+    warn: (obj: Record<string, unknown>, msg: string) => void;
+    info?: (obj: Record<string, unknown>, msg: string) => void;
+  };
   concurrency: number;
   retryBaseMs: number;
   /** Injectable clock for tests. */
@@ -55,6 +62,30 @@ export interface TriggerServiceDeps {
 
 const sha256Hex = (value: string | Buffer): string =>
   createHash('sha256').update(value).digest('hex');
+
+/** Non-secret identifier of a keyring material, embedded in v2 ciphers. */
+export const triggerSecretKeyId = (material: string): string =>
+  sha256Hex(`agentflow-trigger-key-id:${material}`).slice(0, 16);
+
+const encryptionKeyFor = (material: string): Buffer =>
+  createHash('sha256').update(`agentflow-trigger-secrets:${material}`).digest();
+
+function decryptWith(material: string, iv: string, tag: string, data: string): string {
+  const decipher = createDecipheriv(
+    'aes-256-gcm', encryptionKeyFor(material), Buffer.from(iv, 'base64url'));
+  decipher.setAuthTag(Buffer.from(tag, 'base64url'));
+  return Buffer.concat([
+    decipher.update(Buffer.from(data, 'base64url')), decipher.final(),
+  ]).toString('utf8');
+}
+
+/** Decrypt failure carrying only log-safe metadata (version/keyId). */
+class SecretDecryptError extends Error {
+  constructor(readonly version: string, readonly keyId?: string) {
+    super('Webhook secret decryption failed');
+    this.name = 'SecretDecryptError';
+  }
+}
 
 export const toTriggerSummary = (t: WorkflowTriggerRecord): WorkflowTrigger => ({
   id: t.id, organizationId: t.organizationId, workflowId: t.workflowId,
@@ -94,26 +125,97 @@ export class TriggerService {
   private now(): Date { return this.deps.now?.() ?? new Date(); }
 
   /* ------------------------------------------------------ secret box */
-  private encryptionKey(): Buffer {
-    return createHash('sha256')
-      .update(`agentflow-trigger-secrets:${this.deps.secretKeyMaterial}`).digest();
+  /**
+   * Webhook secret ciphers. Current format:
+   *   v2.<keyId>.iv.tag.data   (AES-256-GCM, base64url parts)
+   * keyId is the first 16 hex chars of
+   * SHA256("agentflow-trigger-key-id:" + material) — deterministic and
+   * non-secret, so decrypt can pick the right keyring entry and the
+   * operator can count ciphers still on an old key. Legacy format
+   * v1.iv.tag.data has no keyId; every keyring material is tried and
+   * the GCM tag decides. Key derivation is unchanged from v1, so old
+   * ciphers decrypt under their original material wherever it now sits
+   * in the keyring (previous list, or JWT legacy entry).
+   */
+  private currentKeyMaterial(): string {
+    const material = this.deps.secretKeyMaterials[0];
+    if (!material) throw new Error('Trigger secret keyring is empty');
+    return material;
+  }
+  private currentKeyId(): string {
+    return triggerSecretKeyId(this.currentKeyMaterial());
   }
   private encryptSecret(secret: string): string {
+    const material = this.currentKeyMaterial();
     const iv = randomBytes(12);
-    const cipher = createCipheriv('aes-256-gcm', this.encryptionKey(), iv);
+    const cipher = createCipheriv('aes-256-gcm', encryptionKeyFor(material), iv);
     const data = Buffer.concat([cipher.update(secret, 'utf8'), cipher.final()]);
-    return ['v1', iv.toString('base64url'), cipher.getAuthTag().toString('base64url'),
-      data.toString('base64url')].join('.');
+    return ['v2', triggerSecretKeyId(material), iv.toString('base64url'),
+      cipher.getAuthTag().toString('base64url'), data.toString('base64url')].join('.');
   }
-  private decryptSecret(cipherText: string): string {
-    const [version, iv, tag, data] = cipherText.split('.');
-    if (version !== 'v1' || !iv || !tag || !data) throw new Error('Unknown secret format');
-    const decipher = createDecipheriv(
-      'aes-256-gcm', this.encryptionKey(), Buffer.from(iv, 'base64url'));
-    decipher.setAuthTag(Buffer.from(tag, 'base64url'));
-    return Buffer.concat([
-      decipher.update(Buffer.from(data, 'base64url')), decipher.final(),
-    ]).toString('utf8');
+  private decryptSecret(cipherText: string): {
+    secret: string; needsRewrap: boolean; version: string; keyId?: string;
+  } {
+    const parts = cipherText.split('.');
+    const version = parts[0] ?? '';
+    if (version === 'v2') {
+      const [, keyId, iv, tag, data] = parts;
+      if (!keyId || !iv || !tag || !data || parts.length !== 5) {
+        throw new SecretDecryptError(version, keyId);
+      }
+      const material = this.deps.secretKeyMaterials
+        .find((m) => triggerSecretKeyId(m) === keyId);
+      if (!material) throw new SecretDecryptError(version, keyId);
+      try {
+        return {
+          secret: decryptWith(material, iv, tag, data),
+          needsRewrap: keyId !== this.currentKeyId(),
+          version, keyId,
+        };
+      } catch {
+        throw new SecretDecryptError(version, keyId);
+      }
+    }
+    if (version === 'v1') {
+      const [, iv, tag, data] = parts;
+      if (!iv || !tag || !data || parts.length !== 4) {
+        throw new SecretDecryptError(version);
+      }
+      for (const material of this.deps.secretKeyMaterials) {
+        try {
+          return {
+            secret: decryptWith(material, iv, tag, data),
+            needsRewrap: true, version,
+            keyId: triggerSecretKeyId(material),
+          };
+        } catch { /* GCM tag rejected this material; try the next. */ }
+      }
+      throw new SecretDecryptError(version);
+    }
+    throw new SecretDecryptError(version || 'unknown');
+  }
+
+  /**
+   * Operator rotation check (internal only, no HTTP endpoint): how many
+   * webhook ciphers are not yet on the current key. Rotation procedure:
+   * move the current key to TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS, set
+   * the new current key, deploy; ciphers re-wrap lazily on each valid
+   * webhook delivery. Remove a previous key ONLY when notCurrent is 0 —
+   * before that, removing it makes the remaining ciphers undecryptable
+   * (their webhooks answer 404). Same rule for the JWT legacy entry:
+   * rotate JWT_SECRET freely only once notCurrent is 0.
+   */
+  async webhookSecretCipherStatus(): Promise<{
+    currentKeyId: string; total: number; notCurrent: number;
+    readyToRemovePreviousKeys: boolean;
+  }> {
+    const currentKeyId = this.currentKeyId();
+    const { total, notCurrent } = await this.deps.triggers
+      .webhookSecretCipherCounts(`v2.${currentKeyId}.`);
+    return {
+      currentKeyId, total, notCurrent,
+      readyToRemovePreviousKeys: notCurrent === 0,
+    };
   }
 
   /* ------------------------------------------------------------ CRUD */
@@ -312,18 +414,51 @@ export class TriggerService {
     if (!trigger || trigger.type !== 'webhook' || !trigger.webhookSecretCipher) {
       throw ApiError.notFound('Webhook not found');
     }
-    let secret: string;
+    let decrypted: ReturnType<TriggerService['decryptSecret']>;
     try {
-      secret = this.decryptSecret(trigger.webhookSecretCipher);
-    } catch {
+      decrypted = this.decryptSecret(trigger.webhookSecretCipher);
+    } catch (err) {
+      // Same 404 as an unknown token outside; inside, a safe warning
+      // (version/keyId only — never the cipher, secret or key material)
+      // so a missing previous key is diagnosable during rotation.
+      this.deps.logger?.warn({
+        triggerId: trigger.id, organizationId: trigger.organizationId,
+        cipherVersion: err instanceof SecretDecryptError ? err.version : 'unknown',
+        keyId: err instanceof SecretDecryptError ? err.keyId : undefined,
+      }, 'webhook secret decryption failed; a keyring entry may be missing');
       throw ApiError.notFound('Webhook not found');
     }
-    const expected = `sha256=${createHmac('sha256', secret).update(rawBody).digest('hex')}`;
+    const expected = `sha256=${createHmac('sha256', decrypted.secret).update(rawBody).digest('hex')}`;
     const provided = signatureHeader ?? '';
     const a = Buffer.from(expected);
     const b = Buffer.from(provided);
     if (a.length !== b.length || !timingSafeEqual(a, b)) {
       throw new ApiError(401, API_ERROR_CODES.UNAUTHORIZED, 'Invalid webhook signature');
+    }
+    if (decrypted.needsRewrap) {
+      // Lazy re-wrap onto the current key, only after the signature
+      // proved the sender knows the secret (an unauthenticated caller
+      // must not cause writes). CAS on the old cipher: if a secret
+      // rotation landed concurrently, the re-wrap loses silently
+      // instead of resurrecting the old secret. Any failure is logged
+      // and swallowed — it must never fail a valid delivery; the next
+      // delivery retries the re-wrap.
+      try {
+        const replaced = await this.deps.triggers.replaceWebhookSecretCipher(
+          trigger.organizationId, trigger.id, trigger.webhookSecretCipher,
+          this.encryptSecret(decrypted.secret));
+        if (!replaced) {
+          this.deps.logger?.info?.({
+            triggerId: trigger.id, organizationId: trigger.organizationId,
+            cipherVersion: decrypted.version, keyId: decrypted.keyId,
+          }, 'webhook secret re-wrap skipped: cipher changed concurrently');
+        }
+      } catch {
+        this.deps.logger?.warn({
+          triggerId: trigger.id, organizationId: trigger.organizationId,
+          cipherVersion: decrypted.version, keyId: decrypted.keyId,
+        }, 'webhook secret re-wrap failed; delivery continues, will retry on next delivery');
+      }
     }
     if (!trigger.enabled) {
       throw new ApiError(409, API_ERROR_CODES.CONFLICT, 'Webhook trigger is disabled');

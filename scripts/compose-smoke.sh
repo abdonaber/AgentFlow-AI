@@ -25,7 +25,18 @@ BASE="http://localhost:${API_PORT}"
 WORK="$(mktemp -d)"
 MARKER="compose-smoke-$(date +%s)-$$"
 
-COMPOSE=(docker compose)
+# Isolated temp env/secrets: never touches the developer's .env/.secrets.
+bash scripts/init-env.sh --output "$WORK/.env" --secrets-dir "$WORK/.secrets" >/dev/null
+# Compose resolves ./.secrets relative to the project dir; point the keyfile
+# mount at the temp copy via a bind override is complex, so copy only if absent
+# is wrong — instead run from a temp overlay: set COMPOSE_FILE with override.
+cat > "$WORK/override.yml" <<EOF
+services:
+  mongo:
+    volumes:
+      - $WORK/.secrets/mongo-keyfile:/run/secrets/mongo-keyfile:ro
+EOF
+COMPOSE=(docker compose --env-file "$WORK/.env" -f docker-compose.yml -f "$WORK/override.yml")
 if [ -n "${COMPOSE_SMOKE_PROJECT:-}" ]; then
   COMPOSE+=(--project-name "$COMPOSE_SMOKE_PROJECT")
 fi
@@ -110,7 +121,8 @@ verify_stack "clean boot"
 
 # Write a marker document, then restart against the same volume: the
 # marker must survive, proving mongo-init is non-destructive on restart.
-"${COMPOSE[@]}" exec -T mongo mongosh --quiet agentflow --eval \
+APP_PW="$(grep -E '^MONGO_APP_PASSWORD=' "$WORK/.env" | cut -d= -f2-)"
+"${COMPOSE[@]}" exec -T -e APP_PW="$APP_PW" mongo mongosh --quiet -u agentflow -p "$APP_PW" --authenticationDatabase agentflow agentflow --eval \
   "db.compose_smoke_markers.insertOne({ marker: '$MARKER', at: new Date() })" >/dev/null \
   || fail "could not write persistence marker to MongoDB"
 
@@ -119,10 +131,18 @@ echo "compose-smoke: restart against existing volume (init must be idempotent, d
 "${COMPOSE[@]}" up -d || fail "docker compose up after restart failed"
 verify_stack "restart"
 
-found="$("${COMPOSE[@]}" exec -T mongo mongosh --quiet agentflow --eval \
+found="$("${COMPOSE[@]}" exec -T mongo mongosh --quiet -u agentflow -p "$APP_PW" --authenticationDatabase agentflow agentflow --eval \
   "db.compose_smoke_markers.countDocuments({ marker: '$MARKER' })" | tail -n 1 | tr -d '[:space:]')"
 [ "$found" = "1" ] \
   || fail "persistence marker missing after restart (count=$found) — restart was destructive"
 echo "compose-smoke [restart]: pre-restart data survived — SUCCESS"
 
+# Unauthenticated access from the host ports must be refused.
+if "${COMPOSE[@]}" exec -T mongo mongosh --quiet agentflow --eval 'db.compose_smoke_markers.countDocuments({})' >/dev/null 2>&1; then
+  fail "unauthenticated MongoDB read unexpectedly succeeded"
+fi
+if "${COMPOSE[@]}" exec -T -e REDISCLI_AUTH= redis redis-cli ping 2>/dev/null | grep -q PONG; then
+  fail "unauthenticated Redis PING unexpectedly succeeded"
+fi
+echo "compose-smoke: unauthenticated Mongo/Redis refused — SUCCESS"
 echo "Docker compose smoke: SUCCESS"

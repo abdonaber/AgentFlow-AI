@@ -1,28 +1,34 @@
-# Local full stack: MongoDB (replica set) + Redis + API serving the built web app.
-# Usage: docker compose up --build   ->  http://localhost:4000
+# AgentFlow AI local full stack: MongoDB (replica set) + Redis + API
+# serving the built web app.
 #
-# The api service runs the production image in production mode, exactly as
-# deployed: NODE_ENV=production makes the API serve apps/web/dist statically
-# (with SPA fallback) alongside /api, /health and /readiness. For hot-reload
-# development use `bun run dev` + `bun run dev:web` instead (see README).
-# The JWT values below are dev-only placeholders, never production secrets.
+# SECURITY MODEL: this Compose file is for LOCAL DEVELOPMENT, hardened by
+# default — every port binds 127.0.0.1 only, MongoDB and Redis require
+# authentication, and all secrets come from .env (run `bun run init-env`
+# first; it generates them without overwriting existing values). It is NOT
+# a production deployment: production should use managed MongoDB/Redis and
+# a platform secret store (see README "Production").
+# Exposing a port beyond loopback is explicit opt-in, e.g.
+# AGENTFLOW_API_BIND=0.0.0.0 — only behind a TLS reverse proxy.
 services:
   mongo:
     image: mongo:7
-    command: ["--replSet", "rs0", "--bind_ip_all"]
-    ports: ["${AGENTFLOW_MONGO_PORT:-27017}:27017"]
-    volumes: ["mongo-data:/data/db"]
+    command: ["--replSet", "rs0", "--bind_ip_all", "--auth", "--keyFile", "/tmp/mongo-keyfile"]
+    entrypoint: ["bash", "/scripts/mongo-entrypoint.sh"]
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: root
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?run bun run init-env first}
+    ports: ["${AGENTFLOW_MONGO_BIND:-127.0.0.1}:${AGENTFLOW_MONGO_PORT:-27017}:27017"]
+    volumes:
+      - mongo-data:/data/db
+      - ./.secrets/mongo-keyfile:/run/secrets/mongo-keyfile:ro
+      - ./scripts/mongo-entrypoint.sh:/scripts/mongo-entrypoint.sh:ro
     healthcheck:
-      # Real readiness: only healthy once this node is replica-set PRIMARY.
-      # A bare ping would pass before rs.initiate() and before elections.
       test: ["CMD", "mongosh", "--quiet", "--eval", "db.hello().isWritablePrimary ? quit(0) : quit(1)"]
       interval: 5s
       timeout: 3s
       retries: 24
       start_period: 10s
   mongo-init:
-    # One-shot: rs.initiate() on first boot, no-op wait on restarts with an
-    # existing volume; exits 0 only when the replica set has a PRIMARY.
     image: mongo:7
     depends_on:
       mongo: { condition: service_started }
@@ -31,13 +37,18 @@ services:
       MONGO_PORT: "27017"
       MONGO_REPLICA_SET: rs0
       MONGO_MEMBER_HOST: mongo:27017
+      MONGO_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?run bun run init-env first}
+      MONGO_APP_PASSWORD: ${MONGO_APP_PASSWORD:?run bun run init-env first}
     volumes:
       - ./scripts/mongo-rs-init.sh:/scripts/mongo-rs-init.sh:ro
     entrypoint: ["bash", "/scripts/mongo-rs-init.sh"]
     restart: "no"
   redis:
     image: redis:7-alpine
-    ports: ["${AGENTFLOW_REDIS_PORT:-6379}:6379"]
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?run bun run init-env first}"]
+    ports: ["${AGENTFLOW_REDIS_BIND:-127.0.0.1}:${AGENTFLOW_REDIS_PORT:-6379}:6379"]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?run bun run init-env first}
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -45,17 +56,20 @@ services:
       retries: 12
   api:
     build: .
+    # Explicit environment only (no env_file): the Mongo root password and
+    # other host secrets never reach the API container.
     environment:
       NODE_ENV: production
       PORT: 4000
-      MONGODB_URI: mongodb://mongo:27017/agentflow?replicaSet=rs0
-      REDIS_URL: redis://redis:6379
-      JWT_SECRET: dev-only-secret-change-me-32-chars-minimum
-      JWT_REFRESH_SECRET: dev-only-refresh-secret-32-chars-minimum
-      CORS_ALLOWED_ORIGINS: http://localhost:5173,http://localhost:${AGENTFLOW_API_PORT:-4000}
-    ports: ["${AGENTFLOW_API_PORT:-4000}:4000"]
+      MONGODB_URI: mongodb://agentflow:${MONGO_APP_PASSWORD:?run bun run init-env first}@mongo:27017/agentflow?authSource=agentflow&replicaSet=rs0
+      REDIS_URL: redis://:${REDIS_PASSWORD:?run bun run init-env first}@redis:6379
+      JWT_SECRET: ${JWT_SECRET:?run bun run init-env first}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?run bun run init-env first}
+      TRIGGER_SECRET_ENCRYPTION_KEY: ${TRIGGER_SECRET_ENCRYPTION_KEY:?run bun run init-env first}
+      TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: ${TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS:-}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5173,http://localhost:4000}
+    ports: ["${AGENTFLOW_API_BIND:-127.0.0.1}:${AGENTFLOW_API_PORT:-4000}:4000"]
     depends_on:
-      # mongo-init completing proves PRIMARY; redis must be healthy.
       mongo-init: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
 volumes:

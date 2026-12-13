@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createCipheriv, createHash, createHmac, randomBytes } from 'node:crypto';
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 import type { WorkflowDefinition } from '@agentflow/shared';
@@ -15,8 +15,8 @@ import {
  * idempotency). These prove scheduling/webhook/event/queue logic and
  * isolation — not a live Mongo/Redis/provider integration.
  */
-function makeApp() {
-  const deps = makeDeps(testConfig({ TRIGGER_RETRY_BASE_MS: '100' }));
+function makeApp(overrides: Record<string, string | undefined> = {}) {
+  const deps = makeDeps(testConfig({ TRIGGER_RETRY_BASE_MS: '100', ...overrides }));
   const fake = makeFakeProviderFactory();
   const app = createApp({
     ...deps,
@@ -166,7 +166,7 @@ describe('schedule triggers', () => {
       workflows: deps.workflows, executions: deps.workflowExecutions,
       workflowService: (app.locals as { workflowService?: never }).workflowService as never
         ?? (triggers as unknown as { deps: { workflowService: never } }).deps.workflowService,
-      secretKeyMaterial: 'test', concurrency: 5, retryBaseMs: 100,
+      secretKeyMaterials: ['test'], concurrency: 5, retryBaseMs: 100,
     });
     const result = await restarted.tick();
     expect(result.schedulesFired).toBe(0);
@@ -683,5 +683,162 @@ describe('trigger concurrency, fan-out recovery and deletion regressions', () =>
     // No leftover schedule can enqueue work for the deleted workflow.
     await triggers.tick();
     expect([...deps.triggerJobs.rows.values()]).toHaveLength(0);
+  });
+});
+
+/* ------------------------------------------- webhook secret keyring (PR1) */
+describe('webhook secret keyring, v2 ciphers and lazy re-wrap', () => {
+  const OLD_KEY = 'old-trigger-key-material-0123456789abcdef';
+  const NEW_KEY = 'new-trigger-key-material-0123456789abcdef';
+  const keyIdOf = (material: string) => createHash('sha256')
+    .update(`agentflow-trigger-key-id:${material}`).digest('hex').slice(0, 16);
+  const sign = (secret: string, body: string) =>
+    `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`;
+  /** Fixture built with the pre-keyring algorithm: v1.iv.tag.data,
+   *  key = SHA256("agentflow-trigger-secrets:" + material). */
+  function v1Cipher(secret: string, material: string): string {
+    const key = createHash('sha256')
+      .update(`agentflow-trigger-secrets:${material}`).digest();
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    const data = Buffer.concat([cipher.update(secret, 'utf8'), cipher.final()]);
+    return ['v1', iv.toString('base64url'), cipher.getAuthTag().toString('base64url'),
+      data.toString('base64url')].join('.');
+  }
+  type Deps = ReturnType<typeof makeApp>['deps'];
+  /** A fresh app (new keyring config) over the same durable stores. */
+  function restartApp(deps: Deps, overrides: Record<string, string | undefined>) {
+    const app = createApp({
+      ...deps,
+      config: testConfig({ TRIGGER_RETRY_BASE_MS: '100', ...overrides }),
+      readiness: { mongo: () => true, redis: () => true },
+      providerFactory: makeFakeProviderFactory().factory,
+      embedder: makeFakeEmbedder(),
+      sseHeartbeatMs: 50,
+    });
+    return { app, triggers: app.locals.triggerService as TriggerService };
+  }
+  async function createWebhook(app: App, headers: Headers) {
+    const workflow = await createWorkflow(app, headers);
+    const res = await request(app).post('/api/v1/triggers').set(headers)
+      .send({ workflowId: workflow.id, name: 'Hook', type: 'webhook' }).expect(201);
+    return res.body.data as {
+      trigger: { id: string };
+      webhook: { secret: string; webhookPath: string };
+    };
+  }
+  const deliver = (app: App, path: string, secret: string, key: string) => {
+    const payload = JSON.stringify({ input: 'keyring delivery' });
+    return request(app).post(path)
+      .set('content-type', 'application/json')
+      .set('x-agentflow-signature', sign(secret, payload))
+      .set('x-idempotency-key', key)
+      .send(payload);
+  };
+
+  it('encrypts new secrets as v2 with the current keyId', async () => {
+    const { app, deps, triggers } = makeApp({ TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY });
+    const user = await registerUser(app, 'v2@example.com', 'V2 Org');
+    const { trigger, webhook } = await createWebhook(app, user.headers);
+    const stored = deps.workflowTriggers.rows.get(trigger.id)!;
+    expect(stored.webhookSecretCipher).toMatch(
+      new RegExp(`^v2\\.${keyIdOf(NEW_KEY)}\\.[^.]+\\.[^.]+\\.[^.]+$`));
+    expect(await triggers.webhookSecretCipherStatus()).toEqual({
+      currentKeyId: keyIdOf(NEW_KEY), total: 1, notCurrent: 0,
+      readyToRemovePreviousKeys: true,
+    });
+    await deliver(app, webhook.webhookPath, webhook.secret, 'v2-1').expect(202);
+  });
+
+  it('decrypts a v1 fixture via a previous key, re-wraps to v2, then survives removing the previous key', async () => {
+    const { app, deps, triggers } = makeApp({
+      TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY,
+      TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: OLD_KEY,
+    });
+    const user = await registerUser(app, 'v1@example.com', 'V1 Org');
+    const { trigger, webhook } = await createWebhook(app, user.headers);
+    const stored = deps.workflowTriggers.rows.get(trigger.id)!;
+    stored.webhookSecretCipher = v1Cipher(webhook.secret, OLD_KEY);
+    expect((await triggers.webhookSecretCipherStatus()).notCurrent).toBe(1);
+    expect((await triggers.webhookSecretCipherStatus()).readyToRemovePreviousKeys).toBe(false);
+
+    await deliver(app, webhook.webhookPath, webhook.secret, 'v1-1').expect(202);
+    expect(stored.webhookSecretCipher).toMatch(new RegExp(`^v2\\.${keyIdOf(NEW_KEY)}\\.`));
+    expect((await triggers.webhookSecretCipherStatus()).notCurrent).toBe(0);
+
+    // Previous key removed only now that the count is zero.
+    const restarted = restartApp(deps, { TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY });
+    await deliver(restarted.app, webhook.webhookPath, webhook.secret, 'v1-2').expect(202);
+  });
+
+  it('rotation current->previous keeps receiving and re-wraps v2 old-key ciphers', async () => {
+    const first = makeApp({ TRIGGER_SECRET_ENCRYPTION_KEY: OLD_KEY });
+    const user = await registerUser(first.app, 'rot@example.com', 'Rot Org');
+    const { trigger, webhook } = await createWebhook(first.app, user.headers);
+    const stored = first.deps.workflowTriggers.rows.get(trigger.id)!;
+    expect(stored.webhookSecretCipher).toContain(`v2.${keyIdOf(OLD_KEY)}.`);
+
+    const rotated = restartApp(first.deps, {
+      TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY,
+      TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: OLD_KEY,
+    });
+    await deliver(rotated.app, webhook.webhookPath, webhook.secret, 'rot-1').expect(202);
+    expect(stored.webhookSecretCipher).toContain(`v2.${keyIdOf(NEW_KEY)}.`);
+  });
+
+  it('adding a dedicated key keeps JWT-derived legacy ciphers decryptable, then re-wraps', async () => {
+    // No dedicated key: current material is the JWT secret.
+    const first = makeApp();
+    const user = await registerUser(first.app, 'legacy@example.com', 'Legacy Org');
+    const { trigger, webhook } = await createWebhook(first.app, user.headers);
+    const stored = first.deps.workflowTriggers.rows.get(trigger.id)!;
+    // Simulate a pre-keyring cipher under the JWT-derived material.
+    stored.webhookSecretCipher = v1Cipher(webhook.secret, first.deps.config.jwtSecret);
+
+    const migrated = restartApp(first.deps, { TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY });
+    await deliver(migrated.app, webhook.webhookPath, webhook.secret, 'legacy-1').expect(202);
+    expect(stored.webhookSecretCipher).toContain(`v2.${keyIdOf(NEW_KEY)}.`);
+  });
+
+  it('CAS re-wrap never clobbers a concurrent rotation, and re-wrap failure never fails delivery', async () => {
+    const { app, deps } = makeApp({
+      TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY,
+      TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: OLD_KEY,
+    });
+    const user = await registerUser(app, 'cas@example.com', 'CAS Org');
+    const { trigger, webhook } = await createWebhook(app, user.headers);
+    const stored = deps.workflowTriggers.rows.get(trigger.id)!;
+    stored.webhookSecretCipher = v1Cipher(webhook.secret, OLD_KEY);
+
+    const repo = deps.workflowTriggers;
+    const original = repo.replaceWebhookSecretCipher.bind(repo);
+    const rotatedCipher = v1Cipher('whsec_rotated-elsewhere', NEW_KEY);
+    repo.replaceWebhookSecretCipher = async (org, id, expected, next) => {
+      // A rotation lands between decrypt and re-wrap.
+      stored.webhookSecretCipher = rotatedCipher;
+      return original(org, id, expected, next);
+    };
+    await deliver(app, webhook.webhookPath, webhook.secret, 'cas-1').expect(202);
+    expect(stored.webhookSecretCipher).toBe(rotatedCipher);
+
+    // Re-wrap store failure: delivery still succeeds, cipher untouched.
+    stored.webhookSecretCipher = v1Cipher(webhook.secret, OLD_KEY);
+    const before = stored.webhookSecretCipher;
+    repo.replaceWebhookSecretCipher = async () => { throw new Error('store down'); };
+    await deliver(app, webhook.webhookPath, webhook.secret, 'cas-2').expect(202);
+    expect(stored.webhookSecretCipher).toBe(before);
+  });
+
+  it('a wholly wrong keyring answers 404, indistinguishable from an unknown token', async () => {
+    const first = makeApp({ TRIGGER_SECRET_ENCRYPTION_KEY: OLD_KEY });
+    const user = await registerUser(first.app, 'wrong@example.com', 'Wrong Org');
+    const { trigger, webhook } = await createWebhook(first.app, user.headers);
+    const stored = first.deps.workflowTriggers.rows.get(trigger.id)!;
+
+    const wrong = restartApp(first.deps, { TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY });
+    await deliver(wrong.app, webhook.webhookPath, webhook.secret, 'wrong-1').expect(404);
+
+    stored.webhookSecretCipher = v1Cipher(webhook.secret, OLD_KEY);
+    await deliver(wrong.app, webhook.webhookPath, webhook.secret, 'wrong-2').expect(404);
   });
 });

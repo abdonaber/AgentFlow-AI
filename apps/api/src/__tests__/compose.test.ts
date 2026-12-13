@@ -158,3 +158,24 @@ describe('mongo-rs-init logic (stub mongosh)', () => {
     expect(r.stderr).toContain('did not reach PRIMARY');
   });
 });
+
+describe('PR1 hardening structure', () => {
+  it('binds loopback, requires auth, mandatory secrets, no env_file/root pw on api', () => {
+    expect(compose).toContain('${AGENTFLOW_API_BIND:-127.0.0.1}');
+    expect(compose).toContain('${AGENTFLOW_MONGO_BIND:-127.0.0.1}');
+    expect(compose).toContain('${AGENTFLOW_REDIS_BIND:-127.0.0.1}');
+    expect(compose).toContain('--auth');
+    expect(compose).toContain('--keyFile');
+    expect(compose).toContain('--requirepass');
+    expect(compose).toContain('REDISCLI_AUTH');
+    expect(compose).toContain('${MONGO_ROOT_PASSWORD:?');
+    expect(compose).not.toContain('dev-only');
+    const api = compose.slice(compose.indexOf('\n  api:'));
+    expect(api).not.toMatch(/^\s*env_file:/m);
+    expect(api).not.toContain('MONGO_ROOT_PASSWORD');
+  });
+  it('.secrets ignored by git and docker', () => {
+    expect(readFileSync(path.join(repoRoot, '.gitignore'), 'utf8')).toContain('.secrets/');
+    expect(readFileSync(path.join(repoRoot, '.dockerignore'), 'utf8')).toContain('.secrets/');
+  });
+});

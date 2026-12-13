@@ -64,11 +64,21 @@ deadline=$((SECONDS + TIMEOUT))
 attempt=0
 while :; do
   attempt=$((attempt + 1))
-  output="$(mongosh --quiet --host "$MONGO_HOST" --port "$MONGO_PORT" --eval "$PROBE_JS" 2>/dev/null | tail -n 1)"
+  output="$(mongosh --quiet --host "$MONGO_HOST" --port "$MONGO_PORT" -u root -p "${MONGO_ROOT_PASSWORD:-}" --authenticationDatabase admin --eval "$PROBE_JS" 2>/dev/null | tail -n 1)"
   case "$output" in
     PRIMARY)
-      echo "mongo-rs-init: replica set '$REPLICA_SET' PRIMARY at $MEMBER_HOST (attempt $attempt)"
+      # Sync the least-privilege app user (idempotent).
+      mongosh --quiet --host "$MONGO_HOST" --port "$MONGO_PORT" -u root -p "${MONGO_ROOT_PASSWORD:-}" --authenticationDatabase admin --eval '
+        const d = db.getSiblingDB("agentflow");
+        try { d.createUser({user:"agentflow",pwd:process.env.MONGO_APP_PASSWORD,roles:[{role:"readWrite",db:"agentflow"}]}); }
+        catch(e){ if(e.code===51003||/already exists/.test(String(e))) d.updateUser("agentflow",{pwd:process.env.MONGO_APP_PASSWORD,roles:[{role:"readWrite",db:"agentflow"}]}); else throw e; }' >/dev/null 2>&1 \
+        || { echo "mongo-rs-init: app user sync failed" >&2; exit 1; }
+      echo "mongo-rs-init: replica set '$REPLICA_SET' PRIMARY at $MEMBER_HOST (attempt $attempt), app user synced"
       exit 0
+      ;;
+    *Authentication*|*auth*failed*|*Unauthorized*)
+      echo "::error title=mongo-rs-init::MongoDB authentication failed. If this volume predates auth, run: bash scripts/migrate-mongo-auth.sh (data is preserved; never down -v)" >&2
+      exit 1
       ;;
     INITIATED*|RECONFIGURED*)
       echo "mongo-rs-init: $output — waiting for PRIMARY"

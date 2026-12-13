@@ -272,13 +272,52 @@ Prerequisites: [Bun](https://bun.sh) 1.4+, MongoDB and Redis (or Docker).
 
 ```bash
 bun install
-cp .env.example .env        # fill values; LLM keys are optional
+bun run init-env            # generates .env secrets + .secrets/mongo-keyfile (idempotent)
 docker compose up -d mongo mongo-init redis   # or use your own MongoDB/Redis
 bun run dev                 # API on http://localhost:4000
 bun run dev:web             # Web on http://localhost:5173 (proxies /api, /health)
 ```
 
-Full stack in Docker: `docker compose up --build` — the API runs the
+Full stack in Docker: `bun run init-env && docker compose up --build`.
+Compose is local-development only, hardened by default: API/Mongo/Redis
+bind 127.0.0.1 (widen via AGENTFLOW_*_BIND only explicitly, behind TLS),
+MongoDB requires auth (root + least-privilege app user) with a replica-set
+keyfile, and Redis requires a password. Secrets live in .env/.secrets
+(git- and docker-ignored, never in the image); the API container receives
+an explicit environment, never the Mongo root password.
+
+### Migrating a pre-auth volume (data preserved, never down -v)
+1. `bun run init-env` (warns if a mongo-data volume exists).
+2. With the old stack running: `bash scripts/migrate-mongo-auth.sh` —
+   creates root + app users from .env via the localhost exception and
+   verifies both logins. Idempotent; also the password-rotation path.
+3. `docker compose up --build`; pre-migration data and webhooks survive,
+   unauthenticated host access is refused. If auth fails, mongo-init exits
+   immediately naming the migration script.
+Break-glass (root password lost): stop the stack, run mongo temporarily
+without --auth/--keyFile bound to loopback only, reset users with the
+migration script, restart normally. Never delete the volume.
+
+### Rotating secrets
+- Trigger key: move current TRIGGER_SECRET_ENCRYPTION_KEY into
+  TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS, set the new current, deploy.
+  Webhook ciphers are v2.<keyId>; v1/old-key ciphers decrypt via previous
+  keys and lazily re-wrap (CAS) on next delivery. Remove a previous key
+  ONLY after verifying zero ciphers still need it (count triggers whose
+  webhookSecretCipher is not v2 with the current keyId — see the
+  cipher-version report in triggers service / logs).
+- JWT_SECRET rotation never breaks webhook decryption when a dedicated
+  trigger key is set (JWT remains a decrypt-only legacy key otherwise
+  until v1 count is zero).
+- Mongo root/app and Redis passwords: update .env, run the migration
+  script (Mongo) / restart redis+api (Redis). Keyfile: replace
+  .secrets/mongo-keyfile and restart mongo.
+
+### Production
+Use managed MongoDB (Atlas mongodb+srv, TLS, least-privilege user, IP
+allowlist, vector index) and managed Redis (rediss://; readiness-only
+today but required by config), platform secret store instead of .env,
+the image behind a TLS reverse proxy, exact CORS origins. — the API runs the
 production image in production mode and serves the built web app (root page
 + SPA fallback) alongside `/api`, `/health` and `/readiness` on
 http://localhost:4000. The one-shot `mongo-init` service initialises the
@@ -449,7 +488,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-241 tests pass locally (vitest, 21 files).
+256 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

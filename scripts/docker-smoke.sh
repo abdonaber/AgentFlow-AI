@@ -24,8 +24,9 @@ docker rm -f "$NAME" >/dev/null 2>&1 || true
 docker run -d --name "$NAME" --network host \
   -e NODE_ENV=production -e PORT="$PORT" \
   -e MONGODB_URI="$MONGO_URI" -e REDIS_URL="$REDIS_URL_VALUE" \
-  -e JWT_SECRET=ci-only-fake-jwt-secret-32-chars-minimum \
-  -e JWT_REFRESH_SECRET=ci-only-fake-refresh-secret-32-chars-min \
+  -e JWT_SECRET="$(openssl rand -hex 32)" \
+  -e JWT_REFRESH_SECRET="$(openssl rand -hex 32)" \
+  -e TRIGGER_SECRET_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
   -e CORS_ALLOWED_ORIGINS="http://localhost:$PORT" \
   "$IMAGE" >/dev/null || fail "container failed to start"
 

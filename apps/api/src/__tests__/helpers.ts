@@ -822,6 +822,23 @@ export class InMemoryWorkflowTriggers implements WorkflowTriggerRepository {
       t.organizationId === organizationId && t.type === 'event'
       && t.enabled && t.eventType === eventType);
   }
+  async replaceWebhookSecretCipher(
+    organizationId: string, id: string, expectedCipher: string, newCipher: string,
+  ) {
+    const t = await this.findById(organizationId, id);
+    // Mirror the Mongo CAS: only the caller whose expected cipher is
+    // still stored wins; a concurrent rotation is never overwritten.
+    if (!t || t.webhookSecretCipher !== expectedCipher) return false;
+    t.webhookSecretCipher = newCipher; t.updatedAt = now(); return true;
+  }
+  async webhookSecretCipherCounts(currentPrefix: string) {
+    const ciphers = [...this.rows.values()]
+      .map((t) => t.webhookSecretCipher).filter((c): c is string => Boolean(c));
+    return {
+      total: ciphers.length,
+      notCurrent: ciphers.filter((c) => !c.startsWith(currentPrefix)).length,
+    };
+  }
 }
 
 export class InMemoryTriggerJobs implements TriggerJobRepository {

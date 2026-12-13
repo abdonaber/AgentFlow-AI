@@ -104,6 +104,7 @@ export function resolveWebDistDir(config: AppConfig): string {
 export function createApp(deps: AppDeps): Express {
   const { config } = deps;
   const logger = deps.logger ?? createLogger(config.logLevel);
+  for (const warning of config.warnings) logger.warn(warning);
   const app = express();
   app.disable('x-powered-by');
   if (config.isProduction) app.set('trust proxy', 1);
@@ -298,7 +299,8 @@ export function createApp(deps: AppDeps): Express {
         workflows: deps.workflows,
         executions: deps.workflowExecutions,
         workflowService,
-        secretKeyMaterial: config.triggers.secretEncryptionKey ?? config.jwtSecret,
+        secretKeyMaterials: config.triggers.secretKeyMaterials,
+        logger,
         concurrency: config.triggers.concurrency,
         retryBaseMs: config.triggers.retryBaseMs,
       });
