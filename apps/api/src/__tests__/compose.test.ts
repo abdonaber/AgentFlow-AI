@@ -206,6 +206,15 @@ describe('PR1 hardening structure', () => {
     // Failures surface as sanitized GitHub annotations, never raw secrets.
     expect(migrate).toContain('title=migrate-mongo-auth::');
     expect(migrate).toContain('sanitize()');
+    // Regression: current mongosh db.auth() returns { ok: 1 }, not the
+    // number 1 — a strict `=== 1` check reported root login FAILED
+    // after a successful login (migration-smoke CI). Accept both
+    // shapes, verify identity, and print a sanitized auth detail.
+    expect(migrate).toContain('r.ok === 1');
+    expect(migrate).toContain('connectionStatus');
+    expect(migrate).toContain('lastAuthDetail');
+    expect(migrate).not.toContain('auth("root", pwd) === 1');
+    expect(migrate).not.toContain('.auth("agentflow", appPw) !== 1');
   });
   it('migration smoke seeds with a resolvable replica member host and annotates failures', () => {
     const smoke = readFileSync(path.join(repoRoot, 'scripts/mongo-auth-migration-smoke.sh'), 'utf8');

@@ -78,9 +78,38 @@ const rootPw = process.env.MONGO_ROOT_PASSWORD;
 const prevRootPw = process.env.MONGO_ROOT_PASSWORD_PREVIOUS || "";
 const appPw = process.env.MONGO_APP_PASSWORD;
 const admin = db.getSiblingDB("admin");
-function tryAuth(pwd) {
-  if (!pwd) return false;
-  try { return admin.auth("root", pwd) === 1; } catch (e) { return false; }
+// mongosh db.auth() success shape differs by version: legacy shells
+// return the number 1, current mongosh (mongo:7 image) returns
+// { ok: 1 }. Checking `=== 1` alone reported "root login FAILED"
+// after a SUCCESSFUL login (migration-smoke CI). Accept both shapes
+// and verify the authenticated identity via connectionStatus.
+let lastAuthDetail = "not attempted";
+function tryAuth(pwd, user, authDb) {
+  user = user || "root"; authDb = authDb || "admin";
+  if (!pwd) { lastAuthDetail = "empty password for " + user + "@" + authDb; return false; }
+  try {
+    const r = db.getSiblingDB(authDb).auth(user, pwd);
+    const ok = r === 1 || (r !== null && typeof r === "object" && r.ok === 1);
+    lastAuthDetail = "auth(" + user + "@" + authDb + ") returned " +
+      (r === null ? "null" : typeof r) +
+      (r !== null && typeof r === "object" ? " ok=" + r.ok : " value=" + r);
+    if (!ok) return false;
+    try {
+      const cs = admin.runCommand({ connectionStatus: 1 });
+      const users = (cs.authInfo && cs.authInfo.authenticatedUsers) || [];
+      lastAuthDetail += "; connectionStatus users=" +
+        users.map(function (u) { return u.user + "@" + u.db; }).join(",");
+      return users.some(function (u) { return u.user === user && u.db === authDb; });
+    } catch (e) {
+      lastAuthDetail += "; connectionStatus error code=" + (e.code || "") +
+        " codeName=" + (e.codeName || "") + " name=" + (e.name || "");
+      return true; // auth itself succeeded; identity probe is diagnostic
+    }
+  } catch (e) {
+    lastAuthDetail = "auth(" + user + "@" + authDb + ") threw code=" + (e.code || "") +
+      " codeName=" + (e.codeName || "") + " name=" + (e.name || "");
+    return false;
+  }
 }
 // Authenticate BEFORE changing anything when users may already exist:
 // previous password first (rotation), then the current .env password
@@ -108,10 +137,10 @@ upsert("admin", "root", rootPw, [{ role: "root", db: "admin" }]);
 // that user exists — without this explicit auth the app-user upsert
 // below fails Unauthorized on every pre-auth volume. Authenticate as
 // the just-created/rotated root before touching the app database.
-if (!tryAuth(rootPw)) { print("root login FAILED after root upsert"); quit(1); }
+if (!tryAuth(rootPw)) { print("root login FAILED after root upsert (" + lastAuthDetail + ")"); quit(1); }
 upsert("agentflow", "agentflow", appPw, [{ role: "readWrite", db: "agentflow" }]);
-if (!tryAuth(rootPw)) { print("root login FAILED"); quit(1); }
-if (db.getSiblingDB("agentflow").auth("agentflow", appPw) !== 1) { print("app login FAILED"); quit(1); }
+if (!tryAuth(rootPw)) { print("root login FAILED (" + lastAuthDetail + ")"); quit(1); }
+if (!tryAuth(appPw, "agentflow", "agentflow")) { print("app login FAILED (" + lastAuthDetail + ")"); quit(1); }
 print("migrate-mongo-auth: root and app users verified");
 ' 2>&1)"; then
   annotate error "apply users" "$(printf '%s' "$eval_out" | tail -20)"
