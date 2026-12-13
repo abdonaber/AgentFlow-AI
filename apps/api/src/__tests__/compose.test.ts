@@ -192,6 +192,27 @@ describe('PR1 hardening structure', () => {
     expect(smoke).toContain('root rotation');
     expect(smoke).toContain('MONGO_ROOT_PASSWORD_PREVIOUS');
   });
+  it('migrate authenticates as root after creating it, before the app user', () => {
+    // Regression: creating the first user via the localhost exception
+    // does not authenticate the connection, so the app-user upsert used
+    // to fail Unauthorized on every pre-auth volume (migration-smoke CI).
+    const migrate = readFileSync(path.join(repoRoot, 'scripts/migrate-mongo-auth.sh'), 'utf8');
+    const rootUpsert = migrate.indexOf('upsert("admin", "root"');
+    const reauth = migrate.indexOf('if (!tryAuth(rootPw))', rootUpsert);
+    const appUpsert = migrate.indexOf('upsert("agentflow", "agentflow"');
+    expect(rootUpsert).toBeGreaterThan(-1);
+    expect(reauth).toBeGreaterThan(rootUpsert);
+    expect(appUpsert).toBeGreaterThan(reauth);
+    // Failures surface as sanitized GitHub annotations, never raw secrets.
+    expect(migrate).toContain('title=migrate-mongo-auth::');
+    expect(migrate).toContain('sanitize()');
+  });
+  it('migration smoke seeds with a resolvable replica member host and annotates failures', () => {
+    const smoke = readFileSync(path.join(repoRoot, 'scripts/mongo-auth-migration-smoke.sh'), 'utf8');
+    expect(smoke).toContain('--hostname mongo');
+    expect(smoke).toContain('::error title=migration-smoke::');
+    expect(smoke).toContain('sanitize()');
+  });
   it('.secrets ignored by git and docker', () => {
     expect(readFileSync(path.join(repoRoot, '.gitignore'), 'utf8')).toContain('.secrets/');
     expect(readFileSync(path.join(repoRoot, '.dockerignore'), 'utf8')).toContain('.secrets/');

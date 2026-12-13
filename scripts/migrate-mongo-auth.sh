@@ -18,15 +18,34 @@
 # Usage: bash scripts/migrate-mongo-auth.sh [--env-file PATH]
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Public-safe diagnostics: CI logs may be unavailable, so failures also
+# surface as GitHub Actions annotations. Output is sanitized first —
+# known secret values, credentialed URIs and long hex tokens never print.
+sanitize() {
+  local text="$1" secret
+  for secret in "${MONGO_ROOT_PASSWORD:-}" "${MONGO_APP_PASSWORD:-}" "${MONGO_ROOT_PASSWORD_PREVIOUS:-}"; do
+    [ -n "$secret" ] && text="${text//$secret/[redacted]}"
+  done
+  printf '%s' "$text" | sed -E \
+    -e 's#(mongodb(\+srv)?://)[^/@[:space:]]+@#\1[redacted]@#g' \
+    -e 's/((password|passwd|pwd|secret|token)[=: ]+)[^[:space:],}]+/\1[redacted]/gi' \
+    -e 's/[0-9a-fA-F]{32,}/[redacted]/g'
+}
+annotate() { # annotate <level> <step> <detail>
+  local msg
+  msg="$(sanitize "$3")"
+  msg="${msg//'%'/%25}"; msg="${msg//$'\r'/%0D}"; msg="${msg//$'\n'/%0A}"
+  echo "::$1 title=migrate-mongo-auth::$2: $msg"
+}
 ENV_FILE=".env"
 [ "${1:-}" = "--env-file" ] && ENV_FILE="$2"
-[ -f "$ENV_FILE" ] || { echo "migrate-mongo-auth: $ENV_FILE missing — run: bash scripts/init-env.sh" >&2; exit 1; }
+[ -f "$ENV_FILE" ] || { annotate error "env file" "$ENV_FILE missing — run: bash scripts/init-env.sh"; exit 1; }
 get() { grep -E "^$1=" "$ENV_FILE" | tail -1 | cut -d= -f2- || true; }
 export MONGO_ROOT_PASSWORD="$(get MONGO_ROOT_PASSWORD)"
 export MONGO_APP_PASSWORD="$(get MONGO_APP_PASSWORD)"
 export MONGO_ROOT_PASSWORD_PREVIOUS="$(get MONGO_ROOT_PASSWORD_PREVIOUS)"
 [ -n "$MONGO_ROOT_PASSWORD" ] && [ -n "$MONGO_APP_PASSWORD" ] || {
-  echo "migrate-mongo-auth: MONGO_ROOT_PASSWORD/MONGO_APP_PASSWORD missing in $ENV_FILE — run: bash scripts/init-env.sh" >&2; exit 1; }
+  annotate error "env secrets" "MONGO_ROOT_PASSWORD/MONGO_APP_PASSWORD missing in $ENV_FILE — run: bash scripts/init-env.sh"; exit 1; }
 COMPOSE=(docker compose --env-file "$ENV_FILE")
 [ -n "${COMPOSE_SMOKE_PROJECT:-}" ] && COMPOSE+=(--project-name "$COMPOSE_SMOKE_PROJECT")
 # Ensure a mongo container is running (old stack, or new stack failing auth).
@@ -34,7 +53,11 @@ COMPOSE=(docker compose --env-file "$ENV_FILE")
 # in .env would otherwise recreate the container and force a replica-set
 # election mid-migration. Fall back to a plain up when no container exists.
 echo "migrate-mongo-auth: ensuring mongo container is running"
-"${COMPOSE[@]}" up -d --no-recreate mongo >/dev/null 2>&1 || "${COMPOSE[@]}" up -d mongo >/dev/null 2>&1 || true
+if ! up_out="$("${COMPOSE[@]}" up -d --no-recreate mongo 2>&1)"; then
+  if ! up_out="$("${COMPOSE[@]}" up -d mongo 2>&1)"; then
+    annotate warning "compose up mongo" "$(printf '%s' "$up_out" | tail -15)"
+  fi
+fi
 # Wait for a writable PRIMARY, not just hello: user writes fail with
 # NotWritablePrimary while an election is in flight after a restart.
 primary=""
@@ -44,9 +67,11 @@ for i in $(seq 1 60); do
   fi
   sleep 2
 done
-[ -n "$primary" ] || { echo "migrate-mongo-auth: mongo did not become writable primary within 120s" >&2; exit 1; }
+[ -n "$primary" ] || {
+  annotate error "writable primary" "mongo did not become writable primary within 120s; ps: $("${COMPOSE[@]}" ps -a mongo 2>&1 | tail -5); logs: $("${COMPOSE[@]}" logs --tail 20 mongo 2>&1 | tail -20)"
+  exit 1; }
 echo "migrate-mongo-auth: mongo is writable primary; applying users"
-"${COMPOSE[@]}" exec -T \
+if ! eval_out="$("${COMPOSE[@]}" exec -T \
   -e MONGO_ROOT_PASSWORD -e MONGO_APP_PASSWORD -e MONGO_ROOT_PASSWORD_PREVIOUS \
   mongo mongosh --quiet --eval '
 const rootPw = process.env.MONGO_ROOT_PASSWORD;
@@ -78,11 +103,22 @@ function upsert(dbName, user, pwd, roles) {
   }
 }
 upsert("admin", "root", rootPw, [{ role: "root", db: "admin" }]);
+// Creating the first user via the localhost exception does NOT
+// authenticate this connection, and the exception ends the moment
+// that user exists — without this explicit auth the app-user upsert
+// below fails Unauthorized on every pre-auth volume. Authenticate as
+// the just-created/rotated root before touching the app database.
+if (!tryAuth(rootPw)) { print("root login FAILED after root upsert"); quit(1); }
 upsert("agentflow", "agentflow", appPw, [{ role: "readWrite", db: "agentflow" }]);
 if (!tryAuth(rootPw)) { print("root login FAILED"); quit(1); }
 if (db.getSiblingDB("agentflow").auth("agentflow", appPw) !== 1) { print("app login FAILED"); quit(1); }
 print("migrate-mongo-auth: root and app users verified");
-'
+' 2>&1)"; then
+  annotate error "apply users" "$(printf '%s' "$eval_out" | tail -20)"
+  printf '%s\n' "$(sanitize "$eval_out")" >&2
+  exit 1
+fi
+printf '%s\n' "$(sanitize "$eval_out")"
 echo "migrate-mongo-auth: done — now run: docker compose up --build"
 if [ -n "$MONGO_ROOT_PASSWORD_PREVIOUS" ]; then
   echo "migrate-mongo-auth: rotation verified — remove MONGO_ROOT_PASSWORD_PREVIOUS from $ENV_FILE"
