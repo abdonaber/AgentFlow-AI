@@ -132,6 +132,20 @@ describe('production secret hardening (PR1)', () => {
     })).toThrow();
   });
 
+  it('percent-encodes raw Mongo/Redis passwords into URI userinfo', () => {
+    const config = loadConfig({
+      ...prodBase, TRIGGER_SECRET_ENCRYPTION_KEY: TRIGGER_KEY,
+      MONGODB_URI: 'mongodb://agentflow@mongo:27017/agentflow?authSource=agentflow&replicaSet=rs0',
+      MONGO_APP_PASSWORD: 'p@ss:w/rd#1',
+      REDIS_URL: 'redis://redis:6379',
+      REDIS_PASSWORD: 'r@d:is',
+    });
+    expect(new URL(config.mongoUri).password).toBe('p%40ss%3Aw%2Frd%231');
+    expect(decodeURIComponent(new URL(config.mongoUri).password)).toBe('p@ss:w/rd#1');
+    expect(new URL(config.redisUrl).password).toBe('r%40d%3Ais');
+    expect(config.warnings.join(' ')).not.toMatch(/without credentials/);
+  });
+
   it('warns instead of rejecting when the dedicated trigger key is absent in production', () => {
     const config = loadConfig({ ...prodBase });
     expect(config.triggers.secretKeyMaterials).toEqual([JWT]);

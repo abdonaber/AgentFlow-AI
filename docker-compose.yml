@@ -61,12 +61,17 @@ services:
     environment:
       NODE_ENV: production
       PORT: 4000
-      MONGODB_URI: mongodb://agentflow:${MONGO_APP_PASSWORD:?run bun run init-env first}@mongo:27017/agentflow?authSource=agentflow&replicaSet=rs0
-      REDIS_URL: redis://:${REDIS_PASSWORD:?run bun run init-env first}@redis:6379
+      # Passwords travel separately; the API percent-encodes them into
+      # the URI userinfo, so reserved chars (@ : / # ...) cannot break it.
+      MONGODB_URI: mongodb://agentflow@mongo:27017/agentflow?authSource=agentflow&replicaSet=rs0
+      MONGO_APP_PASSWORD: ${MONGO_APP_PASSWORD:?run bun run init-env first}
+      REDIS_URL: redis://redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?run bun run init-env first}
       JWT_SECRET: ${JWT_SECRET:?run bun run init-env first}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?run bun run init-env first}
       TRIGGER_SECRET_ENCRYPTION_KEY: ${TRIGGER_SECRET_ENCRYPTION_KEY:?run bun run init-env first}
       TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: ${TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS:-}
+      TRIGGER_SECRET_CIPHER_WRITE_VERSION: ${TRIGGER_SECRET_CIPHER_WRITE_VERSION:-v1}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5173,http://localhost:4000}
     ports: ["${AGENTFLOW_API_BIND:-127.0.0.1}:${AGENTFLOW_API_PORT:-4000}:4000"]
     depends_on:

@@ -182,6 +182,14 @@ describe('PR1 hardening structure', () => {
     const api = compose.slice(compose.indexOf('\n  api:'));
     expect(api).not.toMatch(/^\s*env_file:/m);
     expect(api).not.toContain('MONGO_ROOT_PASSWORD');
+    // Cipher write version must reach the API or v2 opt-in is a no-op.
+    expect(api).toContain('TRIGGER_SECRET_CIPHER_WRITE_VERSION: ${TRIGGER_SECRET_CIPHER_WRITE_VERSION:-v1}');
+    // Passwords travel separately, never interpolated raw into URIs
+    // (reserved chars like @ and : would break URI parsing).
+    expect(api).toContain('MONGO_APP_PASSWORD: ${MONGO_APP_PASSWORD:?');
+    expect(api).toContain('REDIS_PASSWORD: ${REDIS_PASSWORD:?');
+    expect(api).not.toContain('agentflow:${MONGO_APP_PASSWORD');
+    expect(api).not.toContain('redis://:${REDIS_PASSWORD');
   });
   it('migrate script authenticates with previous root password before rotating', () => {
     const migrate = readFileSync(path.join(repoRoot, 'scripts/migrate-mongo-auth.sh'), 'utf8');
@@ -248,5 +256,15 @@ describe('init-env placeholder handling (Codex P2)', () => {
     expect(once).not.toContain('JWT_REFRESH_SECRET=change-me');
     expect((await run(args)).code).toBe(0);
     expect(readFileSync(envFile, 'utf8')).toBe(once);
+  });
+  it('percent-encodes reserved characters in generated host URIs', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'agentflow-init-env-'));
+    const envFile = path.join(dir, '.env');
+    writeFileSync(envFile, 'MONGO_APP_PASSWORD=p@ss:w/rd#1\nREDIS_PASSWORD=r@d:is\n');
+    const script = path.join(repoRoot, 'scripts/init-env.sh');
+    expect((await run([script, '--output', envFile, '--secrets-dir', path.join(dir, '.secrets')])).code).toBe(0);
+    const out = readFileSync(envFile, 'utf8');
+    expect(out).toContain('mongodb://agentflow:p%40ss%3Aw%2Frd%231@127.0.0.1:27017/');
+    expect(out).toContain('redis://:r%40d%3Ais@127.0.0.1:6379');
   });
 });

@@ -44,12 +44,18 @@ for k in $SECRETS; do
     VALS["$k"]="$v"; generated="$generated $k"
   fi
 done
+uri_encode() { # percent-encode a password for URI userinfo
+  local s="$1" out="" c i
+  for ((i=0;i<${#s};i++)); do c="${s:i:1}"
+    case "$c" in [A-Za-z0-9._~-]) out+="$c";; *) printf -v c '%%%02X' "'$c"; out+="$c";; esac
+  done; printf '%s' "$out"
+}
 # Host URIs for `bun run dev` against the compose data stores.
 if is_placeholder "${VALS[MONGODB_URI]:-}" || [ "${VALS[MONGODB_URI]:-}" = "mongodb://localhost:27017/agentflow" ]; then
-  VALS[MONGODB_URI]="mongodb://agentflow:${VALS[MONGO_APP_PASSWORD]}@127.0.0.1:${AGENTFLOW_MONGO_PORT:-27017}/agentflow?authSource=agentflow&replicaSet=rs0"
+  VALS[MONGODB_URI]="mongodb://agentflow:$(uri_encode "${VALS[MONGO_APP_PASSWORD]}")@127.0.0.1:${AGENTFLOW_MONGO_PORT:-27017}/agentflow?authSource=agentflow&replicaSet=rs0"
 fi
 if is_placeholder "${VALS[REDIS_URL]:-}" || [ "${VALS[REDIS_URL]:-}" = "redis://localhost:6379" ]; then
-  VALS[REDIS_URL]="redis://:${VALS[REDIS_PASSWORD]}@127.0.0.1:${AGENTFLOW_REDIS_PORT:-6379}"
+  VALS[REDIS_URL]="redis://:$(uri_encode "${VALS[REDIS_PASSWORD]}")@127.0.0.1:${AGENTFLOW_REDIS_PORT:-6379}"
 fi
 TMP="$(mktemp "$(dirname "$OUTPUT")/.env.tmp.XXXXXX")"
 trap 'rm -f "$TMP"' EXIT

@@ -13,6 +13,11 @@ const envSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
   MONGODB_URI: optionalString,
   REDIS_URL: optionalString,
+  /** Raw passwords injected (percent-encoded) into the URI userinfo by
+   *  loadConfig, so reserved characters cannot break the URI. Compose
+   *  passes these instead of interpolating secrets into URIs. */
+  MONGO_APP_PASSWORD: optionalString,
+  REDIS_PASSWORD: optionalString,
   JWT_SECRET: optionalString,
   JWT_REFRESH_SECRET: optionalString,
   CORS_ALLOWED_ORIGINS: optionalString,
@@ -229,6 +234,14 @@ const isLocalHost = (host: string): boolean =>
  * legitimate, and rejecting it would break existing installs. Managed
  * production services should use authenticated TLS URIs.
  */
+function withPassword(uri: string, password: string | undefined, username?: string): string {
+  if (!password) return uri;
+  const url = new URL(uri);
+  if (username && !url.username) url.username = username;
+  url.password = password;
+  return url.toString();
+}
+
 function uriWarnings(name: string, uri: string | undefined): string[] {
   if (!uri) return [];
   const parsed = parseServiceUri(uri);
@@ -338,8 +351,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     warnings.push(
       'TRIGGER_SECRET_ENCRYPTION_KEY is not set in production: webhook secrets are encrypted with material derived from JWT_SECRET. Set a dedicated key; existing webhook secrets keep decrypting via the legacy keyring entry and are re-wrapped on use.');
   }
-  warnings.push(...uriWarnings('MONGODB_URI', e.MONGODB_URI));
-  warnings.push(...uriWarnings('REDIS_URL', e.REDIS_URL));
+  warnings.push(...uriWarnings('MONGODB_URI', e.MONGODB_URI ? withPassword(e.MONGODB_URI, e.MONGO_APP_PASSWORD, 'agentflow') : undefined));
+  warnings.push(...uriWarnings('REDIS_URL', e.REDIS_URL ? withPassword(e.REDIS_URL, e.REDIS_PASSWORD) : undefined));
 
   const modelOverrides: Array<[ProviderName, string | undefined, string]> = [
     ['anthropic', e.ANTHROPIC_MODEL, 'ANTHROPIC_MODEL'],
@@ -372,8 +385,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     nodeEnv: e.NODE_ENV,
     isProduction,
     port: e.PORT,
-    mongoUri: e.MONGODB_URI ?? 'mongodb://127.0.0.1:27017/agentflow',
-    redisUrl: e.REDIS_URL ?? 'redis://127.0.0.1:6379',
+    mongoUri: withPassword(e.MONGODB_URI ?? 'mongodb://127.0.0.1:27017/agentflow', e.MONGO_APP_PASSWORD, 'agentflow'),
+    redisUrl: withPassword(e.REDIS_URL ?? 'redis://127.0.0.1:6379', e.REDIS_PASSWORD),
     jwtSecret,
     jwtRefreshSecret: e.JWT_REFRESH_SECRET ?? randomBytes(48).toString('hex'),
     ephemeralSecrets,
