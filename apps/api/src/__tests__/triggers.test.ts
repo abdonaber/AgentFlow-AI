@@ -710,7 +710,7 @@ describe('webhook secret keyring, v2 ciphers and lazy re-wrap', () => {
   function restartApp(deps: Deps, overrides: Record<string, string | undefined>) {
     const app = createApp({
       ...deps,
-      config: testConfig({ TRIGGER_RETRY_BASE_MS: '100', ...overrides }),
+      config: testConfig({ TRIGGER_RETRY_BASE_MS: '100', TRIGGER_SECRET_CIPHER_WRITE_VERSION: 'v2', ...overrides }),
       readiness: { mongo: () => true, redis: () => true },
       providerFactory: makeFakeProviderFactory().factory,
       embedder: makeFakeEmbedder(),
@@ -737,7 +737,7 @@ describe('webhook secret keyring, v2 ciphers and lazy re-wrap', () => {
   };
 
   it('encrypts new secrets as v2 with the current keyId', async () => {
-    const { app, deps, triggers } = makeApp({ TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY });
+    const { app, deps, triggers } = makeApp({ TRIGGER_SECRET_CIPHER_WRITE_VERSION: 'v2', TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY });
     const user = await registerUser(app, 'v2@example.com', 'V2 Org');
     const { trigger, webhook } = await createWebhook(app, user.headers);
     const stored = deps.workflowTriggers.rows.get(trigger.id)!;
@@ -745,13 +745,13 @@ describe('webhook secret keyring, v2 ciphers and lazy re-wrap', () => {
       new RegExp(`^v2\\.${keyIdOf(NEW_KEY)}\\.[^.]+\\.[^.]+\\.[^.]+$`));
     expect(await triggers.webhookSecretCipherStatus()).toEqual({
       currentKeyId: keyIdOf(NEW_KEY), total: 1, notCurrent: 0,
-      readyToRemovePreviousKeys: true,
+      readyToRemovePreviousKeys: true, writeVersion: 'v2',
     });
     await deliver(app, webhook.webhookPath, webhook.secret, 'v2-1').expect(202);
   });
 
   it('decrypts a v1 fixture via a previous key, re-wraps to v2, then survives removing the previous key', async () => {
-    const { app, deps, triggers } = makeApp({
+    const { app, deps, triggers } = makeApp({ TRIGGER_SECRET_CIPHER_WRITE_VERSION: 'v2',
       TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY,
       TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: OLD_KEY,
     });
@@ -772,7 +772,7 @@ describe('webhook secret keyring, v2 ciphers and lazy re-wrap', () => {
   });
 
   it('rotation current->previous keeps receiving and re-wraps v2 old-key ciphers', async () => {
-    const first = makeApp({ TRIGGER_SECRET_ENCRYPTION_KEY: OLD_KEY });
+    const first = makeApp({ TRIGGER_SECRET_CIPHER_WRITE_VERSION: 'v2', TRIGGER_SECRET_ENCRYPTION_KEY: OLD_KEY });
     const user = await registerUser(first.app, 'rot@example.com', 'Rot Org');
     const { trigger, webhook } = await createWebhook(first.app, user.headers);
     const stored = first.deps.workflowTriggers.rows.get(trigger.id)!;
@@ -801,7 +801,7 @@ describe('webhook secret keyring, v2 ciphers and lazy re-wrap', () => {
   });
 
   it('CAS re-wrap never clobbers a concurrent rotation, and re-wrap failure never fails delivery', async () => {
-    const { app, deps } = makeApp({
+    const { app, deps } = makeApp({ TRIGGER_SECRET_CIPHER_WRITE_VERSION: 'v2',
       TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY,
       TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: OLD_KEY,
     });
@@ -830,7 +830,7 @@ describe('webhook secret keyring, v2 ciphers and lazy re-wrap', () => {
   });
 
   it('a wholly wrong keyring answers 404, indistinguishable from an unknown token', async () => {
-    const first = makeApp({ TRIGGER_SECRET_ENCRYPTION_KEY: OLD_KEY });
+    const first = makeApp({ TRIGGER_SECRET_CIPHER_WRITE_VERSION: 'v2', TRIGGER_SECRET_ENCRYPTION_KEY: OLD_KEY });
     const user = await registerUser(first.app, 'wrong@example.com', 'Wrong Org');
     const { trigger, webhook } = await createWebhook(first.app, user.headers);
     const stored = first.deps.workflowTriggers.rows.get(trigger.id)!;
@@ -840,5 +840,22 @@ describe('webhook secret keyring, v2 ciphers and lazy re-wrap', () => {
 
     stored.webhookSecretCipher = v1Cipher(webhook.secret, OLD_KEY);
     await deliver(wrong.app, webhook.webhookPath, webhook.secret, 'wrong-2').expect(404);
+  });
+
+  it('default writes stay v1 for rolling deploy, then v2 opt-in re-wraps', async () => {
+    // No write-version flag: a pre-keyring replica must still decrypt.
+    const { app, deps, triggers } = makeApp({ TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY });
+    const user = await registerUser(app, 'roll@example.com', 'Roll Org');
+    const { trigger, webhook } = await createWebhook(app, user.headers);
+    const stored = deps.workflowTriggers.rows.get(trigger.id)!;
+    expect(stored.webhookSecretCipher).toMatch(/^v1\.[^.]+\.[^.]+\.[^.]+$/);
+    expect((await triggers.webhookSecretCipherStatus()).writeVersion).toBe('v1');
+    await deliver(app, webhook.webhookPath, webhook.secret, 'roll-1').expect(202);
+    // Still v1-on-current-key: no churn re-wrap in v1-write mode.
+    expect(stored.webhookSecretCipher).toMatch(/^v1\./);
+    // Rollout complete: operator enables v2 writes; next delivery upgrades.
+    const upgraded = restartApp(deps, { TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY });
+    await deliver(upgraded.app, webhook.webhookPath, webhook.secret, 'roll-2').expect(202);
+    expect(stored.webhookSecretCipher).toContain(`v2.${keyIdOf(NEW_KEY)}.`);
   });
 });

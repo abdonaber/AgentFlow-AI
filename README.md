@@ -299,18 +299,29 @@ without --auth/--keyFile bound to loopback only, reset users with the
 migration script, restart normally. Never delete the volume.
 
 ### Rotating secrets
+- Rolling deploy of keyring code: cipher writes default to v1
+  (TRIGGER_SECRET_CIPHER_WRITE_VERSION=v1) so pre-keyring replicas can
+  still decrypt new/rotated webhook secrets. Only after every replica
+  runs keyring code, set TRIGGER_SECRET_CIPHER_WRITE_VERSION=v2 and
+  redeploy; ciphers then upgrade lazily on delivery. Do not rotate the
+  trigger key itself until that rollout completes.
 - Trigger key: move current TRIGGER_SECRET_ENCRYPTION_KEY into
   TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS, set the new current, deploy.
-  Webhook ciphers are v2.<keyId>; v1/old-key ciphers decrypt via previous
-  keys and lazily re-wrap (CAS) on next delivery. Remove a previous key
+  Webhook ciphers are v2.<keyId> once v2 writes are enabled; v1/old-key
+  ciphers decrypt via previous keys and lazily re-wrap (CAS) on next
+  delivery. Remove a previous key
   ONLY after verifying zero ciphers still need it (count triggers whose
   webhookSecretCipher is not v2 with the current keyId — see the
   cipher-version report in triggers service / logs).
 - JWT_SECRET rotation never breaks webhook decryption when a dedicated
   trigger key is set (JWT remains a decrypt-only legacy key otherwise
   until v1 count is zero).
-- Mongo root/app and Redis passwords: update .env, run the migration
-  script (Mongo) / restart redis+api (Redis). Keyfile: replace
+- Mongo root password: copy the current value to
+  MONGO_ROOT_PASSWORD_PREVIOUS in .env, set MONGO_ROOT_PASSWORD to the
+  new value, run scripts/migrate-mongo-auth.sh (authenticates with the
+  previous password first, updates root+app, verifies new logins), then
+  remove MONGO_ROOT_PASSWORD_PREVIOUS. App/Redis passwords: update .env,
+  run the migration script (Mongo app) / restart redis+api (Redis). Keyfile: replace
   .secrets/mongo-keyfile and restart mongo.
 
 ### Production
@@ -488,7 +499,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-256 tests pass locally (vitest, 21 files).
+260 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

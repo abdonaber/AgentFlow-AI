@@ -183,8 +183,40 @@ describe('PR1 hardening structure', () => {
     expect(api).not.toMatch(/^\s*env_file:/m);
     expect(api).not.toContain('MONGO_ROOT_PASSWORD');
   });
+  it('migrate script authenticates with previous root password before rotating', () => {
+    const migrate = readFileSync(path.join(repoRoot, 'scripts/migrate-mongo-auth.sh'), 'utf8');
+    expect(migrate).toContain('MONGO_ROOT_PASSWORD_PREVIOUS');
+    expect(migrate).toContain('tryAuth(prevRootPw)');
+    expect(migrate).not.toContain('down -v');
+    const smoke = readFileSync(path.join(repoRoot, 'scripts/mongo-auth-migration-smoke.sh'), 'utf8');
+    expect(smoke).toContain('root rotation');
+    expect(smoke).toContain('MONGO_ROOT_PASSWORD_PREVIOUS');
+  });
   it('.secrets ignored by git and docker', () => {
     expect(readFileSync(path.join(repoRoot, '.gitignore'), 'utf8')).toContain('.secrets/');
     expect(readFileSync(path.join(repoRoot, '.dockerignore'), 'utf8')).toContain('.secrets/');
+  });
+});
+
+describe('init-env placeholder handling (Codex P2)', () => {
+  const run = (args: string[]) => new Promise<{ code: number; stdout: string }>((resolve) => {
+    execFile('bash', args, (err, stdout) => resolve({ code: err ? 1 : 0, stdout }));
+  });
+  it('keeps a valid secret containing "secret"/"password" substrings, byte-identical on re-run', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'agentflow-init-env-'));
+    const envFile = path.join(dir, '.env');
+    const triggerKey = 'mysecretvalue-0123456789abcdef0123456789';
+    const jwt = 'password-containing-jwt-0123456789abcdef01';
+    writeFileSync(envFile, `JWT_SECRET=${jwt}\nTRIGGER_SECRET_ENCRYPTION_KEY=${triggerKey}\nJWT_REFRESH_SECRET=change-me\n`);
+    const script = path.join(repoRoot, 'scripts/init-env.sh');
+    const args = [script, '--output', envFile, '--secrets-dir', path.join(dir, '.secrets')];
+    expect((await run(args)).code).toBe(0);
+    const once = readFileSync(envFile, 'utf8');
+    expect(once).toContain(`JWT_SECRET=${jwt}`);
+    expect(once).toContain(`TRIGGER_SECRET_ENCRYPTION_KEY=${triggerKey}`);
+    // Exact placeholder still replaced.
+    expect(once).not.toContain('JWT_REFRESH_SECRET=change-me');
+    expect((await run(args)).code).toBe(0);
+    expect(readFileSync(envFile, 'utf8')).toBe(once);
   });
 });

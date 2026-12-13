@@ -49,6 +49,10 @@ export interface TriggerServiceDeps {
    *  the first material encrypts (v2); the rest are decrypt-only
    *  (previous keys, legacy JWT-derived material) for rotation. */
   secretKeyMaterials: string[];
+  /** Format for new cipher writes. Default 'v1' (rolling-deploy safe:
+   *  pre-keyring replicas can still decrypt); 'v2' only once every
+   *  replica runs keyring code. Decryption accepts both always. */
+  cipherWriteVersion?: 'v1' | 'v2';
   /** Safe structured logger (never receives secrets/ciphers/material). */
   logger?: {
     warn: (obj: Record<string, unknown>, msg: string) => void;
@@ -126,7 +130,8 @@ export class TriggerService {
 
   /* ------------------------------------------------------ secret box */
   /**
-   * Webhook secret ciphers. Current format:
+   * Webhook secret ciphers. Write format is gated (see encryptSecret);
+   * v2 format:
    *   v2.<keyId>.iv.tag.data   (AES-256-GCM, base64url parts)
    * keyId is the first 16 hex chars of
    * SHA256("agentflow-trigger-key-id:" + material) — deterministic and
@@ -145,13 +150,24 @@ export class TriggerService {
   private currentKeyId(): string {
     return triggerSecretKeyId(this.currentKeyMaterial());
   }
+  private writeVersion(): 'v1' | 'v2' {
+    return this.deps.cipherWriteVersion ?? 'v1';
+  }
   private encryptSecret(secret: string): string {
     const material = this.currentKeyMaterial();
     const iv = randomBytes(12);
     const cipher = createCipheriv('aes-256-gcm', encryptionKeyFor(material), iv);
     const data = Buffer.concat([cipher.update(secret, 'utf8'), cipher.final()]);
-    return ['v2', triggerSecretKeyId(material), iv.toString('base64url'),
-      cipher.getAuthTag().toString('base64url'), data.toString('base64url')].join('.');
+    const parts = [iv.toString('base64url'),
+      cipher.getAuthTag().toString('base64url'), data.toString('base64url')];
+    // Expand/contract: during a rolling deploy new replicas must not
+    // write v2 ciphers old replicas cannot parse. Default writes stay
+    // v1 (same key derivation, old code decrypts); the operator flips
+    // TRIGGER_SECRET_CIPHER_WRITE_VERSION=v2 after the rollout completes
+    // and lazy re-wrap then upgrades ciphers on delivery.
+    return this.writeVersion() === 'v2'
+      ? ['v2', triggerSecretKeyId(material), ...parts].join('.')
+      : ['v1', ...parts].join('.');
   }
   private decryptSecret(cipherText: string): {
     secret: string; needsRewrap: boolean; version: string; keyId?: string;
@@ -185,7 +201,12 @@ export class TriggerService {
         try {
           return {
             secret: decryptWith(material, iv, tag, data),
-            needsRewrap: true, version,
+            // In v1-write mode only re-wrap when the key actually
+            // changed; v1-on-current-key is already the target state
+            // until the operator enables v2 writes.
+            needsRewrap: this.writeVersion() === 'v2'
+              || triggerSecretKeyId(material) !== this.currentKeyId(),
+            version,
             keyId: triggerSecretKeyId(material),
           };
         } catch { /* GCM tag rejected this material; try the next. */ }
@@ -207,7 +228,7 @@ export class TriggerService {
    */
   async webhookSecretCipherStatus(): Promise<{
     currentKeyId: string; total: number; notCurrent: number;
-    readyToRemovePreviousKeys: boolean;
+    readyToRemovePreviousKeys: boolean; writeVersion: 'v1' | 'v2';
   }> {
     const currentKeyId = this.currentKeyId();
     const { total, notCurrent } = await this.deps.triggers
@@ -215,6 +236,7 @@ export class TriggerService {
     return {
       currentKeyId, total, notCurrent,
       readyToRemovePreviousKeys: notCurrent === 0,
+      writeVersion: this.writeVersion(),
     };
   }
 

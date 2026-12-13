@@ -14,11 +14,15 @@ while [ $# -gt 0 ]; do
     *) echo "init-env: unknown argument: $1" >&2; exit 2;;
   esac
 done
+# Exact shipped placeholder values only. Substring matching here once
+# replaced a valid operator secret that merely contained e.g. "secret",
+# silently breaking webhook decryption — a real secret is never rotated
+# by this script just for containing a word.
 PLACEHOLDERS="dev-only-change-me dev-only-refresh-change-me change-me changeme placeholder example secret password"
 is_placeholder() {
   local v="$1" p
   [ -z "$v" ] && return 0
-  for p in $PLACEHOLDERS; do case "$v" in *"$p"*) return 0;; esac; done
+  for p in $PLACEHOLDERS; do [ "$v" = "$p" ] && return 0; done
   return 1
 }
 gen() { openssl rand -hex 32; }

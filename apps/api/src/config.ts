@@ -68,6 +68,10 @@ const envSchema = z.object({
    *  decrypt-only during rotation. Remove an entry only after the
    *  cipher-status check reports zero ciphers not on the current key. */
   TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: optionalString,
+  /** Cipher format for NEW webhook secret writes. Default v1 keeps writes
+   *  readable by pre-keyring replicas during a rolling deploy; set v2
+   *  only after every replica runs keyring code (expand/contract). */
+  TRIGGER_SECRET_CIPHER_WRITE_VERSION: z.enum(['v1', 'v2']).default('v1'),
   /** Optional override for the built web app directory (default: apps/web/dist). */
   WEB_DIST_DIR: optionalString,
 });
@@ -115,6 +119,7 @@ export interface AppConfig {
      *  JWT_SECRET as legacy decrypt-only when a dedicated key is set],
      *  de-duplicated. Only the first entry ever encrypts. */
     secretKeyMaterials: string[];
+    cipherWriteVersion: 'v1' | 'v2';
   };
   /** Non-fatal boot warnings (logged by createApp). Never contains a
    *  secret value or a credential-bearing URI. */
@@ -410,6 +415,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       secretEncryptionKey: e.TRIGGER_SECRET_ENCRYPTION_KEY,
       previousSecretEncryptionKeys: previousTriggerKeys,
       secretKeyMaterials,
+      cipherWriteVersion: e.TRIGGER_SECRET_CIPHER_WRITE_VERSION,
     },
     warnings,
   };

@@ -42,4 +42,19 @@ found="$("${COMPOSE[@]}" exec -T mongo mongosh --quiet -u agentflow -p "$APP_PW"
 if "${COMPOSE[@]}" exec -T mongo mongosh --quiet agentflow --eval 'db.migration_markers.countDocuments({})' >/dev/null 2>&1; then
   fail "unauthenticated read succeeded after migration"
 fi
-echo "mongo-auth-migration-smoke: pre-auth volume migrated, marker survived, unauthenticated refused — SUCCESS"
+# 3) Root password rotation on the migrated volume: previous-first auth.
+OLD_ROOT_PW="$(grep -E '^MONGO_ROOT_PASSWORD=' "$WORK/.env" | cut -d= -f2-)"
+NEW_ROOT_PW="$(openssl rand -hex 32)"
+printf 'MONGO_ROOT_PASSWORD_PREVIOUS=%s\n' "$OLD_ROOT_PW" >> "$WORK/.env"
+sed -i "s|^MONGO_ROOT_PASSWORD=.*|MONGO_ROOT_PASSWORD=$NEW_ROOT_PW|" "$WORK/.env"
+COMPOSE_SMOKE_PROJECT="$PROJECT" bash scripts/migrate-mongo-auth.sh --env-file "$WORK/.env" >/dev/null || fail "root rotation via migration script failed"
+"${COMPOSE[@]}" exec -T mongo mongosh --quiet -u root -p "$NEW_ROOT_PW" --authenticationDatabase admin \
+  --eval 'db.hello().ok' >/dev/null || fail "new root login failed after rotation"
+if "${COMPOSE[@]}" exec -T mongo mongosh --quiet -u root -p "$OLD_ROOT_PW" --authenticationDatabase admin \
+  --eval 'db.hello().ok' >/dev/null 2>&1; then
+  fail "old root password still works after rotation"
+fi
+found="$("${COMPOSE[@]}" exec -T mongo mongosh --quiet -u agentflow -p "$APP_PW" --authenticationDatabase agentflow agentflow \
+  --eval "db.migration_markers.countDocuments({marker:'$MARKER'})" | tail -1 | tr -d '[:space:]')"
+[ "$found" = "1" ] || fail "marker lost in root rotation (count=$found)"
+echo "mongo-auth-migration-smoke: pre-auth volume migrated, marker survived, unauthenticated refused, root rotation verified — SUCCESS"

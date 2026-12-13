@@ -122,6 +122,16 @@ describe('production secret hardening (PR1)', () => {
     })).toThrow(/empty entries/);
   });
 
+  it('cipher writes default to v1 (rolling-deploy safe); v2 is explicit opt-in', () => {
+    expect(loadConfig({ ...prodBase }).triggers.cipherWriteVersion).toBe('v1');
+    expect(loadConfig({
+      ...prodBase, TRIGGER_SECRET_CIPHER_WRITE_VERSION: 'v2',
+    }).triggers.cipherWriteVersion).toBe('v2');
+    expect(() => loadConfig({
+      ...prodBase, TRIGGER_SECRET_CIPHER_WRITE_VERSION: 'v3',
+    })).toThrow();
+  });
+
   it('warns instead of rejecting when the dedicated trigger key is absent in production', () => {
     const config = loadConfig({ ...prodBase });
     expect(config.triggers.secretKeyMaterials).toEqual([JWT]);
