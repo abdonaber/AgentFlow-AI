@@ -30,10 +30,22 @@ export MONGO_ROOT_PASSWORD_PREVIOUS="$(get MONGO_ROOT_PASSWORD_PREVIOUS)"
 COMPOSE=(docker compose --env-file "$ENV_FILE")
 [ -n "${COMPOSE_SMOKE_PROJECT:-}" ] && COMPOSE+=(--project-name "$COMPOSE_SMOKE_PROJECT")
 # Ensure a mongo container is running (old stack, or new stack failing auth).
-"${COMPOSE[@]}" up -d mongo >/dev/null 2>&1 || true
-for i in $(seq 1 30); do
-  "${COMPOSE[@]}" exec -T mongo mongosh --quiet --eval 'db.hello().ok' >/dev/null 2>&1 && break || sleep 2
+# --no-recreate first: during root rotation the changed MONGO_ROOT_PASSWORD
+# in .env would otherwise recreate the container and force a replica-set
+# election mid-migration. Fall back to a plain up when no container exists.
+echo "migrate-mongo-auth: ensuring mongo container is running"
+"${COMPOSE[@]}" up -d --no-recreate mongo >/dev/null 2>&1 || "${COMPOSE[@]}" up -d mongo >/dev/null 2>&1 || true
+# Wait for a writable PRIMARY, not just hello: user writes fail with
+# NotWritablePrimary while an election is in flight after a restart.
+primary=""
+for i in $(seq 1 60); do
+  if [ "$("${COMPOSE[@]}" exec -T mongo mongosh --quiet --eval 'db.hello().isWritablePrimary' 2>/dev/null | tail -1 | tr -d '[:space:]')" = "true" ]; then
+    primary=1; break
+  fi
+  sleep 2
 done
+[ -n "$primary" ] || { echo "migrate-mongo-auth: mongo did not become writable primary within 120s" >&2; exit 1; }
+echo "migrate-mongo-auth: mongo is writable primary; applying users"
 "${COMPOSE[@]}" exec -T \
   -e MONGO_ROOT_PASSWORD -e MONGO_APP_PASSWORD -e MONGO_ROOT_PASSWORD_PREVIOUS \
   mongo mongosh --quiet --eval '
