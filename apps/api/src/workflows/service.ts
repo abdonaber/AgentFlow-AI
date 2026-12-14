@@ -526,7 +526,14 @@ export class WorkflowService {
     }
     const now = new Date();
     if (new Date(approval.expiresAt).getTime() <= now.getTime()) {
-      await this.deps.executions.expireApproval(organizationId, execution.id, approvalId, now);
+      const done = await this.deps.executions.expireApproval(
+        organizationId, execution.id, approvalId, now);
+      // expireApproval is atomic: only the caller that wins the
+      // transition gets a record back, so this notifies exactly once
+      // (firing workflow.failed) and never duplicates the sweeper.
+      if (done) {
+        try { this.deps.onExecutionTerminal?.(done); } catch { /* ignore */ }
+      }
       throw new ApiError(409, API_ERROR_CODES.CONFLICT, 'Approval request has expired.');
     }
     // Bind to the checkpoint the interrupt was raised on: a decision for

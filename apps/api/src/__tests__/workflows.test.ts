@@ -908,9 +908,18 @@ describe('independent approval per interrupt (Hardening PR2)', () => {
     const waiting = await waitExecution(app, headers, started.id, ['waiting_approval']);
     const row = deps.workflowExecutions.rows.get(started.id)!;
     row.approvals![0]!.expiresAt = new Date(Date.now() - 1000).toISOString();
+    const terminal: Array<{ id: string; status: string }> = [];
+    (app.locals.workflowService as { deps: { onExecutionTerminal?: unknown } })
+      .deps.onExecutionTerminal = (e: { id: string; status: string }) => terminal.push(e);
     await decide(app, headers, started.id,
       waiting.pendingApprovals[0].id, 'approve').expect(409);
     const failed = await waitExecution(app, headers, started.id, ['failed']);
+    // Decision-time expiry notifies terminal exactly once (the hook
+    // that fires workflow.failed), same as the sweeper path; a later
+    // sweep over the failed execution must not notify again.
+    expect(terminal.map((e) => [e.id, e.status])).toEqual([[started.id, 'failed']]);
+    expect(await app.locals.workflowService.sweepExpiredApprovals()).toBe(0);
+    expect(terminal).toHaveLength(1);
     expect(failed.error).toContain('expired');
     expect(failed.pendingApprovals[0].status).toBe('expired');
     // The sibling pending approval is cancelled in the same atomic

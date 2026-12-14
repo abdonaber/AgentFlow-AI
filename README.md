@@ -199,7 +199,8 @@ Approvals are independent per interrupt (Hardening PR2): each pending
 approval has its own public id in `pendingApprovals`, a decision must name
 that id and resumes only that interrupt (parallel approvals stay paused),
 decisions are atomic single-use and record `decidedBy`/`decidedAt`, and an
-approval that expires fails the execution (sweeper + decision-time check)
+approval that expires fails the execution (sweeper + decision-time check,
+both firing `workflow.failed` exactly once)
 instead of approving implicitly. Internal LangGraph interrupt/checkpoint
 ids are never exposed. Executions paused before PR2 have no interrupt
 binding: their legacy approval is still shown in `pendingApprovals`
