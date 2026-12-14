@@ -628,12 +628,15 @@ describe('review regressions: authorization, output selection, deletion', () => 
     const org = 'a'.repeat(24); const id = 'b'.repeat(24);
     let capturedFilter: Record<string, unknown> = {};
     let capturedUpdate: unknown;
+    let capturedOptions: Record<string, unknown> = {};
     const original = WorkflowExecutionModel.findOneAndUpdate;
     // TEST ONLY stub: captures the filter/update Mongoose would send.
     (WorkflowExecutionModel as { findOneAndUpdate: unknown }).findOneAndUpdate =
-      (filter: Record<string, unknown>, update: unknown) => {
+      (filter: Record<string, unknown>, update: unknown,
+        options: Record<string, unknown>) => {
         capturedFilter = filter;
         capturedUpdate = update;
+        capturedOptions = options;
         return {
           lean: async () => ({
             _id: id, organizationId: org, workflowId: org, ownerId: org,
@@ -658,6 +661,23 @@ describe('review regressions: authorization, output selection, deletion', () => 
     expect(serialized).toContain('cancelled');
     expect(serialized).toContain('agentApprovals');
     expect(serialized).toContain('pendingApproval');
+    // Regression: Mongoose 9 throws on array updates without
+    // updatePipeline, which left expired approvals waiting forever
+    // in real MongoDB while stubbed tests passed.
+    expect(capturedOptions.updatePipeline).toBe(true);
+    // Same requirement for the orphan-recovery pipeline transition.
+    try {
+      (WorkflowExecutionModel as { findOneAndUpdate: unknown }).findOneAndUpdate =
+        (_f: unknown, _u: unknown, options: Record<string, unknown>) => {
+          capturedOptions = options;
+          return { lean: async () => null };
+        };
+      const repo = new MongooseWorkflowExecutionRepository();
+      await repo.failOrphanedExecution(org, id, new Date(), new Date());
+    } finally {
+      (WorkflowExecutionModel as { findOneAndUpdate: unknown }).findOneAndUpdate = original;
+    }
+    expect(capturedOptions.updatePipeline).toBe(true);
   });
 
   it('converging branches and multiple Ends report the executed path output', async () => {
@@ -1222,11 +1242,14 @@ describe('approval recovery after restart (simulated instance restart)', () => {
     const org = 'a'.repeat(24); const id = 'b'.repeat(24);
     let capturedFilter: Record<string, unknown> = {};
     let capturedUpdate: unknown;
+    let capturedOptions: Record<string, unknown> = {};
     const original = WorkflowExecutionModel.findOneAndUpdate;
     (WorkflowExecutionModel as { findOneAndUpdate: unknown }).findOneAndUpdate =
-      (filter: Record<string, unknown>, update: unknown) => {
+      (filter: Record<string, unknown>, update: unknown,
+        options: Record<string, unknown>) => {
         capturedFilter = filter;
         capturedUpdate = update;
+        capturedOptions = options;
         return {
           lean: async () => ({
             _id: id, organizationId: org, workflowId: org, ownerId: org,
@@ -1250,5 +1273,6 @@ describe('approval recovery after restart (simulated instance restart)', () => {
     expect(serialized).toContain('interrupted by a server restart');
     expect(serialized).toContain('runLeaseUntil');
     expect(serialized).toContain('agentApprovals');
+    expect(capturedOptions.updatePipeline).toBe(true);
   });
 });

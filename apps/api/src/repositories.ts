@@ -1173,7 +1173,10 @@ export class MongooseWorkflowExecutionRepository implements WorkflowExecutionRep
         },
         { $unset: ['pendingApproval', 'agentApproval', 'agentApprovals', 'runOwnerId', 'runLeaseUntil'] },
       ] as never,
-      { new: true },
+      // Mongoose 9 refuses array (pipeline) updates without this flag;
+      // without it expire/orphan transitions throw before reaching
+      // MongoDB and the sweeper silently leaves executions waiting.
+      { new: true, updatePipeline: true },
     ).lean();
     return e ? toExecution(e as WorkflowExecutionDoc) : null;
   }
@@ -1225,7 +1228,10 @@ export class MongooseWorkflowExecutionRepository implements WorkflowExecutionRep
         },
         { $unset: ['pendingApproval', 'agentApproval', 'agentApprovals', 'runOwnerId', 'runLeaseUntil'] },
       ] as never,
-      { new: true },
+      // Mongoose 9 refuses array (pipeline) updates without this flag;
+      // without it expire/orphan transitions throw before reaching
+      // MongoDB and the sweeper silently leaves executions waiting.
+      { new: true, updatePipeline: true },
     ).lean();
     return e ? toExecution(e as WorkflowExecutionDoc) : null;
   }

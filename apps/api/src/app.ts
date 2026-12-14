@@ -295,8 +295,10 @@ export function createApp(deps: AppDeps): Express {
     // leases make multi-process safe; valid pending approvals and
     // live-leased executions are never touched.
     const sweepApprovals = () => {
-      void workflowService.sweepExpiredApprovals().catch(() => undefined);
-      void workflowService.recoverOrphanedExecutions().catch(() => undefined);
+      void workflowService.sweepExpiredApprovals().catch((err) =>
+        logger.warn({ err }, 'approval expiry sweep failed'));
+      void workflowService.recoverOrphanedExecutions().catch((err) =>
+        logger.warn({ err }, 'orphan recovery sweep failed'));
     };
     sweepApprovals();
     if (config.nodeEnv !== 'test') {
