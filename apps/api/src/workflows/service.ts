@@ -129,7 +129,7 @@ function renderValue(value: unknown, state: WorkflowGraphState): unknown {
 }
 
 export function evaluateCondition(step: WorkflowStep, state: WorkflowGraphState): boolean {
-  const c = step.config;
+  const c = step.config ?? {};
   const leftTemplate = c.conditionLeft?.trim()
     ? c.conditionLeft
     : `{{steps.${lastOutputStepId(state)}.output}}`;
@@ -277,7 +277,7 @@ export class WorkflowService {
       });
     }
     for (const step of definition.steps) {
-      const c = step.config;
+      const c = step.config ?? {};
       if ((step.type === 'agent' || step.type === 'memory' || c.agentId) && c.agentId) {
         const agent = await this.deps.agents.findById(organizationId, c.agentId);
         if (!agent) {
@@ -406,7 +406,7 @@ export class WorkflowService {
         'Only a finished execution can be re-run.');
     }
     const mayBeSensitive = previous.definition.steps.some((s) =>
-      s.type === 'agent' || (s.type === 'tool' && s.config.toolName === 'http_request'));
+      s.type === 'agent' || (s.type === 'tool' && s.config?.toolName === 'http_request'));
     if (mayBeSensitive && !confirmSensitive) {
       throw new ApiError(409, API_ERROR_CODES.TOOL_APPROVAL_REQUIRED,
         'This workflow may perform sensitive or external actions. Re-running needs explicit confirmation; sensitive tool calls will still ask for approval.');
@@ -816,7 +816,7 @@ export class WorkflowService {
       status: 'running', startedAt: startedAt.toISOString(), error: undefined,
     });
     const timeoutMs = Math.min(
-      step.config.timeoutMs ?? this.deps.limits.stepTimeoutMs,
+      step.config?.timeoutMs ?? this.deps.limits.stepTimeoutMs,
       this.deps.limits.stepTimeoutMs,
     );
     const stepController = new AbortController();
@@ -865,7 +865,7 @@ export class WorkflowService {
     ctx: RunContext, step: WorkflowStep, state: WorkflowGraphState, signal: AbortSignal,
   ): Promise<unknown> {
     const { organizationId, ownerId } = ctx.execution;
-    const c = step.config;
+    const c = step.config ?? {};
     switch (step.type) {
       case 'start':
         return { input: state.input };

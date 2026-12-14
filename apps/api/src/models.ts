@@ -342,7 +342,10 @@ const workflowSchema = new Schema<WorkflowDoc>({
   definition: { type: Schema.Types.Mixed, required: true },
   runReservationToken: { type: String },
   runReservationLeaseUntil: { type: Date },
-}, { timestamps: true });
+  // minimize:false — Mongoose otherwise strips empty objects from the
+  // Mixed definition (e.g. a start/end step's config: {}), and the
+  // stored definition then crashes run validation on read-back.
+}, { timestamps: true, minimize: false });
 workflowSchema.index({ organizationId: 1, createdAt: -1 });
 
 const workflowExecutionSchema = new Schema<WorkflowExecutionDoc>({
@@ -371,7 +374,9 @@ const workflowExecutionSchema = new Schema<WorkflowExecutionDoc>({
   rerunOf: { type: Schema.Types.ObjectId, ref: 'WorkflowExecution' },
   startedAt: { type: Date },
   finishedAt: { type: Date },
-}, { timestamps: true });
+  // See workflowSchema: keep empty config objects in the definition
+  // snapshot (and empty approval args) exactly as written.
+}, { timestamps: true, minimize: false });
 workflowExecutionSchema.index({ organizationId: 1, workflowId: 1, createdAt: -1 });
 workflowExecutionSchema.index({ organizationId: 1, ownerId: 1, createdAt: -1 });
 // Idempotent run creation: one execution per (org, workflow, key).

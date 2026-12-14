@@ -9,7 +9,7 @@ import {
   type FakeProviderBehavior,
 } from './helpers.js';
 import { MongooseWorkflowExecutionRepository } from '../repositories.js';
-import { WorkflowExecutionModel } from '../models.js';
+import { WorkflowExecutionModel, WorkflowModel } from '../models.js';
 
 /**
  * Phase 5 tests. The LLM provider and embedder are TEST ONLY fakes: they
@@ -1181,6 +1181,41 @@ describe('approval recovery after restart (simulated instance restart)', () => {
     expect(await app2.locals.workflowService.recoverOrphanedExecutions()).toBe(1);
     expect(row.status).toBe('failed');
     expect(organization.id).toBeTruthy();
+  });
+
+  it('Mongo documents keep empty step config; config-less stored definition still runs', async () => {
+    // Regression (compose-smoke 500 on POST run): Mongoose minimize
+    // stripped config: {} from start/end steps in the Mixed
+    // definition, so the stored definition crashed run validation
+    // (step.config undefined) against real MongoDB while in-memory
+    // repositories kept it. The Mongo-bound document must retain it.
+    const definition = parallelDefinition();
+    const doc = new WorkflowModel({
+      organizationId: 'a'.repeat(24), ownerId: 'b'.repeat(24),
+      name: 'W', description: '', definition,
+    });
+    const stored = doc.toObject().definition as WorkflowDefinition;
+    expect(stored.steps.find((x) => x.id === 'start')?.config).toEqual({});
+    expect(stored.steps.find((x) => x.id === 'end')?.config).toEqual({});
+    const execDoc = new WorkflowExecutionModel({
+      organizationId: 'a'.repeat(24), workflowId: 'b'.repeat(24),
+      ownerId: 'c'.repeat(24), workflowName: 'W', definition,
+      status: 'queued', input: 'go', stepRuns: [], cancelRequested: false,
+    });
+    const snapshot = execDoc.toObject().definition as WorkflowDefinition;
+    expect(snapshot.steps.find((x) => x.id === 'start')?.config).toEqual({});
+    // Definitions stored before the fix already lost empty configs:
+    // running one must not 500 — it reaches waiting_approval.
+    const { app, deps } = makeApp();
+    const { headers } = await registerUser(app, 'noconfig@example.com', 'NoConfig Org');
+    const workflow = await createWorkflow(app, headers, parallelDefinition());
+    const row = deps.workflows.rows.get(workflow.id)!;
+    for (const s of row.definition.steps) {
+      if (s.id === 'start' || s.id === 'end') delete (s as { config?: unknown }).config;
+    }
+    const started = await runWorkflow(app, headers, workflow.id);
+    const waiting = await waitExecution(app, headers, started.id, ['waiting_approval']);
+    expect(waiting.pendingApprovals).toHaveLength(2);
   });
 
   it('Mongo failOrphanedExecution is one conditional pipeline transition', async () => {
