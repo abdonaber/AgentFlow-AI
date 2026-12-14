@@ -565,6 +565,10 @@ export interface WorkflowPendingApproval {
   decision?: 'approve' | 'reject';
   decidedBy?: string;
   decidedAt?: string;
+  /** Pre-PR2 approval with no interrupt binding: surfaced so it is not
+   *  invisible/stuck, but it can never resume the graph — a decision
+   *  attempt fails the execution closed and the workflow must re-run. */
+  legacy?: boolean;
 }
 export interface WorkflowExecution {
   id: string;

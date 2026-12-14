@@ -202,7 +202,10 @@ decisions are atomic single-use and record `decidedBy`/`decidedAt`, and an
 approval that expires fails the execution (sweeper + decision-time check)
 instead of approving implicitly. Internal LangGraph interrupt/checkpoint
 ids are never exposed. Executions paused before PR2 have no interrupt
-binding and fail closed on a decision attempt — re-run the workflow.
+binding: their legacy approval is still shown in `pendingApprovals`
+(marked `legacy`, synthetic public id, no internal ids) but can never
+resume the graph — a decision attempt or expiry fails the execution
+closed (firing `workflow.failed`) and the workflow must be re-run.
 Restart recovery: pending approvals and checkpoints live in MongoDB, so
 killing and restarting the API process loses nothing and each decision
 still resumes only its own interrupt. A drive lease (heartbeat-renewed)
@@ -571,7 +574,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-291 tests pass locally (vitest, 21 files).
+294 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

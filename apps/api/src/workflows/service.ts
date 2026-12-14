@@ -77,9 +77,39 @@ export const toWorkflowSummary = (w: WorkflowRecord): Workflow => ({
   name: w.name, description: w.description, definition: w.definition,
   createdAt: w.createdAt.toISOString(), updatedAt: w.updatedAt.toISOString(),
 });
-/** Public view of approvals: internal interrupt/checkpoint ids stripped. */
-const publicApprovals = (e: WorkflowExecutionRecord): WorkflowPendingApproval[] =>
-  (e.approvals ?? []).map(({ interruptId: _i, checkpointId: _c, ...rest }) => rest);
+/** Public view of approvals: whitelisted fields only, so internal
+ *  interrupt/checkpoint ids (or any future internal field) never leak.
+ *  A pre-PR2 execution has only the single legacy `pendingApproval`
+ *  (stored without id/status and without an interrupt binding): surface
+ *  it as one pending legacy approval under a synthetic public id so it
+ *  is visible and actionable instead of stuck/invisible, while a
+ *  decision still fails closed (see decideApproval) — it can never
+ *  resume the graph. */
+const publicApproval = (a: WorkflowPendingApproval): WorkflowPendingApproval => ({
+  id: a.id, stepId: a.stepId, kind: a.kind, message: a.message,
+  toolName: a.toolName, args: a.args, requestedAt: a.requestedAt,
+  expiresAt: a.expiresAt, status: a.status, decision: a.decision,
+  decidedBy: a.decidedBy, decidedAt: a.decidedAt, legacy: a.legacy,
+});
+const publicApprovals = (e: WorkflowExecutionRecord): WorkflowPendingApproval[] => {
+  if (e.approvals?.length) return e.approvals.map(publicApproval);
+  if (e.status === 'waiting_approval' && e.pendingApproval) {
+    const legacy = e.pendingApproval;
+    return [publicApproval({
+      id: 'legacy',
+      stepId: legacy.stepId ?? '',
+      kind: legacy.kind ?? 'human_approval',
+      message: legacy.message ?? 'Approval required to continue.',
+      toolName: legacy.toolName,
+      args: legacy.args,
+      requestedAt: legacy.requestedAt ?? e.createdAt.toISOString(),
+      expiresAt: legacy.expiresAt ?? legacy.requestedAt ?? e.createdAt.toISOString(),
+      status: 'pending',
+      legacy: true,
+    })];
+  }
+  return [];
+};
 export const toExecutionSummary = (e: WorkflowExecutionRecord): WorkflowExecution => ({
   id: e.id, organizationId: e.organizationId, workflowId: e.workflowId,
   workflowName: e.workflowName, ownerId: e.ownerId, status: e.status,
@@ -477,11 +507,14 @@ export class WorkflowService {
     const approval = (execution.approvals ?? []).find((a) => a.id === approvalId);
     if (!approval) {
       if (execution.pendingApproval && !(execution.approvals?.length)) {
-        await this.deps.executions.update(organizationId, execution.id, {
+        const done = await this.deps.executions.update(organizationId, execution.id, {
           status: 'failed', pendingApproval: undefined, finishedAt: new Date(),
           error: 'This approval predates independent approval tracking and cannot be '
             + 'bound safely to its interrupt. Re-run the workflow.',
         });
+        if (done) {
+          try { this.deps.onExecutionTerminal?.(done); } catch { /* ignore */ }
+        }
         throw new ApiError(409, API_ERROR_CODES.CONFLICT,
           'Legacy approval cannot be resumed safely; re-run the workflow.');
       }
@@ -540,11 +573,17 @@ export class WorkflowService {
         }
       } else if (execution.pendingApproval && !(execution.approvals?.length)
         && new Date(execution.pendingApproval.expiresAt).getTime() <= now.getTime()) {
-        await this.deps.executions.update(execution.organizationId, execution.id, {
-          status: 'failed', pendingApproval: undefined, finishedAt: now,
-          error: 'Approval request expired before a decision was made.',
-        });
-        failed += 1;
+        const done = await this.deps.executions.update(
+          execution.organizationId, execution.id, {
+            status: 'failed', pendingApproval: undefined, finishedAt: now,
+            error: 'Approval request expired before a decision was made.',
+          });
+        if (done) {
+          failed += 1;
+          // Same terminal notification as the tracked-approval path, so
+          // workflow.failed event triggers fire for legacy expiries too.
+          try { this.deps.onExecutionTerminal?.(done); } catch { /* ignore */ }
+        }
       }
     }
     return failed;

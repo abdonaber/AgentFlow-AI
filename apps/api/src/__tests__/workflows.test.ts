@@ -935,21 +935,73 @@ describe('independent approval per interrupt (Hardening PR2)', () => {
     const { app, deps } = makeApp();
     const { headers, organization, user } = await registerUser(app, 'leg@example.com', 'Leg Org');
     const workflow = await createWorkflow(app, headers, parallelDefinition());
+    // Real pre-PR2 shape: single pendingApproval with NO id/status and
+    // no interrupt binding (internal ids planted to prove they never leak).
     const legacy = await deps.workflowExecutions.create({
       organizationId: organization.id, workflowId: workflow.id, ownerId: user.id,
       workflowName: workflow.name, definition: parallelDefinition(),
       status: 'waiting_approval', input: 'go', stepRuns: [], cancelRequested: false,
       pendingApproval: {
-        id: 'legacy', stepId: 'gateA', kind: 'human_approval', message: 'Proceed?',
+        stepId: 'gateA', kind: 'human_approval', message: 'Proceed?',
         requestedAt: new Date().toISOString(),
-        expiresAt: new Date(Date.now() + 3600_000).toISOString(), status: 'pending',
-      },
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        interruptId: 'internal-interrupt-id', checkpointId: 'internal-checkpoint-id',
+      } as never,
       approvals: [],
     });
+    // Surfaced in pendingApprovals/pendingApproval (not invisible/stuck),
+    // marked legacy, synthetic public id, no internal ids anywhere.
+    const waiting = await waitExecution(app, headers, legacy.id, ['waiting_approval']);
+    expect(waiting.pendingApprovals).toHaveLength(1);
+    expect(waiting.pendingApprovals[0]).toMatchObject({
+      id: 'legacy', stepId: 'gateA', message: 'Proceed?',
+      status: 'pending', legacy: true,
+    });
+    expect(waiting.pendingApproval).toMatchObject({ id: 'legacy', legacy: true });
+    expect(JSON.stringify(waiting)).not.toContain('internal-interrupt-id');
+    expect(JSON.stringify(waiting)).not.toContain('internal-checkpoint-id');
+    expect(JSON.stringify(waiting)).not.toContain('interruptId');
+    expect(JSON.stringify(waiting)).not.toContain('checkpointId');
+    const terminal: Array<{ id: string; status: string }> = [];
+    (app.locals.workflowService as { deps: { onExecutionTerminal?: unknown } })
+      .deps.onExecutionTerminal = (e: { id: string; status: string }) => terminal.push(e);
     const res = await decide(app, headers, legacy.id, 'legacy', 'approve').expect(409);
     expect(JSON.stringify(res.body)).toContain('re-run');
     const after = await waitExecution(app, headers, legacy.id, ['failed']);
     expect(after.error).toContain('Re-run');
+    expect(after.pendingApprovals).toEqual([]);
+    expect(terminal.map((e) => [e.id, e.status])).toEqual([[legacy.id, 'failed']]);
+  });
+
+  it('expired legacy approval fails via sweeper and notifies terminal (workflow.failed)', async () => {
+    const { app, deps } = makeApp();
+    const { headers, organization, user } = await registerUser(app, 'legexp@example.com', 'LegExp Org');
+    const workflow = await createWorkflow(app, headers, parallelDefinition());
+    const legacy = await deps.workflowExecutions.create({
+      organizationId: organization.id, workflowId: workflow.id, ownerId: user.id,
+      workflowName: workflow.name, definition: parallelDefinition(),
+      status: 'waiting_approval', input: 'go', stepRuns: [], cancelRequested: false,
+      pendingApproval: {
+        stepId: 'gateA', kind: 'human_approval', message: 'Proceed?',
+        requestedAt: new Date(Date.now() - 7200_000).toISOString(),
+        expiresAt: new Date(Date.now() - 3600_000).toISOString(),
+      } as never,
+      approvals: [],
+    });
+    const terminal: Array<{ id: string; status: string }> = [];
+    (app.locals.workflowService as { deps: { onExecutionTerminal?: unknown } })
+      .deps.onExecutionTerminal = (e: { id: string; status: string }) => terminal.push(e);
+    const swept = await app.locals.workflowService.sweepExpiredApprovals();
+    expect(swept).toBe(1);
+    const after = await waitExecution(app, headers, legacy.id, ['failed']);
+    expect(after.error).toContain('expired');
+    expect(after.pendingApprovals).toEqual([]);
+    // Exactly one terminal notification, failed — the hook that fires
+    // workflow.failed event triggers.
+    expect(terminal.map((e) => [e.id, e.status])).toEqual([[legacy.id, 'failed']]);
+    // Second sweep is a no-op: no duplicate notification.
+    expect(await app.locals.workflowService.sweepExpiredApprovals()).toBe(0);
+    expect(terminal).toHaveLength(1);
   });
 
   it('parallel agent steps bind approvals per interrupt; neither consumes the sibling', async () => {

@@ -9,7 +9,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../co
 import { Input, Label, Select, Textarea } from '../components/ui/input';
 import {
   ApiError, cancelWorkflowExecution, createWorkflow, decideWorkflowApproval,
-  deleteWorkflow, listAgents, listKnowledgeBases, listProviders, listTools,
+  deleteWorkflow, getWorkflowExecution, listAgents, listKnowledgeBases, listProviders, listTools,
   listWorkflowExecutions, listWorkflows, rerunWorkflowExecution, runWorkflow,
   streamWorkflowExecution, updateWorkflow, validateWorkflow,
 } from '../lib/api';
@@ -275,6 +275,9 @@ export function WorkflowsPage() {
       watch(next.id);
     } catch (cause) {
       fail(cause);
+      // A rejected decision can still have moved the execution (legacy
+      // fail-closed, expiry): refresh so the card/Re-run state is real.
+      await getWorkflowExecution(execution.id).then(setExecution).catch(() => undefined);
     } finally {
       setBusy(false);
     }
@@ -565,16 +568,32 @@ export function WorkflowsPage() {
                           {JSON.stringify(approval.args, null, 2)}
                         </pre>
                       )}
-                      <div className="mt-3 flex gap-2">
-                        <Button type="button" size="sm" disabled={busy}
-                          onClick={() => void decide(approval.id, 'approve')}>
-                          <Check aria-hidden /> Approve
-                        </Button>
-                        <Button type="button" size="sm" variant="destructive" disabled={busy}
-                          onClick={() => void decide(approval.id, 'reject')}>
-                          <X aria-hidden /> Reject
-                        </Button>
-                      </div>
+                      {approval.legacy ? (
+                        <>
+                          <p className="mt-2 text-sm text-muted-foreground">
+                            This approval predates independent approval tracking and
+                            cannot be resumed safely. Ending it fails this execution;
+                            re-run the workflow for a fresh approval.
+                          </p>
+                          <div className="mt-3 flex gap-2">
+                            <Button type="button" size="sm" variant="destructive" disabled={busy}
+                              onClick={() => void decide(approval.id, 'reject')}>
+                              <X aria-hidden /> Fail execution (re-run required)
+                            </Button>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="mt-3 flex gap-2">
+                          <Button type="button" size="sm" disabled={busy}
+                            onClick={() => void decide(approval.id, 'approve')}>
+                            <Check aria-hidden /> Approve
+                          </Button>
+                          <Button type="button" size="sm" variant="destructive" disabled={busy}
+                            onClick={() => void decide(approval.id, 'reject')}>
+                            <X aria-hidden /> Reject
+                          </Button>
+                        </div>
+                      )}
                     </div>
                   ))}
                   <ol className="space-y-2">
