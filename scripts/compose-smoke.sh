@@ -25,7 +25,30 @@ BASE="http://localhost:${API_PORT}"
 WORK="$(mktemp -d)"
 MARKER="compose-smoke-$(date +%s)-$$"
 
-COMPOSE=(docker compose)
+# Isolated temp env/secrets: never touches the developer's .env/.secrets.
+bash scripts/init-env.sh --output "$WORK/.env" --secrets-dir "$WORK/.secrets" >/dev/null
+# Prove reserved-char passwords connect end-to-end (Mongo app + Redis +
+# API URI encoding) through the documented Compose .env escaping: a
+# literal $ is written $$ in the file, Compose interpolation passes one
+# $ to the services, and scripts/migrate-mongo-auth.sh (which reads the
+# file directly) must unescape $$ the same way or it would authenticate
+# with a different password. Actual passwords: root%40$@:/smoke,
+# p%40$@:/smoke, r%24$@:/smoke. No shell exports: the file is the source.
+sed -i \
+  -e 's|^MONGO_ROOT_PASSWORD=.*|MONGO_ROOT_PASSWORD=root%40$$@:/smoke|' \
+  -e 's|^MONGO_APP_PASSWORD=.*|MONGO_APP_PASSWORD=p%40$$@:/smoke|' \
+  -e 's|^REDIS_PASSWORD=.*|REDIS_PASSWORD=r%24$$@:/smoke|' \
+  "$WORK/.env"
+# Compose resolves ./.secrets relative to the project dir; point the keyfile
+# mount at the temp copy via a bind override is complex, so copy only if absent
+# is wrong — instead run from a temp overlay: set COMPOSE_FILE with override.
+cat > "$WORK/override.yml" <<EOF
+services:
+  mongo:
+    volumes:
+      - $WORK/.secrets/mongo-keyfile:/run/secrets/mongo-keyfile:ro
+EOF
+COMPOSE=(docker compose --env-file "$WORK/.env" -f docker-compose.yml -f "$WORK/override.yml")
 if [ -n "${COMPOSE_SMOKE_PROJECT:-}" ]; then
   COMPOSE+=(--project-name "$COMPOSE_SMOKE_PROJECT")
 fi
@@ -108,21 +131,66 @@ echo "compose-smoke: clean boot (docker compose up --build)"
 "${COMPOSE[@]}" up --build -d || fail "docker compose up --build failed"
 verify_stack "clean boot"
 
+# The migration script reads the same .env file directly: with $$-escaped
+# passwords it must authenticate as root/app with the single-$ actual
+# passwords (idempotent re-apply against the running stack).
+echo "compose-smoke: migrate-mongo-auth with $$-escaped passwords in .env"
+COMPOSE_FILE="docker-compose.yml:$WORK/override.yml" \
+  COMPOSE_SMOKE_PROJECT="${COMPOSE_SMOKE_PROJECT:-}" \
+  bash scripts/migrate-mongo-auth.sh --env-file "$WORK/.env" \
+  || fail "migrate-mongo-auth failed with $$-escaped passwords"
+echo "compose-smoke: $$ unescape + root/app auth — SUCCESS"
+
+# Operator cipher-status CLI against real MongoDB: aggregates only,
+# exit 0 when no cipher needs a previous key.
+echo "compose-smoke: cipher-status CLI in api container"
+status_json="$("${COMPOSE[@]}" exec -T api bun apps/api/dist/cipher-status.js)" \
+  || fail "cipher-status CLI failed: $status_json"
+printf '%s' "$status_json" | grep -q '"readyToRemovePreviousKeys": true' \
+  || fail "cipher-status not ready on a fresh stack: $status_json"
+printf '%s' "$status_json" | grep -q '"byFormat"' \
+  || fail "cipher-status missing byFormat counts: $status_json"
+echo "compose-smoke: cipher-status ready, aggregates only — SUCCESS"
+
 # Write a marker document, then restart against the same volume: the
 # marker must survive, proving mongo-init is non-destructive on restart.
-"${COMPOSE[@]}" exec -T mongo mongosh --quiet agentflow --eval \
+APP_PW='p%40$@:/smoke'
+"${COMPOSE[@]}" exec -T -e APP_PW="$APP_PW" mongo mongosh --quiet -u agentflow -p "$APP_PW" --authenticationDatabase agentflow agentflow --eval \
   "db.compose_smoke_markers.insertOne({ marker: '$MARKER', at: new Date() })" >/dev/null \
   || fail "could not write persistence marker to MongoDB"
 
 echo "compose-smoke: restart against existing volume (init must be idempotent, data must survive)"
 "${COMPOSE[@]}" down
+# Literal-password proof: app/Redis passwords with leading/trailing/
+# internal spaces plus $ @ : / supplied via the environment (exact
+# values, no .env parsing). Compose must pass them byte-identical to
+# mongo-init (app user sync), Redis (--requirepass) and the API
+# (config must not trim), or readiness/auth below fails. Root stays
+# as-is so mongo-init can still authenticate to sync the app user.
+export MONGO_APP_PASSWORD='  p $ $$ @ : / smoke  '
+export REDIS_PASSWORD='  r $ $$ @ : / smoke  '
+APP_PW="$MONGO_APP_PASSWORD"
 "${COMPOSE[@]}" up -d || fail "docker compose up after restart failed"
-verify_stack "restart"
+verify_stack "restart (spaced passwords)"
+# Exact-value proof: the spaced app password authenticates, its
+# trimmed variant must NOT.
+if "${COMPOSE[@]}" exec -T mongo mongosh --quiet -u agentflow -p 'p $ $$ @ : / smoke' --authenticationDatabase agentflow agentflow --eval 'db.compose_smoke_markers.countDocuments({})' >/dev/null 2>&1; then
+  fail "trimmed Mongo app password unexpectedly authenticated — spaces were not preserved literally"
+fi
+echo "compose-smoke: spaced Mongo/Redis passwords preserved literally (trimmed variant refused) — SUCCESS"
 
-found="$("${COMPOSE[@]}" exec -T mongo mongosh --quiet agentflow --eval \
+found="$("${COMPOSE[@]}" exec -T mongo mongosh --quiet -u agentflow -p "$APP_PW" --authenticationDatabase agentflow agentflow --eval \
   "db.compose_smoke_markers.countDocuments({ marker: '$MARKER' })" | tail -n 1 | tr -d '[:space:]')"
 [ "$found" = "1" ] \
   || fail "persistence marker missing after restart (count=$found) — restart was destructive"
 echo "compose-smoke [restart]: pre-restart data survived — SUCCESS"
 
+# Unauthenticated access from the host ports must be refused.
+if "${COMPOSE[@]}" exec -T mongo mongosh --quiet agentflow --eval 'db.compose_smoke_markers.countDocuments({})' >/dev/null 2>&1; then
+  fail "unauthenticated MongoDB read unexpectedly succeeded"
+fi
+if "${COMPOSE[@]}" exec -T -e REDISCLI_AUTH= redis redis-cli ping 2>/dev/null | grep -q PONG; then
+  fail "unauthenticated Redis PING unexpectedly succeeded"
+fi
+echo "compose-smoke: unauthenticated Mongo/Redis refused — SUCCESS"
 echo "Docker compose smoke: SUCCESS"

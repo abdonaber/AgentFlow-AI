@@ -1162,6 +1162,19 @@ export interface WorkflowTriggerRepository {
     organizationId: string, id: string, expectedNextRunAt: Date, patch: WorkflowTriggerPatch,
   ): Promise<WorkflowTriggerRecord | null>;
   listEventTriggers(organizationId: string, eventType: string): Promise<WorkflowTriggerRecord[]>;
+  /** CAS re-wrap of a webhook secret cipher: replaces it only if the
+   *  stored cipher is still exactly `expectedCipher`, so a concurrent
+   *  secret rotation is never overwritten by a lazy re-encryption of
+   *  the old secret. False = someone else changed it first. */
+  replaceWebhookSecretCipher(
+    organizationId: string, id: string, expectedCipher: string, newCipher: string,
+  ): Promise<boolean>;
+  /** Operator key-rotation check input: every stored webhook cipher,
+   *  for INTERNAL aggregation only (format/keyId counts and a decrypt
+   *  attempt per cipher, so undecryptable/unknown rows block key
+   *  removal). Cipher values must never reach operator output, logs or
+   *  any HTTP response — only the aggregated status may. */
+  listWebhookSecretCiphers(): Promise<string[]>;
 }
 
 export interface TriggerJobRecord {
@@ -1370,6 +1383,31 @@ export class MongooseWorkflowTriggerRepository implements WorkflowTriggerReposit
       organizationId: oid(organizationId), type: 'event', enabled: true, eventType,
     }).lean();
     return rows.map((r) => toTrigger(r as WorkflowTriggerDoc));
+  }
+  async replaceWebhookSecretCipher(
+    organizationId: string, id: string, expectedCipher: string, newCipher: string,
+  ) {
+    if (!isValidId(organizationId) || !isValidId(id)) return false;
+    // The expected cipher is part of the filter: check and replace are
+    // one atomic operation, so a rotation that landed after the caller
+    // read the trigger makes this a no-op instead of a clobber.
+    const t = await WorkflowTriggerModel.findOneAndUpdate(
+      {
+        _id: oid(id), organizationId: oid(organizationId),
+        webhookSecretCipher: expectedCipher,
+      },
+      { $set: { webhookSecretCipher: newCipher } },
+      { new: true },
+    ).lean();
+    return Boolean(t);
+  }
+  async listWebhookSecretCiphers() {
+    const rows = await WorkflowTriggerModel.find(
+      { webhookSecretCipher: { $exists: true, $nin: [null, ''] } },
+      { webhookSecretCipher: 1 },
+    ).lean();
+    return rows.map((r) => (r as { webhookSecretCipher?: string }).webhookSecretCipher)
+      .filter((c): c is string => Boolean(c));
   }
 }
 

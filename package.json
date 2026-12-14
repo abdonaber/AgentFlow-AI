@@ -13,7 +13,9 @@
     "build": "bun run --filter @agentflow/web build && bun run --filter @agentflow/api build",
     "typecheck": "tsc -p packages/shared && tsc -p packages/ai && tsc -p apps/api && tsc -p apps/web",
     "lint": "oxlint apps packages",
-    "test": "vitest run"
+    "test": "vitest run",
+    "init-env": "bash scripts/init-env.sh",
+    "cipher-status": "bun run --filter @agentflow/api cipher-status"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

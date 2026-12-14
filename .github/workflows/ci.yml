@@ -71,14 +71,111 @@ jobs:
       - name: Full Docker Compose smoke test
         run: bash scripts/compose-smoke.sh
 
+  migration-smoke:
+    name: migration-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # This test owns a uniquely named, disposable volume. It deliberately
+      # seeds it with the pre-auth MongoDB layout, then upgrades that same
+      # volume in place; no existing developer or production volume is used.
+      COMPOSE_SMOKE_PROJECT: agentflow-migration-${{ github.run_id }}
+      MONGO_VOLUME: agentflow-migration-${{ github.run_id }}_mongo-data
+      LEGACY_CONTAINER: agentflow-migration-legacy-${{ github.run_id }}
+      MIGRATION_MARKER: legacy-volume-marker-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Generate isolated ephemeral secrets
+        run: bash scripts/init-env.sh
+      - name: Seed a pre-auth MongoDB volume with real data
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker volume create "$MONGO_VOLUME"
+          cleanup() {
+            docker rm -f "$LEGACY_CONTAINER" >/dev/null 2>&1 || true
+            docker volume rm "$MONGO_VOLUME" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker run -d --name "$LEGACY_CONTAINER" \
+            --mount "type=volume,src=$MONGO_VOLUME,dst=/data/db" \
+            mongo:7 --replSet rs0 --bind_ip_all
+          ready=0
+          for i in $(seq 1 45); do
+            if docker exec "$LEGACY_CONTAINER" mongosh --quiet --eval 'db.adminCommand({ping:1}).ok' 2>/dev/null | grep -qx 1; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          [ "$ready" = "1" ] || { docker logs "$LEGACY_CONTAINER"; echo "legacy mongod did not start"; exit 1; }
+          docker exec "$LEGACY_CONTAINER" mongosh --quiet --eval \
+            'rs.initiate({_id:"rs0",members:[{_id:0,host:"localhost:27017"}]})'
+          primary=0
+          for i in $(seq 1 45); do
+            if docker exec "$LEGACY_CONTAINER" mongosh --quiet --eval 'db.hello().isWritablePrimary' 2>/dev/null | grep -qx true; then
+              primary=1
+              break
+            fi
+            sleep 2
+          done
+          [ "$primary" = "1" ] || { docker logs "$LEGACY_CONTAINER"; echo "legacy replica set did not become PRIMARY"; exit 1; }
+          docker exec "$LEGACY_CONTAINER" mongosh --quiet --eval \
+            "db.getSiblingDB('agentflow').migration_smoke.insertOne({marker:'$MIGRATION_MARKER',createdAt:new Date()})"
+          echo "Seeded legacy volume with marker $MIGRATION_MARKER"
+          docker rm -f "$LEGACY_CONTAINER"
+          # Keep the volume: the next step starts the authenticated Compose
+          # MongoDB service against this exact pre-existing volume.
+          trap - EXIT
+      - name: Start authenticated MongoDB against the legacy volume
+        run: docker compose --project-name "$COMPOSE_SMOKE_PROJECT" up -d mongo
+      - name: Migrate existing volume without deleting data
+        run: COMPOSE_SMOKE_PROJECT="$COMPOSE_SMOKE_PROJECT" bash scripts/migrate-mongo-auth.sh
+      - name: Verify preserved data and both authenticated users
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT_PASSWORD="$(grep -E '^MONGO_ROOT_PASSWORD=' .env | cut -d= -f2-)"
+          APP_PASSWORD="$(grep -E '^MONGO_APP_PASSWORD=' .env | cut -d= -f2-)"
+          export ROOT_PASSWORD APP_PASSWORD MIGRATION_MARKER
+          docker compose --project-name "$COMPOSE_SMOKE_PROJECT" exec -T \
+            -e ROOT_PASSWORD -e APP_PASSWORD -e MIGRATION_MARKER mongo mongosh --quiet --eval '
+              const admin = db.getSiblingDB("admin");
+              if (!admin.auth("root", process.env.ROOT_PASSWORD)) { print("root auth failed"); quit(1); }
+              const app = db.getSiblingDB("agentflow");
+              const doc = app.migration_smoke.findOne({marker: process.env.MIGRATION_MARKER});
+              if (!doc) { print("legacy data marker missing"); quit(1); }
+              print("root auth + legacy marker: SUCCESS");
+            '
+          docker compose --project-name "$COMPOSE_SMOKE_PROJECT" exec -T \
+            -e APP_PASSWORD -e MIGRATION_MARKER mongo mongosh --quiet --eval '
+              if (!db.getSiblingDB("agentflow").auth("agentflow", process.env.APP_PASSWORD)) { print("app auth failed"); quit(1); }
+              const doc = db.getSiblingDB("agentflow").migration_smoke.findOne({marker: process.env.MIGRATION_MARKER});
+              if (!doc) { print("app cannot read preserved marker"); quit(1); }
+              print("least-privilege app auth + preserved marker: SUCCESS");
+            '
+          if docker compose --project-name "$COMPOSE_SMOKE_PROJECT" exec -T mongo mongosh --quiet --eval 'db.getSiblingDB("agentflow").migration_smoke.countDocuments({})' >/dev/null 2>&1; then
+            echo "::error::Unauthenticated MongoDB access unexpectedly succeeded"
+            exit 1
+          fi
+          echo "migration-smoke: old volume upgraded in place; data preserved; root/app auth works; unauthenticated access refused — SUCCESS"
+      - name: Cleanup isolated migration stack
+        if: always()
+        run: |
+          docker compose --project-name "$COMPOSE_SMOKE_PROJECT" down -v || true
+          docker rm -f "$LEGACY_CONTAINER" >/dev/null 2>&1 || true
+          docker volume rm "$MONGO_VOLUME" >/dev/null 2>&1 || true
+          rm -rf .secrets .env
+
   ci-success:
     name: CI Success
     runs-on: ubuntu-latest
-    needs: [audit-typecheck-test-build, docker-smoke, compose-smoke]
+    needs: [audit-typecheck-test-build, docker-smoke, compose-smoke, migration-smoke]
     if: always()
     steps:
       - name: Require all jobs to succeed
         run: |
           [ "${{ needs.audit-typecheck-test-build.result }}" = "success" ] && \
           [ "${{ needs.docker-smoke.result }}" = "success" ] && \
-          [ "${{ needs.compose-smoke.result }}" = "success" ]
+          [ "${{ needs.compose-smoke.result }}" = "success" ] && \
+          [ "${{ needs.migration-smoke.result }}" = "success" ]

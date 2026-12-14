@@ -272,13 +272,116 @@ Prerequisites: [Bun](https://bun.sh) 1.4+, MongoDB and Redis (or Docker).
 
 ```bash
 bun install
-cp .env.example .env        # fill values; LLM keys are optional
+bun run init-env            # generates .env secrets + .secrets/mongo-keyfile (idempotent)
 docker compose up -d mongo mongo-init redis   # or use your own MongoDB/Redis
 bun run dev                 # API on http://localhost:4000
 bun run dev:web             # Web on http://localhost:5173 (proxies /api, /health)
 ```
 
-Full stack in Docker: `docker compose up --build` — the API runs the
+Full stack in Docker: `bun run init-env && docker compose up --build`.
+Compose is local-development only, hardened by default: API/Mongo/Redis
+bind 127.0.0.1 (widen via AGENTFLOW_*_BIND only explicitly, behind TLS),
+MongoDB requires auth (root + least-privilege app user) with a replica-set
+keyfile, and Redis requires a password. Secrets live in .env/.secrets
+(git- and docker-ignored, never in the image); the API container receives
+an explicit environment, never the Mongo root password.
+
+### Migrating a pre-auth volume (data preserved, never down -v)
+1. `bun run init-env` (warns if a mongo-data volume exists).
+2. With the old stack running: `bash scripts/migrate-mongo-auth.sh` —
+   creates root + app users from .env via the localhost exception and
+   verifies both logins. Idempotent; also the password-rotation path.
+3. `docker compose up --build`; pre-migration data and webhooks survive,
+   unauthenticated host access is refused. If auth fails, mongo-init exits
+   immediately naming the migration script.
+Break-glass (root password lost) — the single supported recovery path:
+1. Set a NEW `MONGO_ROOT_PASSWORD` in `.env` (remove any
+   `MONGO_ROOT_PASSWORD_PREVIOUS`); keep `.secrets/mongo-keyfile` in place.
+2. Run `bash scripts/migrate-mongo-auth.sh --break-glass`. The script
+   stops the stack (`api`, `mongo-init`, `mongo`) first, then refuses to
+   proceed while any other running container mounts the existing
+   `mongo-data` volume, so no second mongod can ever open the same data.
+   It recreates only the same Compose `mongo` service on that same volume
+   temporarily without `--auth`/`--keyFile` and with no published port
+   (reachable solely via `docker compose exec`), resets root + app users
+   from `.env`, then recreates the normal authenticated `mongo` service
+   and verifies both logins and unauthenticated refusal. On failure it
+   still restores the authenticated service rather than leaving the
+   no-auth temporary running.
+3. `docker compose up --build` to return the stack to normal.
+Never start a standalone mongod against the volume, never create a
+replacement volume, and never delete the volume (`down -v`); recovery
+reuses the existing data exactly as-is and is safe to re-run.
+
+### Rotating secrets
+- Rolling deploy of keyring code: cipher writes default to v1
+  (TRIGGER_SECRET_CIPHER_WRITE_VERSION=v1) so pre-keyring replicas can
+  still decrypt new/rotated webhook secrets. Only after every replica
+  runs keyring code, set TRIGGER_SECRET_CIPHER_WRITE_VERSION=v2 and
+  redeploy; ciphers then upgrade lazily on delivery. Do not rotate the
+  trigger key itself until that rollout completes.
+- Trigger key (rolling-safe, three stages): (1) distribute — set
+  TRIGGER_SECRET_ENCRYPTION_KEY_NEXT to the new key and
+  TRIGGER_SECRET_KEY_ROTATION_STAGE=distribute on EVERY replica; the
+  old current still encrypts and NEXT only decrypts. (2) Verify every
+  replica runs that config. (3) promote — NEXT becomes
+  TRIGGER_SECRET_ENCRYPTION_KEY, the old key moves to
+  TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS, stage=promote and
+  TRIGGER_SECRET_KEY_ROTATION_FLEET_READY=true; boot refuses promotion
+  without the attestation, and a still-distributing replica decrypts
+  promoted writes via NEXT without downgrading them. Rollback before
+  promotion: drop NEXT/stage. Rollback after: reverse current/PREVIOUS
+  under the same gate. Webhook ciphers lazily re-wrap (CAS) on
+  delivery; remove a previous key ONLY after the cipher-status check
+  (below) reports readyToRemovePreviousKeys=true. Passwords with
+  reserved chars (% $ @ : /) are supported: keep them in the separate
+  *_PASSWORD variables (the API encodes the complete URI component);
+  in a Compose .env file write a literal $ as $$ so Compose
+  interpolation passes one $ through — scripts/migrate-mongo-auth.sh
+  applies the same $$ unescape when reading .env directly, so it
+  authenticates with the actual single-$ password. Passwords are
+  preserved literally everywhere (API config, scripts, Compose):
+  leading/trailing/internal spaces are part of the credential and
+  are never trimmed; a whitespace-only value is a real password,
+  only an absent/empty variable means none. Supply space-padded
+  passwords via the environment/secret store so the exact value
+  reaches every service (unquoted .env parsing may trim them).
+  If mongo-init reports MongoDB authentication failed it stops
+  immediately (no 180s retry) and points at the migration script;
+  connection/not-ready states still wait with a bounded timeout.
+- Cipher-status check (operator CLI, no HTTP endpoint):
+  `docker compose exec api bun apps/api/dist/cipher-status.js`
+  (locally: `bun run cipher-status` with env pointing at the DB).
+  It prints one JSON object with cipher counts by format (v1/v2/
+  unknown) and keyId, needsRewrap, undecryptable and unknownFormat
+  counts, the keyring as keyIds+roles, and readyToRemovePreviousKeys.
+  It never prints key material, passwords, IVs or cipher data. Exit
+  code 0 means safe to remove previous/JWT-legacy material; exit 2
+  means NOT ready — keep every previous key. Any undecryptable or
+  unknown-format row keeps ready=false and migrationComplete=false,
+  so a stranded cipher can never be counted as migrated.
+- JWT_SECRET rotation: copy the OLD value to JWT_SECRET_PREVIOUS
+  (decrypt-only legacy material; it never signs tokens and never
+  encrypts new webhook secrets), set the new JWT_SECRET, and redeploy
+  every replica with both values. Webhooks created when the trigger
+  key was JWT-derived keep decrypting via JWT_SECRET_PREVIOUS and
+  re-wrap (CAS) to the dedicated/current key on delivery. Remove
+  JWT_SECRET_PREVIOUS only after cipher-status reports
+  readyToRemovePreviousKeys=true; dropping it earlier strands dormant
+  JWT-derived webhooks (they answer 404).
+- Mongo root password: copy the current value to
+  MONGO_ROOT_PASSWORD_PREVIOUS in .env, set MONGO_ROOT_PASSWORD to the
+  new value, run scripts/migrate-mongo-auth.sh (authenticates with the
+  previous password first, updates root+app, verifies new logins), then
+  remove MONGO_ROOT_PASSWORD_PREVIOUS. App/Redis passwords: update .env,
+  run the migration script (Mongo app) / restart redis+api (Redis). Keyfile: replace
+  .secrets/mongo-keyfile and restart mongo.
+
+### Production
+Use managed MongoDB (Atlas mongodb+srv, TLS, least-privilege user, IP
+allowlist, vector index) and managed Redis (rediss://; readiness-only
+today but required by config), platform secret store instead of .env,
+the image behind a TLS reverse proxy, exact CORS origins. — the API runs the
 production image in production mode and serves the built web app (root page
 + SPA fallback) alongside `/api`, `/health` and `/readiness` on
 http://localhost:4000. The one-shot `mongo-init` service initialises the
@@ -449,7 +552,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-241 tests pass locally (vitest, 21 files).
+277 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

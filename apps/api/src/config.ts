@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   DEFAULT_EMBEDDING_MODEL, DEFAULT_MODELS, SUPPORTED_MODELS, isSupportedModel,
   type LlmProvidersConfig, type ProviderName,
@@ -7,13 +7,33 @@ import { z } from 'zod';
 
 const emptyToUndefined = (v: unknown) => (typeof v === 'string' && v.trim() === '' ? undefined : v);
 const optionalString = z.preprocess(emptyToUndefined, z.string().trim().min(1).optional());
+/** Raw service passwords are NEVER trimmed: MongoDB/Redis receive the
+ *  exact value Compose passes, so leading/trailing/internal spaces are
+ *  part of the credential. Only a truly absent/empty variable means
+ *  "no password"; a whitespace-only value is a real password and must
+ *  not be silently converted to absent or to a trimmed variant. */
+const rawPassword = z.preprocess(
+  (v: unknown) => (v === '' ? undefined : v),
+  z.string().min(1).optional(),
+);
 
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
   MONGODB_URI: optionalString,
   REDIS_URL: optionalString,
+  /** Raw passwords injected (percent-encoded) into the URI userinfo by
+   *  loadConfig, so reserved characters cannot break the URI. Compose
+   *  passes these instead of interpolating secrets into URIs. */
+  MONGO_APP_PASSWORD: rawPassword,
+  REDIS_PASSWORD: rawPassword,
   JWT_SECRET: optionalString,
+  /** Previous JWT secret, retained ONLY as decrypt-only legacy material
+   *  for webhook ciphers created when the trigger key was JWT-derived.
+   *  It never signs tokens and never encrypts new webhook secrets.
+   *  Remove it only after the cipher-status check proves no cipher
+   *  still needs it. */
+  JWT_SECRET_PREVIOUS: optionalString,
   JWT_REFRESH_SECRET: optionalString,
   CORS_ALLOWED_ORIGINS: optionalString,
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
@@ -61,9 +81,25 @@ const envSchema = z.object({
   /** Base for exponential retry backoff of dispatch failures, milliseconds. */
   TRIGGER_RETRY_BASE_MS: z.coerce.number().int().min(100).max(3600000).default(30000),
   /** Key material (>= 32 chars) encrypting webhook HMAC secrets at rest.
-   *  Unset = derived from JWT_SECRET (rotating JWT_SECRET then requires
-   *  rotating webhook secrets). */
+   *  Unset = derived from JWT_SECRET (JWT_SECRET then stays in the keyring
+   *  as legacy decrypt-only material once a dedicated key is added). */
   TRIGGER_SECRET_ENCRYPTION_KEY: optionalString,
+  /** Comma-separated previous trigger key materials (each >= 32 chars),
+   *  decrypt-only during rotation. Remove an entry only after the
+   *  cipher-status check reports zero ciphers not on the current key. */
+  TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: optionalString,
+  /** Next trigger key, decrypt-only during the distribute stage of a
+   *  rolling rotation. It must reach every replica before promotion. */
+  TRIGGER_SECRET_ENCRYPTION_KEY_NEXT: optionalString,
+  /** Rotation gate: stable (no rotation), distribute (NEXT decrypt-only
+   *  everywhere, current still encrypts), promote (new current encrypts,
+   *  old key retained in PREVIOUS; requires fleet-ready attestation). */
+  TRIGGER_SECRET_KEY_ROTATION_STAGE: z.enum(['stable', 'distribute', 'promote']).default('stable'),
+  TRIGGER_SECRET_KEY_ROTATION_FLEET_READY: z.enum(['true', 'false']).default('false'),
+  /** Cipher format for NEW webhook secret writes. Default v1 keeps writes
+   *  readable by pre-keyring replicas during a rolling deploy; set v2
+   *  only after every replica runs keyring code (expand/contract). */
+  TRIGGER_SECRET_CIPHER_WRITE_VERSION: z.enum(['v1', 'v2']).default('v1'),
   /** Optional override for the built web app directory (default: apps/web/dist). */
   WEB_DIST_DIR: optionalString,
 });
@@ -106,11 +142,167 @@ export interface AppConfig {
     concurrency: number;
     retryBaseMs: number;
     secretEncryptionKey?: string;
+    previousSecretEncryptionKeys: string[];
+    nextSecretEncryptionKey?: string;
+    keyRotationStage: 'stable' | 'distribute' | 'promote';
+    /** Keyring, current first: [dedicated key or JWT_SECRET, ...previous,
+     *  JWT_SECRET as legacy decrypt-only when a dedicated key is set],
+     *  de-duplicated. Only the first entry ever encrypts. */
+    secretKeyMaterials: string[];
+    /** Same keyring with operator-facing roles (materials stay secret;
+     *  status output exposes only derived keyIds + roles). */
+    secretKeyring: Array<{ material: string; role: string }>;
+    cipherWriteVersion: 'v1' | 'v2';
   };
+  /** Non-fatal boot warnings (logged by createApp). Never contains a
+   *  secret value or a credential-bearing URI. */
+  warnings: string[];
 }
 
 export class ConfigError extends Error {
   constructor(message: string) { super(message); this.name = 'ConfigError'; }
+}
+
+/**
+ * Exact placeholder values this repository once shipped in .env.example,
+ * docker-compose.yml and scripts/docker-smoke.sh. They are public, so
+ * they are rejected as JWT/trigger key material in EVERY environment —
+ * a copied example must never boot, even locally. Exported only so the
+ * regression test can iterate the same list the loader enforces.
+ */
+export const KNOWN_SHIPPED_PLACEHOLDER_SECRETS: readonly string[] = [
+  "change-me-generate-a-long-random-secret",
+  "change-me-generate-another-long-random-secret",
+  "dev-only-secret-change-me-32-chars-minimum",
+  "dev-only-refresh-secret-32-chars-minimum",
+  "ci-only-fake-jwt-secret-32-chars-minimum",
+  "ci-only-fake-refresh-secret-32-chars-min",
+];
+const shippedPlaceholderHashes = new Set(
+  KNOWN_SHIPPED_PLACEHOLDER_SECRETS.map(
+    (v) => createHash('sha256').update(v).digest('hex')),
+);
+const isShippedPlaceholder = (value: string): boolean =>
+  shippedPlaceholderHashes.has(createHash('sha256').update(value).digest('hex'));
+
+/** Obvious placeholder / human-chosen patterns, rejected in production. */
+const WEAK_SECRET_PATTERNS: readonly RegExp[] = [
+  /change[-_ ]?me/i, /placeholder/i, /replace[-_ ]?(me|this)/i,
+  /your[-_ ]?(secret|key|password|token)/i, /\bexample\b/i, /\bsample\b/i,
+  /\bdummy\b/i, /\bfake\b/i, /dev[-_ ]?only/i, /\bdevelopment\b/i,
+  /\btest(ing)?[-_ ]?(secret|key|password)\b/i, /password/i, /letmein/i,
+  /\bdefault[-_ ]?(secret|key|password)\b/i, /\btodo\b/i, /x{6,}/i,
+  /123456/, /qwerty/i, /asdfgh/i, /zxcvbn/i, /^(.)\1+$/,
+];
+
+/**
+ * Low-entropy check for production secrets. Shannon entropy of the
+ * string itself (bits/char x length) plus structural repetition:
+ * a random 64-char hex secret scores ~250, a random 32-char hex ~115,
+ * while 'a'*40 scores 0 and 'ab'*32 scores 32. The 90-bit floor rejects
+ * repeated/short-alphabet human choices without rejecting generated
+ * hex/base64/passphrase material of the required length.
+ */
+function isWeakSecret(value: string): boolean {
+  if (WEAK_SECRET_PATTERNS.some((re) => re.test(value))) return true;
+  const counts = new Map<string, number>();
+  for (const ch of value) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  if (counts.size < 8) return true;
+  let bitsPerChar = 0;
+  for (const n of counts.values()) {
+    const p = n / value.length;
+    bitsPerChar -= p * Math.log2(p);
+  }
+  if (bitsPerChar * value.length < 90) return true;
+  // Short repeating period ('abcd1234abcd1234...') regardless of alphabet.
+  for (let period = 1; period <= Math.min(8, value.length / 2); period += 1) {
+    let repeats = true;
+    for (let i = period; i < value.length; i += 1) {
+      if (value[i] !== value[i - period]) { repeats = false; break; }
+    }
+    if (repeats) return true;
+  }
+  // Mostly sequential characters ('abcdef...', '987654...').
+  let sequential = 0;
+  for (let i = 1; i < value.length; i += 1) {
+    if (Math.abs(value.charCodeAt(i) - value.charCodeAt(i - 1)) === 1) sequential += 1;
+  }
+  return sequential / (value.length - 1) > 0.5;
+}
+
+interface ParsedUri { hosts: string[]; hasCredentials: boolean; tls: boolean }
+function parseServiceUri(uri: string): ParsedUri | null {
+  const match = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]*)(?:[/?#]|$)/i.exec(uri.trim());
+  if (!match) return null;
+  const scheme = match[1]!.toLowerCase();
+  const authority = match[2]!;
+  const at = authority.lastIndexOf('@');
+  const hasCredentials = at > 0;
+  const hostList = at >= 0 ? authority.slice(at + 1) : authority;
+  const hosts = hostList.split(',').map((h) => {
+    const host = h.trim();
+    if (host.startsWith('[')) return host.slice(1, host.indexOf(']')).toLowerCase();
+    return host.split(':')[0]!.toLowerCase();
+  }).filter(Boolean);
+  if (hosts.length === 0) return null;
+  const query = uri.includes('?') ? uri.slice(uri.indexOf('?') + 1) : '';
+  const params = new URLSearchParams(query.split('#')[0]);
+  const tlsParam = params.get('tls') ?? params.get('ssl');
+  const tls = scheme === 'mongodb+srv' || scheme === 'rediss'
+    || (tlsParam !== null && tlsParam.toLowerCase() === 'true');
+  return { hosts, hasCredentials, tls };
+}
+const isLocalHost = (host: string): boolean =>
+  host === 'localhost' || host.endsWith('.localhost')
+  || host === '127.0.0.1' || host === '::1';
+
+/**
+ * Warn (never reject) on a non-localhost service URI without credentials
+ * or without TLS: a private-network deployment without either can be
+ * legitimate, and rejecting it would break existing installs. Managed
+ * production services should use authenticated TLS URIs.
+ */
+const encodeUserinfo = (value: string): string =>
+  [...new TextEncoder().encode(value)].map((b) => {
+    const c = String.fromCharCode(b);
+    return /[A-Za-z0-9._~-]/.test(c) ? c : `%${b.toString(16).toUpperCase().padStart(2, '0')}`;
+  }).join('');
+
+/**
+ * Inject a RAW password (separate env var) into URI userinfo, encoding
+ * the complete component exactly once. The URL password setter is not
+ * sufficient: it leaves literal escapes such as %40 and reserved $ in
+ * place, so parsers decode %40 to @ and MongoDB rejects $. Building
+ * userinfo manually also preserves multi-host MongoDB URIs that the
+ * URL constructor cannot represent. A password already embedded in the
+ * URI (no separate env var) is left untouched, never double-encoded.
+ */
+function withPassword(uri: string, password: string | undefined, username?: string): string {
+  if (!password) return uri;
+  const match = /^([a-z][a-z0-9+.-]*:\/\/)([^/?#]*)([\s\S]*)$/i.exec(uri.trim());
+  if (!match) throw new ConfigError('Service URI could not be parsed for credential injection');
+  const [, prefix, authority, rest] = match as unknown as [string, string, string, string];
+  const at = authority.lastIndexOf('@');
+  const hosts = at >= 0 ? authority.slice(at + 1) : authority;
+  const existingUser = at > 0 ? authority.slice(0, at).split(':')[0] : undefined;
+  const user = existingUser || (username ? encodeUserinfo(username) : '');
+  const userinfo = user ? `${user}:${encodeUserinfo(password)}@` : `:${encodeUserinfo(password)}@`;
+  return `${prefix}${userinfo}${hosts}${rest}`;
+}
+
+function uriWarnings(name: string, uri: string | undefined): string[] {
+  if (!uri) return [];
+  const parsed = parseServiceUri(uri);
+  if (!parsed) return [`${name} could not be parsed as a service URI; verify it before relying on this deployment.`];
+  if (parsed.hosts.every(isLocalHost)) return [];
+  const warnings: string[] = [];
+  if (!parsed.hasCredentials) {
+    warnings.push(`${name} points at a non-localhost host without credentials; use an authenticated URI (least-privilege user) for production.`);
+  }
+  if (!parsed.tls) {
+    warnings.push(`${name} points at a non-localhost host without TLS; use a TLS URI (mongodb+srv / tls=true / rediss://) for production.`);
+  }
+  return warnings;
 }
 
 /**
@@ -128,23 +320,116 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const e = parsed.data;
   const isProduction = e.NODE_ENV === 'production';
 
-  for (const [name, value] of [['JWT_SECRET', e.JWT_SECRET], ['JWT_REFRESH_SECRET', e.JWT_REFRESH_SECRET]] as const) {
-    if (value !== undefined && value.length < 32) {
+  // Previous trigger keys: comma-separated, each >= 32 chars, no empty
+  // entries and no duplicates (a duplicate would silently shrink the
+  // keyring an operator believes they configured).
+  const previousTriggerKeys: string[] = [];
+  if (e.TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS !== undefined) {
+    for (const entry of e.TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS.split(',')) {
+      const value = entry.trim();
+      if (!value) {
+        throw new ConfigError('TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS must not contain empty entries');
+      }
+      if (previousTriggerKeys.includes(value)) {
+        throw new ConfigError('TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS must not contain duplicates');
+      }
+      previousTriggerKeys.push(value);
+    }
+  }
+
+  const namedSecrets: Array<[string, string | undefined]> = [
+    ['JWT_SECRET', e.JWT_SECRET],
+    ['JWT_SECRET_PREVIOUS', e.JWT_SECRET_PREVIOUS],
+    ['JWT_REFRESH_SECRET', e.JWT_REFRESH_SECRET],
+    ['TRIGGER_SECRET_ENCRYPTION_KEY', e.TRIGGER_SECRET_ENCRYPTION_KEY],
+    ...previousTriggerKeys.map((v, i): [string, string] =>
+      [`TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS[${i}]`, v]),
+    ['TRIGGER_SECRET_ENCRYPTION_KEY_NEXT', e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT],
+  ];
+  for (const [name, value] of namedSecrets) {
+    if (value === undefined) continue;
+    if (isShippedPlaceholder(value)) {
+      throw new ConfigError(
+        `${name} is a known placeholder shipped with this repository; generate a unique random secret instead`);
+    }
+    if (value.length < 32) {
       throw new ConfigError(`${name} must be at least 32 characters`);
     }
-    if (isProduction && value === undefined) {
-      throw new ConfigError(`${name} is required in production (at least 32 characters)`);
+    if (isProduction && isWeakSecret(value)) {
+      throw new ConfigError(
+        `${name} looks like a placeholder or low-entropy secret; generate a unique random secret (e.g. 32 random bytes, hex-encoded)`);
     }
+  }
+  if (isProduction && !e.JWT_SECRET) {
+    throw new ConfigError('JWT_SECRET is required in production (at least 32 characters)');
+  }
+  if (isProduction && !e.JWT_REFRESH_SECRET) {
+    throw new ConfigError('JWT_REFRESH_SECRET is required in production (at least 32 characters)');
   }
   if (isProduction && !e.MONGODB_URI) throw new ConfigError('MONGODB_URI is required in production');
   if (isProduction && !e.REDIS_URL) throw new ConfigError('REDIS_URL is required in production');
   if (e.JWT_SECRET && e.JWT_REFRESH_SECRET && e.JWT_SECRET === e.JWT_REFRESH_SECRET) {
     throw new ConfigError('JWT_SECRET and JWT_REFRESH_SECRET must be different');
   }
-  if (e.TRIGGER_SECRET_ENCRYPTION_KEY !== undefined
-    && e.TRIGGER_SECRET_ENCRYPTION_KEY.length < 32) {
-    throw new ConfigError('TRIGGER_SECRET_ENCRYPTION_KEY must be at least 32 characters');
+  // Pairwise distinctness across JWT / refresh / trigger current+previous
+  // in production: one leaked or rotated value must not silently be
+  // another purpose's key. Outside production equality is tolerated
+  // (tests/dev) and the keyring de-duplicates.
+  if (isProduction) {
+    const seen = new Map<string, string>();
+    for (const [name, value] of namedSecrets) {
+      if (value === undefined) continue;
+      const other = seen.get(value);
+      if (other) throw new ConfigError(`${name} and ${other} must be different`);
+      seen.set(value, name);
+    }
   }
+
+  // Safe rolling rotation gate. NEXT is decrypt-only while distributed;
+  // promotion (new current + old in PREVIOUS) is refused unless the
+  // operator explicitly attests every replica already decrypts NEXT.
+  // Legacy PREVIOUS-only configs must declare promote+ready too, so a
+  // one-step promotion cannot silently bypass distribution.
+  const rotationStage = e.TRIGGER_SECRET_KEY_ROTATION_STAGE;
+  const fleetReady = e.TRIGGER_SECRET_KEY_ROTATION_FLEET_READY === 'true';
+  if (rotationStage === 'distribute') {
+    if (!e.TRIGGER_SECRET_ENCRYPTION_KEY) throw new ConfigError('TRIGGER_SECRET_KEY_ROTATION_STAGE=distribute requires a dedicated current TRIGGER_SECRET_ENCRYPTION_KEY');
+    if (!e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT) throw new ConfigError('TRIGGER_SECRET_KEY_ROTATION_STAGE=distribute requires TRIGGER_SECRET_ENCRYPTION_KEY_NEXT (decrypt-only)');
+    if (fleetReady) throw new ConfigError('TRIGGER_SECRET_KEY_ROTATION_FLEET_READY must stay false during distribute; set stage=promote only after every replica decrypts NEXT');
+  } else if (rotationStage === 'promote') {
+    if (!e.TRIGGER_SECRET_ENCRYPTION_KEY) throw new ConfigError('TRIGGER_SECRET_KEY_ROTATION_STAGE=promote requires the new dedicated TRIGGER_SECRET_ENCRYPTION_KEY');
+    if (e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT) throw new ConfigError('TRIGGER_SECRET_ENCRYPTION_KEY_NEXT must be removed at promote (move it to TRIGGER_SECRET_ENCRYPTION_KEY and the old key to PREVIOUS)');
+    if (previousTriggerKeys.length === 0) throw new ConfigError('TRIGGER_SECRET_KEY_ROTATION_STAGE=promote requires the old key in TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS');
+    if (!fleetReady) throw new ConfigError('Refusing trigger key promotion: set TRIGGER_SECRET_KEY_ROTATION_FLEET_READY=true only after every replica runs stage=distribute with this key as NEXT');
+  } else {
+    if (e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT) throw new ConfigError('TRIGGER_SECRET_ENCRYPTION_KEY_NEXT requires TRIGGER_SECRET_KEY_ROTATION_STAGE=distribute');
+    if (previousTriggerKeys.length > 0) throw new ConfigError('TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS requires TRIGGER_SECRET_KEY_ROTATION_STAGE=promote and fleet-ready attestation; distribute the new key as NEXT first');
+    if (fleetReady) throw new ConfigError('TRIGGER_SECRET_KEY_ROTATION_FLEET_READY is only valid with stage=promote');
+  }
+  if (e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT
+    && (e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT === e.TRIGGER_SECRET_ENCRYPTION_KEY
+      || previousTriggerKeys.includes(e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT))) {
+    throw new ConfigError('TRIGGER_SECRET_ENCRYPTION_KEY_NEXT must differ from current and previous trigger keys');
+  }
+
+  const corsAllowedOrigins = (e.CORS_ALLOWED_ORIGINS ?? 'http://localhost:5173')
+    .split(',').map((s) => s.trim()).filter(Boolean);
+  if (isProduction && corsAllowedOrigins.includes('*')) {
+    throw new ConfigError(
+      'CORS_ALLOWED_ORIGINS must list explicit origins in production; "*" is not allowed with credentialed requests');
+  }
+
+  const warnings: string[] = [];
+  if (isProduction && !e.TRIGGER_SECRET_ENCRYPTION_KEY) {
+    // Warning, not rejection: existing deployments derive the trigger
+    // key from JWT_SECRET, and refusing to boot would break them. The
+    // keyring keeps JWT_SECRET as legacy decrypt-only material once a
+    // dedicated key is added, so migrating loses no webhook secret.
+    warnings.push(
+      'TRIGGER_SECRET_ENCRYPTION_KEY is not set in production: webhook secrets are encrypted with material derived from JWT_SECRET. Set a dedicated key; existing webhook secrets keep decrypting via the legacy keyring entry and are re-wrapped on use; when rotating JWT_SECRET, retain the old value in JWT_SECRET_PREVIOUS (decrypt-only) until the cipher-status check proves no cipher needs it.');
+  }
+  warnings.push(...uriWarnings('MONGODB_URI', e.MONGODB_URI ? withPassword(e.MONGODB_URI, e.MONGO_APP_PASSWORD, 'agentflow') : undefined));
+  warnings.push(...uriWarnings('REDIS_URL', e.REDIS_URL ? withPassword(e.REDIS_URL, e.REDIS_PASSWORD) : undefined));
 
   const modelOverrides: Array<[ProviderName, string | undefined, string]> = [
     ['anthropic', e.ANTHROPIC_MODEL, 'ANTHROPIC_MODEL'],
@@ -158,17 +443,44 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   }
 
   const ephemeralSecrets = !e.JWT_SECRET || !e.JWT_REFRESH_SECRET;
+  const jwtSecret = e.JWT_SECRET ?? randomBytes(48).toString('hex');
+  if (ephemeralSecrets && !e.TRIGGER_SECRET_ENCRYPTION_KEY) {
+    warnings.push(
+      'JWT secrets are ephemeral and no dedicated TRIGGER_SECRET_ENCRYPTION_KEY is set: webhook secrets encrypted in this run will not decrypt after a restart. Set stable secrets before creating webhook triggers.');
+  }
+  // Keyring composition: current first (the only encrypting material),
+  // then NEXT/previous keys decrypt-only, then JWT material as legacy
+  // decrypt-only: the CURRENT JWT secret (when a dedicated key exists,
+  // pre-dedicated-key ciphers were JWT-derived) and JWT_SECRET_PREVIOUS
+  // (the pre-rotation JWT secret). Retaining the previous JWT value is
+  // what makes JWT rotation safe before dormant JWT-derived webhooks
+  // have lazily re-wrapped: without it, rotating JWT_SECRET dropped
+  // the old material and those webhooks answered 404. Neither JWT
+  // entry ever encrypts once a dedicated key is current, and the
+  // previous entry never encrypts at all.
+  const keyringEntries: Array<{ material: string; role: string }> = [
+    { material: e.TRIGGER_SECRET_ENCRYPTION_KEY ?? jwtSecret, role: 'current' },
+    ...(e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT
+      ? [{ material: e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT, role: 'next' }] : []),
+    ...previousTriggerKeys.map((material) => ({ material, role: 'previous' })),
+    ...(e.TRIGGER_SECRET_ENCRYPTION_KEY
+      ? [{ material: jwtSecret, role: 'jwt-legacy' }] : []),
+    ...(e.JWT_SECRET_PREVIOUS
+      ? [{ material: e.JWT_SECRET_PREVIOUS, role: 'jwt-previous-legacy' }] : []),
+  ];
+  const secretKeyring = keyringEntries.filter(
+    (entry, i) => keyringEntries.findIndex((x) => x.material === entry.material) === i);
+  const secretKeyMaterials = secretKeyring.map((entry) => entry.material);
   return {
     nodeEnv: e.NODE_ENV,
     isProduction,
     port: e.PORT,
-    mongoUri: e.MONGODB_URI ?? 'mongodb://127.0.0.1:27017/agentflow',
-    redisUrl: e.REDIS_URL ?? 'redis://127.0.0.1:6379',
-    jwtSecret: e.JWT_SECRET ?? randomBytes(48).toString('hex'),
+    mongoUri: withPassword(e.MONGODB_URI ?? 'mongodb://127.0.0.1:27017/agentflow', e.MONGO_APP_PASSWORD, 'agentflow'),
+    redisUrl: withPassword(e.REDIS_URL ?? 'redis://127.0.0.1:6379', e.REDIS_PASSWORD),
+    jwtSecret,
     jwtRefreshSecret: e.JWT_REFRESH_SECRET ?? randomBytes(48).toString('hex'),
     ephemeralSecrets,
-    corsAllowedOrigins: (e.CORS_ALLOWED_ORIGINS ?? 'http://localhost:5173')
-      .split(',').map((s) => s.trim()).filter(Boolean),
+    corsAllowedOrigins,
     logLevel: e.LOG_LEVEL,
     accessTokenTtlSeconds: e.JWT_ACCESS_TTL_SECONDS,
     refreshTokenTtlSeconds: e.JWT_REFRESH_TTL_SECONDS,
@@ -204,6 +516,13 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       concurrency: e.TRIGGER_CONCURRENCY,
       retryBaseMs: e.TRIGGER_RETRY_BASE_MS,
       secretEncryptionKey: e.TRIGGER_SECRET_ENCRYPTION_KEY,
+      previousSecretEncryptionKeys: previousTriggerKeys,
+      nextSecretEncryptionKey: e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT,
+      keyRotationStage: rotationStage,
+      secretKeyMaterials,
+      secretKeyring,
+      cipherWriteVersion: e.TRIGGER_SECRET_CIPHER_WRITE_VERSION,
     },
+    warnings,
   };
 }

@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createCipheriv, createHash, createHmac, randomBytes } from 'node:crypto';
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 import type { WorkflowDefinition } from '@agentflow/shared';
@@ -15,8 +15,8 @@ import {
  * idempotency). These prove scheduling/webhook/event/queue logic and
  * isolation — not a live Mongo/Redis/provider integration.
  */
-function makeApp() {
-  const deps = makeDeps(testConfig({ TRIGGER_RETRY_BASE_MS: '100' }));
+function makeApp(overrides: Record<string, string | undefined> = {}) {
+  const deps = makeDeps(testConfig({ TRIGGER_RETRY_BASE_MS: '100', ...overrides }));
   const fake = makeFakeProviderFactory();
   const app = createApp({
     ...deps,
@@ -166,7 +166,7 @@ describe('schedule triggers', () => {
       workflows: deps.workflows, executions: deps.workflowExecutions,
       workflowService: (app.locals as { workflowService?: never }).workflowService as never
         ?? (triggers as unknown as { deps: { workflowService: never } }).deps.workflowService,
-      secretKeyMaterial: 'test', concurrency: 5, retryBaseMs: 100,
+      secretKeyMaterials: ['test'], concurrency: 5, retryBaseMs: 100,
     });
     const result = await restarted.tick();
     expect(result.schedulesFired).toBe(0);
@@ -684,4 +684,311 @@ describe('trigger concurrency, fan-out recovery and deletion regressions', () =>
     await triggers.tick();
     expect([...deps.triggerJobs.rows.values()]).toHaveLength(0);
   });
+});
+
+/* ------------------------------------------- webhook secret keyring (PR1) */
+describe('webhook secret keyring, v2 ciphers and lazy re-wrap', () => {
+  const OLD_KEY = 'old-trigger-key-material-0123456789abcdef';
+  const NEW_KEY = 'new-trigger-key-material-0123456789abcdef';
+  const keyIdOf = (material: string) => createHash('sha256')
+    .update(`agentflow-trigger-key-id:${material}`).digest('hex').slice(0, 16);
+  const sign = (secret: string, body: string) =>
+    `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`;
+  /** Fixture built with the pre-keyring algorithm: v1.iv.tag.data,
+   *  key = SHA256("agentflow-trigger-secrets:" + material). */
+  function v1Cipher(secret: string, material: string): string {
+    const key = createHash('sha256')
+      .update(`agentflow-trigger-secrets:${material}`).digest();
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    const data = Buffer.concat([cipher.update(secret, 'utf8'), cipher.final()]);
+    return ['v1', iv.toString('base64url'), cipher.getAuthTag().toString('base64url'),
+      data.toString('base64url')].join('.');
+  }
+  type Deps = ReturnType<typeof makeApp>['deps'];
+  /** A fresh app (new keyring config) over the same durable stores. */
+  function restartApp(deps: Deps, overrides: Record<string, string | undefined>) {
+    const app = createApp({
+      ...deps,
+      config: testConfig({ TRIGGER_RETRY_BASE_MS: '100', TRIGGER_SECRET_CIPHER_WRITE_VERSION: 'v2', ...overrides }),
+      readiness: { mongo: () => true, redis: () => true },
+      providerFactory: makeFakeProviderFactory().factory,
+      embedder: makeFakeEmbedder(),
+      sseHeartbeatMs: 50,
+    });
+    return { app, triggers: app.locals.triggerService as TriggerService };
+  }
+  async function createWebhook(app: App, headers: Headers) {
+    const workflow = await createWorkflow(app, headers);
+    const res = await request(app).post('/api/v1/triggers').set(headers)
+      .send({ workflowId: workflow.id, name: 'Hook', type: 'webhook' }).expect(201);
+    return res.body.data as {
+      trigger: { id: string };
+      webhook: { secret: string; webhookPath: string };
+    };
+  }
+  const deliver = (app: App, path: string, secret: string, key: string) => {
+    const payload = JSON.stringify({ input: 'keyring delivery' });
+    return request(app).post(path)
+      .set('content-type', 'application/json')
+      .set('x-agentflow-signature', sign(secret, payload))
+      .set('x-idempotency-key', key)
+      .send(payload);
+  };
+
+  it('encrypts new secrets as v2 with the current keyId', async () => {
+    const { app, deps, triggers } = makeApp({ TRIGGER_SECRET_CIPHER_WRITE_VERSION: 'v2', TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY });
+    const user = await registerUser(app, 'v2@example.com', 'V2 Org');
+    const { trigger, webhook } = await createWebhook(app, user.headers);
+    const stored = deps.workflowTriggers.rows.get(trigger.id)!;
+    expect(stored.webhookSecretCipher).toMatch(
+      new RegExp(`^v2\\.${keyIdOf(NEW_KEY)}\\.[^.]+\\.[^.]+\\.[^.]+$`));
+    const status = await triggers.webhookSecretCipherStatus();
+    expect(status).toMatchObject({
+      currentKeyId: keyIdOf(NEW_KEY), total: 1, notCurrent: 0, needsRewrap: 0,
+      undecryptable: 0, unknownFormat: 0, byFormat: { v1: 0, v2: 1, unknown: 0 },
+      readyToRemovePreviousKeys: true, migrationComplete: true,
+      writeVersion: 'v2', keyRotationStage: 'stable', nextKeyId: undefined,
+    });
+    expect(status.byKeyId).toEqual({ [keyIdOf(NEW_KEY)]: 1 });
+    // Aggregates only: no key material or cipher data in the output.
+    expect(JSON.stringify(status)).not.toContain(NEW_KEY);
+    expect(JSON.stringify(status)).not.toContain(stored.webhookSecretCipher);
+    await deliver(app, webhook.webhookPath, webhook.secret, 'v2-1').expect(202);
+  });
+
+  it('decrypts a v1 fixture via a previous key, re-wraps to v2, then survives removing the previous key', async () => {
+    const { app, deps, triggers } = makeApp({ TRIGGER_SECRET_CIPHER_WRITE_VERSION: 'v2',
+      TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY,
+      TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: OLD_KEY,
+      TRIGGER_SECRET_KEY_ROTATION_STAGE: 'promote', TRIGGER_SECRET_KEY_ROTATION_FLEET_READY: 'true',
+    });
+    const user = await registerUser(app, 'v1@example.com', 'V1 Org');
+    const { trigger, webhook } = await createWebhook(app, user.headers);
+    const stored = deps.workflowTriggers.rows.get(trigger.id)!;
+    stored.webhookSecretCipher = v1Cipher(webhook.secret, OLD_KEY);
+    expect((await triggers.webhookSecretCipherStatus()).notCurrent).toBe(1);
+    expect((await triggers.webhookSecretCipherStatus()).readyToRemovePreviousKeys).toBe(false);
+
+    await deliver(app, webhook.webhookPath, webhook.secret, 'v1-1').expect(202);
+    expect(stored.webhookSecretCipher).toMatch(new RegExp(`^v2\\.${keyIdOf(NEW_KEY)}\\.`));
+    expect((await triggers.webhookSecretCipherStatus()).notCurrent).toBe(0);
+
+    // Previous key removed only now that the count is zero.
+    const restarted = restartApp(deps, { TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY });
+    await deliver(restarted.app, webhook.webhookPath, webhook.secret, 'v1-2').expect(202);
+  });
+
+  it('rotation current->previous keeps receiving and re-wraps v2 old-key ciphers', async () => {
+    const first = makeApp({ TRIGGER_SECRET_CIPHER_WRITE_VERSION: 'v2', TRIGGER_SECRET_ENCRYPTION_KEY: OLD_KEY });
+    const user = await registerUser(first.app, 'rot@example.com', 'Rot Org');
+    const { trigger, webhook } = await createWebhook(first.app, user.headers);
+    const stored = first.deps.workflowTriggers.rows.get(trigger.id)!;
+    expect(stored.webhookSecretCipher).toContain(`v2.${keyIdOf(OLD_KEY)}.`);
+
+    const rotated = restartApp(first.deps, {
+      TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY,
+      TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: OLD_KEY,
+      TRIGGER_SECRET_KEY_ROTATION_STAGE: 'promote', TRIGGER_SECRET_KEY_ROTATION_FLEET_READY: 'true',
+    });
+    await deliver(rotated.app, webhook.webhookPath, webhook.secret, 'rot-1').expect(202);
+    expect(stored.webhookSecretCipher).toContain(`v2.${keyIdOf(NEW_KEY)}.`);
+  });
+
+  it('adding a dedicated key keeps JWT-derived legacy ciphers decryptable, then re-wraps', async () => {
+    // No dedicated key: current material is the JWT secret.
+    const first = makeApp();
+    const user = await registerUser(first.app, 'legacy@example.com', 'Legacy Org');
+    const { trigger, webhook } = await createWebhook(first.app, user.headers);
+    const stored = first.deps.workflowTriggers.rows.get(trigger.id)!;
+    // Simulate a pre-keyring cipher under the JWT-derived material.
+    stored.webhookSecretCipher = v1Cipher(webhook.secret, first.deps.config.jwtSecret);
+
+    const migrated = restartApp(first.deps, { TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY });
+    await deliver(migrated.app, webhook.webhookPath, webhook.secret, 'legacy-1').expect(202);
+    expect(stored.webhookSecretCipher).toContain(`v2.${keyIdOf(NEW_KEY)}.`);
+  });
+
+  it('CAS re-wrap never clobbers a concurrent rotation, and re-wrap failure never fails delivery', async () => {
+    const { app, deps } = makeApp({ TRIGGER_SECRET_CIPHER_WRITE_VERSION: 'v2',
+      TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY,
+      TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: OLD_KEY,
+      TRIGGER_SECRET_KEY_ROTATION_STAGE: 'promote', TRIGGER_SECRET_KEY_ROTATION_FLEET_READY: 'true',
+    });
+    const user = await registerUser(app, 'cas@example.com', 'CAS Org');
+    const { trigger, webhook } = await createWebhook(app, user.headers);
+    const stored = deps.workflowTriggers.rows.get(trigger.id)!;
+    stored.webhookSecretCipher = v1Cipher(webhook.secret, OLD_KEY);
+
+    const repo = deps.workflowTriggers;
+    const original = repo.replaceWebhookSecretCipher.bind(repo);
+    const rotatedCipher = v1Cipher('whsec_rotated-elsewhere', NEW_KEY);
+    repo.replaceWebhookSecretCipher = async (org, id, expected, next) => {
+      // A rotation lands between decrypt and re-wrap.
+      stored.webhookSecretCipher = rotatedCipher;
+      return original(org, id, expected, next);
+    };
+    await deliver(app, webhook.webhookPath, webhook.secret, 'cas-1').expect(202);
+    expect(stored.webhookSecretCipher).toBe(rotatedCipher);
+
+    // Re-wrap store failure: delivery still succeeds, cipher untouched.
+    stored.webhookSecretCipher = v1Cipher(webhook.secret, OLD_KEY);
+    const before = stored.webhookSecretCipher;
+    repo.replaceWebhookSecretCipher = async () => { throw new Error('store down'); };
+    await deliver(app, webhook.webhookPath, webhook.secret, 'cas-2').expect(202);
+    expect(stored.webhookSecretCipher).toBe(before);
+  });
+
+  it('a wholly wrong keyring answers 404, indistinguishable from an unknown token', async () => {
+    const first = makeApp({ TRIGGER_SECRET_CIPHER_WRITE_VERSION: 'v2', TRIGGER_SECRET_ENCRYPTION_KEY: OLD_KEY });
+    const user = await registerUser(first.app, 'wrong@example.com', 'Wrong Org');
+    const { trigger, webhook } = await createWebhook(first.app, user.headers);
+    const stored = first.deps.workflowTriggers.rows.get(trigger.id)!;
+
+    const wrong = restartApp(first.deps, { TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY });
+    await deliver(wrong.app, webhook.webhookPath, webhook.secret, 'wrong-1').expect(404);
+
+    stored.webhookSecretCipher = v1Cipher(webhook.secret, OLD_KEY);
+    await deliver(wrong.app, webhook.webhookPath, webhook.secret, 'wrong-2').expect(404);
+  });
+
+  it('rolling key rotation has no unreadable window: distribute decrypts promoted writes', async () => {
+    // Replica A still encrypts with OLD while NEW is decrypt-only NEXT.
+    const distributing = makeApp({ TRIGGER_SECRET_CIPHER_WRITE_VERSION: 'v2',
+      TRIGGER_SECRET_ENCRYPTION_KEY: OLD_KEY,
+      TRIGGER_SECRET_ENCRYPTION_KEY_NEXT: NEW_KEY,
+      TRIGGER_SECRET_KEY_ROTATION_STAGE: 'distribute',
+    });
+    const user = await registerUser(distributing.app, 'dist@example.com', 'Dist Org');
+    const { trigger, webhook } = await createWebhook(distributing.app, user.headers);
+    const stored = distributing.deps.workflowTriggers.rows.get(trigger.id)!;
+    expect(stored.webhookSecretCipher).toContain(`v2.${keyIdOf(OLD_KEY)}.`);
+
+    // Replica B promotes only after fleet-ready attestation; it decrypts
+    // OLD writes (PREVIOUS retained) and re-wraps to NEW on delivery.
+    const promoted = restartApp(distributing.deps, {
+      TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY,
+      TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: OLD_KEY,
+      TRIGGER_SECRET_KEY_ROTATION_STAGE: 'promote',
+      TRIGGER_SECRET_KEY_ROTATION_FLEET_READY: 'true',
+    });
+    await deliver(promoted.app, webhook.webhookPath, webhook.secret, 'dist-1').expect(202);
+    expect(stored.webhookSecretCipher).toContain(`v2.${keyIdOf(NEW_KEY)}.`);
+
+    // The not-yet-promoted replica reads the NEW cipher via NEXT, and
+    // its delivery does not downgrade the cipher back to OLD.
+    await deliver(distributing.app, webhook.webhookPath, webhook.secret, 'dist-2').expect(202);
+    expect(stored.webhookSecretCipher).toContain(`v2.${keyIdOf(NEW_KEY)}.`);
+    expect((await promoted.triggers.webhookSecretCipherStatus()).notCurrent).toBe(0);
+  });
+
+  it('default writes stay v1 for rolling deploy, then v2 opt-in re-wraps', async () => {
+    // No write-version flag: a pre-keyring replica must still decrypt.
+    const { app, deps, triggers } = makeApp({ TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY });
+    const user = await registerUser(app, 'roll@example.com', 'Roll Org');
+    const { trigger, webhook } = await createWebhook(app, user.headers);
+    const stored = deps.workflowTriggers.rows.get(trigger.id)!;
+    expect(stored.webhookSecretCipher).toMatch(/^v1\.[^.]+\.[^.]+\.[^.]+$/);
+    expect((await triggers.webhookSecretCipherStatus()).writeVersion).toBe('v1');
+    await deliver(app, webhook.webhookPath, webhook.secret, 'roll-1').expect(202);
+    // Still v1-on-current-key: no churn re-wrap in v1-write mode.
+    expect(stored.webhookSecretCipher).toMatch(/^v1\./);
+    // Rollout complete: operator enables v2 writes; next delivery upgrades.
+    const upgraded = restartApp(deps, { TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY });
+    await deliver(upgraded.app, webhook.webhookPath, webhook.secret, 'roll-2').expect(202);
+    expect(stored.webhookSecretCipher).toContain(`v2.${keyIdOf(NEW_KEY)}.`);
+  });
+  it('JWT rotation with JWT_SECRET_PREVIOUS retained keeps old webhooks decryptable until re-wrap', async () => {
+    // Pre-dedicated-key era: ciphers derive from the then-current JWT.
+    const first = makeApp();
+    const oldJwt = first.deps.config.jwtSecret;
+    const user = await registerUser(first.app, 'jwtrot@example.com', 'JwtRot Org');
+    const { trigger, webhook } = await createWebhook(first.app, user.headers);
+    const stored = first.deps.workflowTriggers.rows.get(trigger.id)!;
+    stored.webhookSecretCipher = v1Cipher(webhook.secret, oldJwt);
+
+    // JWT rotated AND dedicated key added in the same deploy; the old
+    // JWT value is retained decrypt-only. Without retention this
+    // delivery answered 404 (Codex P2).
+    const rotated = restartApp(first.deps, {
+      JWT_SECRET: 'rotated-jwt-secret-0123456789abcdef0123456789',
+      JWT_SECRET_PREVIOUS: oldJwt,
+      TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY,
+    });
+    const before = await rotated.triggers.webhookSecretCipherStatus();
+    expect(before.notCurrent).toBe(1);
+    expect(before.readyToRemovePreviousKeys).toBe(false);
+    expect(before.byFormat).toEqual({ v1: 1, v2: 0, unknown: 0 });
+    expect(before.byKeyId).toEqual({ [keyIdOf(oldJwt)]: 1 });
+    expect(before.keyring.map((k) => k.role)).toContain('jwt-previous-legacy');
+
+    // Concurrent deliveries on two replicas that both retain the old
+    // JWT: both succeed, CAS leaves exactly the re-wrapped cipher.
+    const replicaB = restartApp(first.deps, {
+      JWT_SECRET: 'rotated-jwt-secret-0123456789abcdef0123456789',
+      JWT_SECRET_PREVIOUS: oldJwt,
+      TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY,
+    });
+    const [r1, r2] = await Promise.all([
+      deliver(rotated.app, webhook.webhookPath, webhook.secret, 'jwtrot-1'),
+      deliver(replicaB.app, webhook.webhookPath, webhook.secret, 'jwtrot-2'),
+    ]);
+    expect([r1.status, r2.status]).toEqual([202, 202]);
+    expect(stored.webhookSecretCipher).toContain(`v2.${keyIdOf(NEW_KEY)}.`);
+
+    const after = await rotated.triggers.webhookSecretCipherStatus();
+    expect(after.notCurrent).toBe(0);
+    expect(after.readyToRemovePreviousKeys).toBe(true);
+    expect(after.migrationComplete).toBe(true);
+
+    // New secrets encrypt with the dedicated key, never the old JWT.
+    const rotatedUser = await registerUser(rotated.app, 'jwtrot2@example.com', 'JwtRot2 Org');
+    const fresh = await createWebhook(rotated.app, rotatedUser.headers);
+    const freshStored = first.deps.workflowTriggers.rows.get(fresh.trigger.id)!;
+    expect(freshStored.webhookSecretCipher).toContain(`v2.${keyIdOf(NEW_KEY)}.`);
+
+    // Only now may JWT_SECRET_PREVIOUS be dropped; rollback to the
+    // retained-previous config also still decrypts.
+    const dropped = restartApp(first.deps, {
+      JWT_SECRET: 'rotated-jwt-secret-0123456789abcdef0123456789',
+      TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY,
+    });
+    await deliver(dropped.app, webhook.webhookPath, webhook.secret, 'jwtrot-3').expect(202);
+    await deliver(rotated.app, webhook.webhookPath, webhook.secret, 'jwtrot-4').expect(202);
+  });
+
+  it('cipher status blocks key removal on undecryptable or unknown rows, aggregates only', async () => {
+    const { app, deps, triggers } = makeApp({
+      TRIGGER_SECRET_CIPHER_WRITE_VERSION: 'v2', TRIGGER_SECRET_ENCRYPTION_KEY: NEW_KEY,
+    });
+    const user = await registerUser(app, 'status@example.com', 'Status Org');
+    const { trigger } = await createWebhook(app, user.headers);
+    const stored = deps.workflowTriggers.rows.get(trigger.id)!;
+    const good = stored.webhookSecretCipher!;
+    // Rows the current keyring cannot decrypt: v1 under a lost key,
+    // v2 under an unknown keyId, and an unknown format.
+    const rows = deps.workflowTriggers.rows;
+    const clone = (id: string, cipher: string) => rows.set(id, {
+      ...stored, id, webhookSecretCipher: cipher,
+    });
+    clone('lost-v1', v1Cipher('whsec_lost', OLD_KEY));
+    clone('unknown-v2', `v2.${keyIdOf(OLD_KEY)}.AAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAA.AAAA`);
+    clone('unknown-format', 'v9.not-a-real-cipher');
+
+    const status = await triggers.webhookSecretCipherStatus();
+    expect(status.total).toBe(4);
+    expect(status.byFormat).toEqual({ v1: 1, v2: 2, unknown: 1 });
+    expect(status.undecryptable).toBe(3);
+    expect(status.unknownFormat).toBe(1);
+    expect(status.notCurrent).toBe(3);
+    expect(status.readyToRemovePreviousKeys).toBe(false);
+    expect(status.migrationComplete).toBe(false);
+    expect(status.byKeyId[keyIdOf(NEW_KEY)]).toBe(1);
+    expect(status.byKeyId[keyIdOf(OLD_KEY)]).toBe(1);
+    const json = JSON.stringify(status);
+    for (const sensitive of [NEW_KEY, OLD_KEY, good, 'whsec_lost', 'not-a-real-cipher']) {
+      expect(json).not.toContain(sensitive);
+    }
+  });
+
 });
