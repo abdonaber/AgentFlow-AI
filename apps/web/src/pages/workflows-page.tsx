@@ -266,11 +266,11 @@ export function WorkflowsPage() {
     }
   };
 
-  const decide = async (decision: 'approve' | 'reject') => {
+  const decide = async (approvalId: string, decision: 'approve' | 'reject') => {
     if (!execution) return;
     setBusy(true); setError(null);
     try {
-      const next = await decideWorkflowApproval(execution.id, decision);
+      const next = await decideWorkflowApproval(execution.id, approvalId, decision);
       setExecution(next);
       watch(next.id);
     } catch (cause) {
@@ -554,27 +554,29 @@ export function WorkflowsPage() {
                   {execution.error && (
                     <p role="alert" className="text-sm text-destructive">{execution.error}</p>
                   )}
-                  {execution.pendingApproval && (
-                    <div className="rounded-md border border-amber-500/50 bg-amber-500/10 p-3">
+                  {(execution.pendingApprovals ?? [])
+                    .filter((a) => a.status === 'pending')
+                    .map((approval) => (
+                    <div key={approval.id} className="rounded-md border border-amber-500/50 bg-amber-500/10 p-3">
                       <p className="text-sm font-medium">Approval required</p>
-                      <p className="mt-1 text-sm">{execution.pendingApproval.message}</p>
-                      {execution.pendingApproval.args && (
+                      <p className="mt-1 text-sm">{approval.message}</p>
+                      {approval.args && (
                         <pre className="mt-2 overflow-x-auto text-xs">
-                          {JSON.stringify(execution.pendingApproval.args, null, 2)}
+                          {JSON.stringify(approval.args, null, 2)}
                         </pre>
                       )}
                       <div className="mt-3 flex gap-2">
                         <Button type="button" size="sm" disabled={busy}
-                          onClick={() => void decide('approve')}>
+                          onClick={() => void decide(approval.id, 'approve')}>
                           <Check aria-hidden /> Approve
                         </Button>
                         <Button type="button" size="sm" variant="destructive" disabled={busy}
-                          onClick={() => void decide('reject')}>
+                          onClick={() => void decide(approval.id, 'reject')}>
                           <X aria-hidden /> Reject
                         </Button>
                       </div>
                     </div>
-                  )}
+                  ))}
                   <ol className="space-y-2">
                     {execution.stepRuns.map((runStep) => (
                       <li key={runStep.stepId} className="rounded-md border px-3 py-2 text-sm">

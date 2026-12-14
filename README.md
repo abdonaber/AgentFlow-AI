@@ -195,6 +195,14 @@ executions owned by another process). Run creation is idempotent with a
 client key; re-running a finished execution that may perform sensitive
 actions needs explicit confirmation, and sensitive tools still ask for
 fresh approval. A failed sensitive tool is never auto-retried.
+Approvals are independent per interrupt (Hardening PR2): each pending
+approval has its own public id in `pendingApprovals`, a decision must name
+that id and resumes only that interrupt (parallel approvals stay paused),
+decisions are atomic single-use and record `decidedBy`/`decidedAt`, and an
+approval that expires fails the execution (sweeper + decision-time check)
+instead of approving implicitly. Internal LangGraph interrupt/checkpoint
+ids are never exposed. Executions paused before PR2 have no interrupt
+binding and fail closed on a decision attempt — re-run the workflow.
 
 Known limits: no loops/cycles (by design), and the builder is a
 structured step/connection editor rather than a drag-and-drop canvas.
@@ -552,7 +560,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-277 tests pass locally (vitest, 21 files).
+284 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

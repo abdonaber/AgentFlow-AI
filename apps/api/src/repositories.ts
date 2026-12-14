@@ -825,6 +825,13 @@ export interface WorkflowRepository {
   releaseRunReservation(organizationId: string, id: string, token: string): Promise<boolean>;
 }
 
+/** Internal approval record: public fields plus the LangGraph interrupt
+ *  identity and the checkpoint it was raised on. interruptId/checkpointId
+ *  are never exposed to clients. */
+export type WorkflowApprovalRecord = WorkflowPendingApproval & {
+  interruptId: string;
+  checkpointId?: string;
+};
 export interface WorkflowExecutionRecord {
   id: string; organizationId: string; workflowId: string; ownerId: string;
   workflowName: string; definition: WorkflowDefinition;
@@ -832,6 +839,7 @@ export interface WorkflowExecutionRecord {
   input: string; output?: unknown; error?: string;
   stepRuns: WorkflowStepRun[];
   pendingApproval?: WorkflowPendingApproval;
+  approvals?: WorkflowApprovalRecord[];
   agentApproval?: { conversationId: string; approvalId: string };
   cancelRequested: boolean;
   idempotencyKey?: string;
@@ -840,7 +848,7 @@ export interface WorkflowExecutionRecord {
   createdAt: Date; updatedAt: Date;
 }
 export type WorkflowExecutionPatch = Partial<Pick<WorkflowExecutionRecord,
-  'status' | 'output' | 'error' | 'stepRuns' | 'pendingApproval' | 'agentApproval'
+  'status' | 'output' | 'error' | 'stepRuns' | 'pendingApproval' | 'approvals' | 'agentApproval'
   | 'cancelRequested' | 'startedAt' | 'finishedAt'>>;
 export interface WorkflowExecutionRepository {
   create(input: Omit<WorkflowExecutionRecord, 'id' | 'createdAt' | 'updatedAt'>): Promise<WorkflowExecutionRecord>;
@@ -849,8 +857,20 @@ export interface WorkflowExecutionRepository {
   /** Owner filter applies before pagination/count when ownerId is given. */
   listForWorkflow(organizationId: string, workflowId: string, page: number, limit: number, ownerId?: string): Promise<{ items: WorkflowExecutionRecord[]; total: number }>;
   update(organizationId: string, id: string, patch: WorkflowExecutionPatch): Promise<WorkflowExecutionRecord | null>;
-  /** Atomically claim a waiting_approval execution for a decision. */
-  claimWaitingApproval(organizationId: string, id: string): Promise<WorkflowExecutionRecord | null>;
+  /** Atomically claim ONE pending approval for a decision (single-use):
+   *  conditional on execution waiting, that approval still pending and
+   *  unexpired; records decision/decidedBy/decidedAt in the same update
+   *  and flips the execution to running so no second resume can race. */
+  claimApproval(
+    organizationId: string, id: string, approvalId: string,
+    decision: 'approve' | 'reject', decidedBy: string, now: Date,
+  ): Promise<WorkflowExecutionRecord | null>;
+  /** Atomically fail an execution whose named approval has expired. */
+  expireApproval(
+    organizationId: string, id: string, approvalId: string, now: Date,
+  ): Promise<WorkflowExecutionRecord | null>;
+  /** Waiting executions (expiry sweeper), oldest first, bounded. */
+  listWaitingApprovals(limit: number): Promise<WorkflowExecutionRecord[]>;
   /** Flag every non-terminal execution cancelRequested (no page limit, so
    *  runs owned by another API process stop at their next step check)
    *  and return the ids of ALL executions of the workflow. */
@@ -870,7 +890,7 @@ const toExecution = (e: WorkflowExecutionDoc): WorkflowExecutionRecord => ({
   workflowId: String(e.workflowId), ownerId: String(e.ownerId),
   workflowName: e.workflowName, definition: e.definition, status: e.status,
   input: e.input ?? '', output: e.output, error: e.error,
-  stepRuns: e.stepRuns ?? [], pendingApproval: e.pendingApproval,
+  stepRuns: e.stepRuns ?? [], pendingApproval: e.pendingApproval, approvals: e.approvals ?? [],
   agentApproval: e.agentApproval, cancelRequested: e.cancelRequested ?? false,
   idempotencyKey: e.idempotencyKey,
   rerunOf: e.rerunOf ? String(e.rerunOf) : undefined,
@@ -1006,14 +1026,63 @@ export class MongooseWorkflowExecutionRepository implements WorkflowExecutionRep
     ).lean();
     return e ? toExecution(e as WorkflowExecutionDoc) : null;
   }
-  async claimWaitingApproval(organizationId: string, id: string) {
+  async claimApproval(
+    organizationId: string, id: string, approvalId: string,
+    decision: 'approve' | 'reject', decidedBy: string, now: Date,
+  ) {
     if (!isValidId(organizationId) || !isValidId(id)) return null;
     const e = await WorkflowExecutionModel.findOneAndUpdate(
-      { _id: oid(id), organizationId: oid(organizationId), status: 'waiting_approval' },
-      { $set: { status: 'running' }, $unset: { pendingApproval: '' } },
+      {
+        _id: oid(id), organizationId: oid(organizationId), status: 'waiting_approval',
+        approvals: {
+          $elemMatch: {
+            id: approvalId, status: 'pending',
+            expiresAt: { $gt: now.toISOString() },
+          },
+        },
+      },
+      {
+        $set: {
+          status: 'running',
+          'approvals.$.status': decision === 'approve' ? 'approved' : 'rejected',
+          'approvals.$.decision': decision,
+          'approvals.$.decidedBy': decidedBy,
+          'approvals.$.decidedAt': now.toISOString(),
+        },
+        $unset: { pendingApproval: '' },
+      },
       { new: true },
     ).lean();
     return e ? toExecution(e as WorkflowExecutionDoc) : null;
+  }
+  async expireApproval(organizationId: string, id: string, approvalId: string, now: Date) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const e = await WorkflowExecutionModel.findOneAndUpdate(
+      {
+        _id: oid(id), organizationId: oid(organizationId), status: 'waiting_approval',
+        approvals: {
+          $elemMatch: {
+            id: approvalId, status: 'pending',
+            expiresAt: { $lte: now.toISOString() },
+          },
+        },
+      },
+      {
+        $set: {
+          status: 'failed', finishedAt: now,
+          error: 'Approval request expired before a decision was made.',
+          'approvals.$.status': 'expired',
+        },
+        $unset: { pendingApproval: '' },
+      },
+      { new: true },
+    ).lean();
+    return e ? toExecution(e as WorkflowExecutionDoc) : null;
+  }
+  async listWaitingApprovals(limit: number) {
+    const rows = await WorkflowExecutionModel.find({ status: 'waiting_approval' })
+      .sort({ createdAt: 1 }).limit(limit).lean();
+    return rows.map((r) => toExecution(r as WorkflowExecutionDoc));
   }
   async requestCancellationForWorkflow(organizationId: string, workflowId: string) {
     if (!isValidId(organizationId) || !isValidId(workflowId)) return [];

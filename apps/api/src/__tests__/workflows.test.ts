@@ -368,17 +368,21 @@ describe('human approval and checkpoint resume', () => {
     expect(deps.workflowCheckpoints.checkpoints.size).toBeGreaterThan(0);
 
     await request(app).post(`/api/v1/workflow-executions/${started.id}/approval`)
-      .set(headers).send({ decision: 'approve' }).expect(202);
+      .set(headers).send({ approvalId: waiting.pendingApproval.id, decision: 'approve' }).expect(202);
     const done = await waitExecution(app, headers, started.id, ['completed']);
     expect(JSON.stringify(done.output)).toContain('9');
+    expect(done.pendingApprovals[0].status).toBe('approved');
+    expect(done.pendingApprovals[0].decidedBy).toBeTruthy();
+    expect(done.pendingApprovals[0].decidedAt).toBeTruthy();
+    expect(JSON.stringify(done)).not.toContain('interruptId');
     // Single-use: a second decision conflicts.
     await request(app).post(`/api/v1/workflow-executions/${started.id}/approval`)
-      .set(headers).send({ decision: 'approve' }).expect(409);
+      .set(headers).send({ approvalId: waiting.pendingApproval.id, decision: 'approve' }).expect(409);
 
     const second = await runWorkflow(app, headers, workflow.id);
-    await waitExecution(app, headers, second.id, ['waiting_approval']);
+    const waiting2 = await waitExecution(app, headers, second.id, ['waiting_approval']);
     await request(app).post(`/api/v1/workflow-executions/${second.id}/approval`)
-      .set(headers).send({ decision: 'reject' }).expect(202);
+      .set(headers).send({ approvalId: waiting2.pendingApproval.id, decision: 'reject' }).expect(202);
     const rejected = await waitExecution(app, headers, second.id, ['failed']);
     expect(rejected.error).toContain('rejected');
   });
@@ -413,7 +417,7 @@ describe('human approval and checkpoint resume', () => {
     const { headers } = await registerUser(first.app, 's@example.com', 'S Org');
     const workflow = await createWorkflow(first.app, headers, approvalDefinition());
     const started = await runWorkflow(first.app, headers, workflow.id);
-    await waitExecution(first.app, headers, started.id, ['waiting_approval']);
+    const waiting = await waitExecution(first.app, headers, started.id, ['waiting_approval']);
 
     // New app instance over the same repositories/storage = restart.
     const fake = makeFakeProviderFactory();
@@ -424,7 +428,7 @@ describe('human approval and checkpoint resume', () => {
       embedder: makeFakeEmbedder(),
     });
     await request(app2).post(`/api/v1/workflow-executions/${started.id}/approval`)
-      .set(headers).send({ decision: 'approve' }).expect(202);
+      .set(headers).send({ approvalId: waiting.pendingApproval.id, decision: 'approve' }).expect(202);
     const done = await waitExecution(app2, headers, started.id, ['completed']);
     expect(done.status).toBe('completed');
   });
@@ -458,7 +462,7 @@ describe('human approval and checkpoint resume', () => {
     expect(waiting.pendingApproval.kind).toBe('tool_approval');
     expect(transported).toBe(0);
     await request(app).post(`/api/v1/workflow-executions/${started.id}/approval`)
-      .set(headers).send({ decision: 'reject' }).expect(202);
+      .set(headers).send({ approvalId: waiting.pendingApproval.id, decision: 'reject' }).expect(202);
     const done = await waitExecution(app, headers, started.id, ['completed']);
     expect(transported).toBe(0);
     expect(JSON.stringify(done.output)).toContain('denied');
@@ -611,8 +615,8 @@ describe('review regressions: authorization, output selection, deletion', () => 
       stepRuns: [], cancelRequested: false,
       agentApproval: { conversationId: 'c', approvalId: 'a' },
       pendingApproval: {
-        stepId: 's', kind: 'human_approval', message: 'm',
-        requestedAt: '', expiresAt: '',
+        id: 'a1', stepId: 's', kind: 'human_approval', message: 'm',
+        requestedAt: '', expiresAt: '', status: 'pending',
       },
     });
     await memory.update('org', row.id, { agentApproval: undefined, pendingApproval: undefined });
@@ -724,5 +728,182 @@ describe('review regressions: authorization, output selection, deletion', () => 
     deps.workflowExecutions.rows.delete(started.id);
     await new Promise((r) => setTimeout(r, 700));
     expect(fake.calls).toHaveLength(1);
+  });
+});
+
+/* --------------------------------- independent approval per interrupt */
+describe('independent approval per interrupt (Hardening PR2)', () => {
+  const parallelDefinition = (): WorkflowDefinition => ({
+    steps: [
+      step('start', 'start'),
+      step('gateA', 'human_approval', { approvalMessage: 'Approve A?' }),
+      step('gateB', 'human_approval', { approvalMessage: 'Approve B?' }),
+      step('end', 'end'),
+    ] as WorkflowDefinition['steps'],
+    edges: [
+      edge('start', 'gateA'), edge('start', 'gateB'),
+      edge('gateA', 'end'), edge('gateB', 'end'),
+    ],
+  });
+  const decide = (
+    app: App, headers: Headers, executionId: string,
+    approvalId: string, decision: 'approve' | 'reject',
+  ) => request(app).post(`/api/v1/workflow-executions/${executionId}/approval`)
+    .set(headers).send({ approvalId, decision });
+
+  it('parallel interrupts each need their own decision; one approval does not resume the other', async () => {
+    const { app } = makeApp();
+    const { headers, user } = await registerUser(app, 'par@example.com', 'Par Org');
+    const workflow = await createWorkflow(app, headers, parallelDefinition());
+    const started = await runWorkflow(app, headers, workflow.id);
+    const waiting = await waitExecution(app, headers, started.id, ['waiting_approval']);
+    expect(waiting.pendingApprovals).toHaveLength(2);
+    expect(waiting.pendingApprovals.every((a: { status: string }) => a.status === 'pending')).toBe(true);
+    expect(new Set(waiting.pendingApprovals.map((a: { id: string }) => a.id)).size).toBe(2);
+    expect(JSON.stringify(waiting)).not.toContain('interruptId');
+    expect(JSON.stringify(waiting)).not.toContain('checkpointId');
+    // A general decision without an approval id is rejected outright.
+    await request(app).post(`/api/v1/workflow-executions/${started.id}/approval`)
+      .set(headers).send({ decision: 'approve' }).expect(422);
+
+    const [a, b] = waiting.pendingApprovals;
+    await decide(app, headers, started.id, a.id, 'approve').expect(202);
+    const stillWaiting = await waitExecution(app, headers, started.id, ['waiting_approval']);
+    const byId = Object.fromEntries(
+      stillWaiting.pendingApprovals.map((x: { id: string }) => [x.id, x]));
+    expect(byId[a.id].status).toBe('approved');
+    expect(byId[a.id].decision).toBe('approve');
+    expect(byId[a.id].decidedBy).toBe(user.id);
+    expect(byId[a.id].decidedAt).toBeTruthy();
+    expect(byId[b.id].status).toBe('pending');
+    expect(byId[b.id].decidedBy).toBeUndefined();
+
+    await decide(app, headers, started.id, b.id, 'approve').expect(202);
+    const done = await waitExecution(app, headers, started.id, ['completed']);
+    expect(done.pendingApprovals.every(
+      (x: { status: string }) => x.status === 'approved')).toBe(true);
+  });
+
+  it('rejecting one interrupt does not decide the other', async () => {
+    const { app } = makeApp();
+    const { headers } = await registerUser(app, 'rej@example.com', 'Rej Org');
+    const workflow = await createWorkflow(app, headers, parallelDefinition());
+    const started = await runWorkflow(app, headers, workflow.id);
+    const waiting = await waitExecution(app, headers, started.id, ['waiting_approval']);
+    const [a, b] = waiting.pendingApprovals;
+    await decide(app, headers, started.id, a.id, 'reject').expect(202);
+    const failed = await waitExecution(app, headers, started.id, ['failed']);
+    const byId = Object.fromEntries(
+      failed.pendingApprovals.map((x: { id: string }) => [x.id, x]));
+    expect(byId[a.id].status).toBe('rejected');
+    expect(byId[b.id].status).toBe('cancelled');
+    expect(byId[b.id].decision).toBeUndefined();
+  });
+
+  it('concurrent decisions for the same approval: exactly one wins', async () => {
+    const { app } = makeApp();
+    const { headers } = await registerUser(app, 'conc@example.com', 'Conc Org');
+    const workflow = await createWorkflow(app, headers, parallelDefinition());
+    const started = await runWorkflow(app, headers, workflow.id);
+    const waiting = await waitExecution(app, headers, started.id, ['waiting_approval']);
+    const [a, b] = waiting.pendingApprovals;
+    const results = await Promise.all([
+      decide(app, headers, started.id, a.id, 'approve'),
+      decide(app, headers, started.id, a.id, 'approve'),
+    ]);
+    expect(results.map((r) => r.status).sort()).toEqual([202, 409]);
+    const stillWaiting = await waitExecution(app, headers, started.id, ['waiting_approval']);
+    expect(stillWaiting.pendingApprovals.find(
+      (x: { id: string }) => x.id === b.id).status).toBe('pending');
+    // Re-sending the consumed decision also conflicts.
+    await decide(app, headers, started.id, a.id, 'approve').expect(409);
+  });
+
+  it('unauthorized user, foreign approval id and stale checkpoint are refused', async () => {
+    const { app, deps } = makeApp();
+    const { headers } = await registerUser(app, 'own@example.com', 'Own Org');
+    const other = await registerUser(app, 'other@example.com', 'Other Org');
+    const workflow = await createWorkflow(app, headers, parallelDefinition());
+    const started = await runWorkflow(app, headers, workflow.id);
+    const waiting = await waitExecution(app, headers, started.id, ['waiting_approval']);
+    const [a] = waiting.pendingApprovals;
+    await decide(app, other.headers, started.id, a.id, 'approve').expect(404);
+    await decide(app, headers, started.id, 'no-such-approval', 'approve').expect(404);
+    // Approval id from a different execution does not bind here.
+    const second = await runWorkflow(app, headers, workflow.id);
+    const waiting2 = await waitExecution(app, headers, second.id, ['waiting_approval']);
+    await decide(app, headers, started.id,
+      waiting2.pendingApprovals[0].id, 'approve').expect(404);
+    // Stale checkpoint binding refuses without consuming the approval.
+    const row = deps.workflowExecutions.rows.get(started.id)!;
+    const original = row.approvals![0]!.checkpointId;
+    row.approvals![0]!.checkpointId = 'stale-checkpoint';
+    await decide(app, headers, started.id, a.id, 'approve').expect(409);
+    expect(row.approvals![0]!.status).toBe('pending');
+    row.approvals![0]!.checkpointId = original;
+    await decide(app, headers, started.id, a.id, 'approve').expect(202);
+  });
+
+  it('expiry fails the execution (decision path and sweeper), never approves', async () => {
+    const { app, deps } = makeApp();
+    const { headers } = await registerUser(app, 'exp@example.com', 'Exp Org');
+    const workflow = await createWorkflow(app, headers, parallelDefinition());
+    const started = await runWorkflow(app, headers, workflow.id);
+    const waiting = await waitExecution(app, headers, started.id, ['waiting_approval']);
+    const row = deps.workflowExecutions.rows.get(started.id)!;
+    row.approvals![0]!.expiresAt = new Date(Date.now() - 1000).toISOString();
+    await decide(app, headers, started.id,
+      waiting.pendingApprovals[0].id, 'approve').expect(409);
+    const failed = await waitExecution(app, headers, started.id, ['failed']);
+    expect(failed.error).toContain('expired');
+    expect(failed.pendingApprovals[0].status).toBe('expired');
+
+    const second = await runWorkflow(app, headers, workflow.id);
+    await waitExecution(app, headers, second.id, ['waiting_approval']);
+    const row2 = deps.workflowExecutions.rows.get(second.id)!;
+    row2.approvals![1]!.expiresAt = new Date(Date.now() - 1000).toISOString();
+    const swept = await app.locals.workflowService.sweepExpiredApprovals();
+    expect(swept).toBe(1);
+    const failed2 = await waitExecution(app, headers, second.id, ['failed']);
+    expect(failed2.pendingApprovals[1].status).toBe('expired');
+  });
+
+  it('legacy approval without interrupt binding fails closed with re-run guidance', async () => {
+    const { app, deps } = makeApp();
+    const { headers, organization, user } = await registerUser(app, 'leg@example.com', 'Leg Org');
+    const workflow = await createWorkflow(app, headers, parallelDefinition());
+    const legacy = await deps.workflowExecutions.create({
+      organizationId: organization.id, workflowId: workflow.id, ownerId: user.id,
+      workflowName: workflow.name, definition: parallelDefinition(),
+      status: 'waiting_approval', input: 'go', stepRuns: [], cancelRequested: false,
+      pendingApproval: {
+        id: 'legacy', stepId: 'gateA', kind: 'human_approval', message: 'Proceed?',
+        requestedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(), status: 'pending',
+      },
+      approvals: [],
+    });
+    const res = await decide(app, headers, legacy.id, 'legacy', 'approve').expect(409);
+    expect(JSON.stringify(res.body)).toContain('re-run');
+    const after = await waitExecution(app, headers, legacy.id, ['failed']);
+    expect(after.error).toContain('Re-run');
+  });
+
+  it('SSE snapshot exposes each approval independently without internal ids', async () => {
+    const { app } = makeApp();
+    const { headers } = await registerUser(app, 'sse2@example.com', 'Sse Org');
+    const workflow = await createWorkflow(app, headers, parallelDefinition());
+    const started = await runWorkflow(app, headers, workflow.id);
+    const waiting = await waitExecution(app, headers, started.id, ['waiting_approval']);
+    // Cancel first so the SSE stream terminates after the snapshot.
+    await request(app).post(`/api/v1/workflow-executions/${started.id}/cancel`)
+      .set(headers).send({}).expect(200);
+    const res = await request(app).get(`/api/v1/workflow-executions/${started.id}/events`)
+      .set(headers).expect(200);
+    for (const approval of waiting.pendingApprovals) {
+      expect(res.text).toContain(approval.id);
+    }
+    expect(res.text).not.toContain('interruptId');
+    expect(res.text).not.toContain('checkpointId');
   });
 });

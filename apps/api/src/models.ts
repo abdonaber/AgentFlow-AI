@@ -295,6 +295,8 @@ export interface WorkflowExecutionDoc {
   input: string; output?: unknown; error?: string;
   stepRuns: WorkflowStepRun[];
   pendingApproval?: WorkflowPendingApproval;
+  /** Internal approval records incl. LangGraph interrupt/checkpoint ids (never API-exposed raw). */
+  approvals?: Array<WorkflowPendingApproval & { interruptId: string; checkpointId?: string }>;
   /** Internal resume data for agent tool approvals (never API-exposed). */
   agentApproval?: { conversationId: string; approvalId: string };
   cancelRequested: boolean;
@@ -347,6 +349,7 @@ const workflowExecutionSchema = new Schema<WorkflowExecutionDoc>({
   error: { type: String, maxlength: 1000 },
   stepRuns: { type: Schema.Types.Mixed, default: [] },
   pendingApproval: { type: Schema.Types.Mixed },
+  approvals: { type: Schema.Types.Mixed, default: [] },
   agentApproval: { type: Schema.Types.Mixed },
   cancelRequested: { type: Boolean, default: false },
   idempotencyKey: { type: String, maxlength: 128 },

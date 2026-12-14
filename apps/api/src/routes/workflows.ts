@@ -170,9 +170,10 @@ export function workflowExecutionsRouter(deps: WorkflowRouteDeps): Router {
     validateBody(workflowApprovalDecisionSchema),
     asyncHandler(async (req, res) => {
       const t = tenantOf(req);
+      const body = req.body as WorkflowApprovalDecisionInput;
       const execution = await deps.workflows.decideApproval(
         t.organizationId, req.params.id!, userOf(req), t.role,
-        (req.body as WorkflowApprovalDecisionInput).decision);
+        body.approvalId, body.decision);
       res.status(202).json({ data: execution });
     }));
 

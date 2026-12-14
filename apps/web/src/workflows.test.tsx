@@ -46,10 +46,18 @@ function execution(status: WorkflowExecution['status']): WorkflowExecution {
       },
       { stepId: 'end', type: 'end', name: 'End', status: status === 'completed' ? 'completed' : 'pending' },
     ],
+    pendingApprovals: status === 'waiting_approval'
+      ? [{
+        id: 'approval-1', stepId: 'gate', kind: 'human_approval', message: 'Proceed?',
+        requestedAt: '2026-01-01T00:00:00.000Z', expiresAt: '2026-01-02T00:00:00.000Z',
+        status: 'pending' as const,
+      }]
+      : [],
     pendingApproval: status === 'waiting_approval'
       ? {
-        stepId: 'gate', kind: 'human_approval', message: 'Proceed?',
+        id: 'approval-1', stepId: 'gate', kind: 'human_approval', message: 'Proceed?',
         requestedAt: '2026-01-01T00:00:00.000Z', expiresAt: '2026-01-02T00:00:00.000Z',
+        status: 'pending' as const,
       }
       : undefined,
     output: status === 'completed' ? { text: 'done' } : undefined,

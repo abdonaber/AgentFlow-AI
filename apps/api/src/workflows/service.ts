@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   Command, PersistentCheckpointSaver, compileWorkflowGraph, interruptWorkflow, isWorkflowInterrupt,
   type CheckpointStorage, type WorkflowGraphState,
@@ -16,7 +17,8 @@ import { ApiError } from '../errors.js';
 import { containsSecret, hitsToSources, type KnowledgeService, type MemoryService } from '../knowledge/service.js';
 import type {
   AgentRecord, AgentRepository, ConversationRepository, KnowledgeBaseRepository,
-  WorkflowExecutionRecord, WorkflowExecutionRepository, WorkflowRecord, WorkflowRepository,
+  WorkflowApprovalRecord, WorkflowExecutionRecord, WorkflowExecutionRepository,
+  WorkflowRecord, WorkflowRepository,
 } from '../repositories.js';
 import { redactForLog, ToolError } from '../tools/registry.js';
 import type { ToolsService } from '../tools/service.js';
@@ -69,11 +71,18 @@ export const toWorkflowSummary = (w: WorkflowRecord): Workflow => ({
   name: w.name, description: w.description, definition: w.definition,
   createdAt: w.createdAt.toISOString(), updatedAt: w.updatedAt.toISOString(),
 });
+/** Public view of approvals: internal interrupt/checkpoint ids stripped. */
+const publicApprovals = (e: WorkflowExecutionRecord): WorkflowPendingApproval[] =>
+  (e.approvals ?? []).map(({ interruptId: _i, checkpointId: _c, ...rest }) => rest);
 export const toExecutionSummary = (e: WorkflowExecutionRecord): WorkflowExecution => ({
   id: e.id, organizationId: e.organizationId, workflowId: e.workflowId,
   workflowName: e.workflowName, ownerId: e.ownerId, status: e.status,
   input: e.input, output: e.output, error: e.error, stepRuns: e.stepRuns,
-  pendingApproval: e.pendingApproval, rerunOf: e.rerunOf,
+  pendingApprovals: publicApprovals(e),
+  pendingApproval: e.status === 'waiting_approval'
+    ? publicApprovals(e).find((a) => a.status === 'pending')
+    : undefined,
+  rerunOf: e.rerunOf,
   createdAt: e.createdAt.toISOString(), updatedAt: e.updatedAt.toISOString(),
   startedAt: e.startedAt?.toISOString(), finishedAt: e.finishedAt?.toISOString(),
 });
@@ -424,6 +433,8 @@ export class WorkflowService {
     // a later approval decision finds no waiting execution to claim.
     const updated = await this.deps.executions.update(organizationId, execution.id, {
       status: 'cancelled', cancelRequested: true, pendingApproval: undefined,
+      approvals: (execution.approvals ?? []).map((a) =>
+        a.status === 'pending' ? { ...a, status: 'cancelled' as const } : a),
       finishedAt: new Date(),
       stepRuns: execution.stepRuns.map((r) =>
         r.status === 'pending' || r.status === 'running' || r.status === 'waiting_approval'
@@ -433,40 +444,103 @@ export class WorkflowService {
   }
 
   /**
-   * Approve/reject the pending human (or sensitive-tool) approval and
-   * resume the graph from its persisted checkpoint. Single-use: the
-   * waiting execution is claimed atomically before resuming.
+   * Decide ONE pending approval (by its public id) and resume only that
+   * interrupt: the LangGraph resume value is keyed by the internal
+   * interrupt id, so parallel interrupts stay paused until each gets its
+   * own decision. Single-use and atomic via claimApproval; expiry of the
+   * named approval fails the execution (never an implicit decision).
+   * Legacy executions (pre-PR2 single pendingApproval without an
+   * interrupt binding) cannot be resumed safely and fail closed with a
+   * re-run instruction instead of guessing an interrupt identity.
    */
   async decideApproval(
     organizationId: string, executionId: string, userId: string, role: Role,
-    decision: 'approve' | 'reject',
+    approvalId: string, decision: 'approve' | 'reject',
   ): Promise<WorkflowExecution> {
     const execution = await this.requireExecution(organizationId, executionId, userId, role);
-    if (execution.status !== 'waiting_approval' || !execution.pendingApproval) {
+    if (execution.status !== 'waiting_approval') {
       throw new ApiError(409, API_ERROR_CODES.CONFLICT,
         'This execution is not waiting for approval.');
     }
-    if (new Date(execution.pendingApproval.expiresAt).getTime() <= Date.now()) {
-      await this.deps.executions.update(organizationId, execution.id, {
-        status: 'failed', pendingApproval: undefined, finishedAt: new Date(),
-        error: 'Approval request expired before a decision was made.',
-      });
+    const approval = (execution.approvals ?? []).find((a) => a.id === approvalId);
+    if (!approval) {
+      if (execution.pendingApproval && !(execution.approvals?.length)) {
+        await this.deps.executions.update(organizationId, execution.id, {
+          status: 'failed', pendingApproval: undefined, finishedAt: new Date(),
+          error: 'This approval predates independent approval tracking and cannot be '
+            + 'bound safely to its interrupt. Re-run the workflow.',
+        });
+        throw new ApiError(409, API_ERROR_CODES.CONFLICT,
+          'Legacy approval cannot be resumed safely; re-run the workflow.');
+      }
+      throw new ApiError(404, API_ERROR_CODES.NOT_FOUND, 'Approval not found.');
+    }
+    if (approval.status !== 'pending') {
+      throw new ApiError(409, API_ERROR_CODES.CONFLICT,
+        'Approval was already decided.');
+    }
+    const now = new Date();
+    if (new Date(approval.expiresAt).getTime() <= now.getTime()) {
+      await this.deps.executions.expireApproval(organizationId, execution.id, approvalId, now);
       throw new ApiError(409, API_ERROR_CODES.CONFLICT, 'Approval request has expired.');
     }
-    const claimed = await this.deps.executions.claimWaitingApproval(organizationId, execution.id);
+    // Bind to the checkpoint the interrupt was raised on: a decision for
+    // a stale checkpoint must not resume a different pause point.
+    if (approval.checkpointId) {
+      const latest = await this.deps.checkpoints.get(execution.id, '');
+      if (!latest || latest.checkpointId !== approval.checkpointId) {
+        throw new ApiError(409, API_ERROR_CODES.CONFLICT,
+          'Approval checkpoint is stale; refresh and decide the current approval.');
+      }
+    }
+    const claimed = await this.deps.executions.claimApproval(
+      organizationId, execution.id, approvalId, decision, userId, now);
     if (!claimed) {
       throw new ApiError(409, API_ERROR_CODES.CONFLICT,
         'Approval was already decided or the execution was cancelled.');
     }
-    void this.drive(claimed, role, { kind: 'resume', decision }).catch(() => undefined);
+    void this.drive(claimed, role, {
+      kind: 'resume', interruptId: approval.interruptId, decision,
+    }).catch(() => undefined);
     const after = await this.deps.executions.findById(organizationId, execution.id);
     return toExecutionSummary(after ?? claimed);
+  }
+
+  /**
+   * Expiry sweeper: any pending approval past its TTL fails its execution
+   * (fail-closed, never an implicit approve/reject), including legacy
+   * approvals and approvals orphaned by a process restart. Safe to run
+   * from several processes: expireApproval is an atomic conditional.
+   */
+  async sweepExpiredApprovals(now = new Date()): Promise<number> {
+    const waiting = await this.deps.executions.listWaitingApprovals(100);
+    let failed = 0;
+    for (const execution of waiting) {
+      const expired = (execution.approvals ?? []).find((a) =>
+        a.status === 'pending' && new Date(a.expiresAt).getTime() <= now.getTime());
+      if (expired) {
+        const done = await this.deps.executions.expireApproval(
+          execution.organizationId, execution.id, expired.id, now);
+        if (done) {
+          failed += 1;
+          try { this.deps.onExecutionTerminal?.(done); } catch { /* ignore */ }
+        }
+      } else if (execution.pendingApproval && !(execution.approvals?.length)
+        && new Date(execution.pendingApproval.expiresAt).getTime() <= now.getTime()) {
+        await this.deps.executions.update(execution.organizationId, execution.id, {
+          status: 'failed', pendingApproval: undefined, finishedAt: now,
+          error: 'Approval request expired before a decision was made.',
+        });
+        failed += 1;
+      }
+    }
+    return failed;
   }
 
   /* --------------------------------------------------------- driving */
   private async drive(
     execution: WorkflowExecutionRecord, role: Role,
-    mode: { kind: 'start' } | { kind: 'resume'; decision: 'approve' | 'reject' },
+    mode: { kind: 'start' } | { kind: 'resume'; interruptId: string; decision: 'approve' | 'reject' },
   ): Promise<void> {
     const controller = new AbortController();
     this.active.set(execution.id, controller);
@@ -498,15 +572,35 @@ export class WorkflowService {
       };
       const result = mode.kind === 'start'
         ? await graph.invoke({ input: execution.input, outputs: {} }, config)
-        : await graph.invoke(new Command({ resume: { decision: mode.decision } }), config);
+        : await graph.invoke(
+          // Keyed resume: only the decided interrupt resumes; parallel
+          // interrupts remain paused for their own decisions.
+          new Command({ resume: { [mode.interruptId]: { decision: mode.decision } } }),
+          config);
 
-      const interrupts = (result as { __interrupt__?: Array<{ value?: unknown }> }).__interrupt__;
+      const interrupts = (result as {
+        __interrupt__?: Array<{ id?: string; value?: unknown }>;
+      }).__interrupt__;
       if (interrupts?.length) {
-        const pending = (interrupts[0]!.value ?? {}) as Partial<WorkflowPendingApproval>;
         const now = new Date();
-        await this.patch(ctx, {
-          status: 'waiting_approval',
-          pendingApproval: {
+        const checkpoint = await this.deps.checkpoints.get(execution.id, '');
+        const existing = ctx.execution.approvals ?? [];
+        const seen = new Set<string>();
+        const approvals: WorkflowApprovalRecord[] = interrupts.map((entry) => {
+          const pending = (entry.value ?? {}) as Partial<WorkflowPendingApproval>;
+          const interruptId = entry.id ?? '';
+          // A still-pending approval for the same interrupt keeps its
+          // public id and original expiry; only its checkpoint rebinds.
+          const prior = existing.find((a) =>
+            a.interruptId === interruptId && a.status === 'pending' && !seen.has(a.id));
+          if (prior) {
+            seen.add(prior.id);
+            return { ...prior, checkpointId: checkpoint?.checkpointId };
+          }
+          return {
+            id: randomUUID(),
+            interruptId,
+            checkpointId: checkpoint?.checkpointId,
             stepId: pending.stepId ?? '',
             kind: pending.kind ?? 'human_approval',
             message: pending.message ?? 'Approval required to continue.',
@@ -514,7 +608,20 @@ export class WorkflowService {
             args: pending.args,
             requestedAt: now.toISOString(),
             expiresAt: new Date(now.getTime() + this.deps.limits.approvalTtlMs).toISOString(),
-          },
+            status: 'pending' as const,
+          };
+        });
+        // History (decided) is retained; a pending approval whose
+        // interrupt vanished without a decision is cancelled, never
+        // silently resumed or left to expire the execution later.
+        const history = existing
+          .filter((a) => !seen.has(a.id))
+          .map((a) => a.status === 'pending' ? { ...a, status: 'cancelled' as const } : a);
+        const all = [...history, ...approvals];
+        await this.patch(ctx, {
+          status: 'waiting_approval',
+          approvals: all,
+          pendingApproval: all.find((a) => a.status === 'pending'),
         });
         return;
       }
@@ -529,6 +636,8 @@ export class WorkflowService {
       await this.patch(ctx, {
         status: 'completed', output: boundForRecord(output),
         pendingApproval: undefined, finishedAt: new Date(),
+        approvals: (ctx.execution.approvals ?? []).map((a) =>
+          a.status === 'pending' ? { ...a, status: 'cancelled' as const } : a),
       });
       await this.patch(ctx, (execution) => ({
         stepRuns: execution.stepRuns.map((r) =>
@@ -541,6 +650,8 @@ export class WorkflowService {
       if (cancelled) {
         await this.patch(ctx, {
           status: 'cancelled', pendingApproval: undefined, finishedAt: new Date(),
+          approvals: (ctx.execution.approvals ?? []).map((a) =>
+            a.status === 'pending' ? { ...a, status: 'cancelled' as const } : a),
           stepRuns: ctx.execution.stepRuns.map((r) =>
             ['pending', 'running', 'waiting_approval'].includes(r.status)
               ? { ...r, status: 'cancelled' as const } : r),
@@ -552,6 +663,8 @@ export class WorkflowService {
         await this.patch(ctx, {
           status: 'failed', error: message, pendingApproval: undefined,
           finishedAt: new Date(),
+          approvals: (ctx.execution.approvals ?? []).map((a) =>
+            a.status === 'pending' ? { ...a, status: 'cancelled' as const } : a),
           stepRuns: ctx.execution.stepRuns.map((r) =>
             r.status === 'pending' ? { ...r, status: 'skipped' as const } : r),
         }).catch(() => undefined);
