@@ -300,3 +300,114 @@ describe('init-env placeholder handling (Codex P2)', () => {
     expect(out).toContain('redis://:r%40d%3Ais@127.0.0.1:6379');
   });
 });
+
+describe('break-glass lost-root recovery (stub docker)', () => {
+  // Regression (Codex P2): README told operators to run a standalone
+  // no-auth mongod and then the migration script, but the script targets
+  // the Compose mongo service — the two could race the same volume.
+  // Recovery is now one path inside the script; a stub docker records
+  // every call so ordering and exclusivity are asserted, not assumed.
+  function runMigrate(scenario: 'ok' | 'foreign', args: string[]) {
+    const dir = mkdtempSync(path.join(tmpdir(), 'agentflow-break-glass-'));
+    const envFile = path.join(dir, '.env');
+    const logFile = path.join(dir, 'docker.log');
+    writeFileSync(envFile,
+      'MONGO_ROOT_PASSWORD=new-root-password-0123456789abcdef\n'
+      + 'MONGO_APP_PASSWORD=app-password-0123456789abcdef0123\n');
+    writeFileSync(logFile, '');
+    const stub = [
+      '#!/usr/bin/env bash',
+      'echo "docker $*" >> "$STUB_LOG"',
+      'prev=""',
+      'for a in "$@"; do',
+      '  if [ "$prev" = "-f" ] && [ -f "$a" ] && grep -q "!override" "$a"; then',
+      '    echo "--- break-glass override" >> "$STUB_LOG"; cat "$a" >> "$STUB_LOG"; fi',
+      '  prev="$a"',
+      'done',
+      'case "$*" in',
+      '  *"ps -aq mongo"*) echo "compose-mongo-full-id" ;;',
+      '  *"inspect --format {{.Id}}"*) echo "compose-mongo-full-id" ;;',
+      '  *"inspect --format {{range .Mounts}}"*) echo "testproj_mongo-data" ;;',
+      '  *"volume inspect"*) exit 0 ;;',
+      '  *"volume ls"*) echo "testproj_mongo-data" ;;',
+      '  *"ps -q --no-trunc --filter volume="*)',
+      '    if [ "$STUB_SCENARIO" = "foreign" ]; then echo "foreign-full-id";',
+      '    elif [ -f "$STUB_STATE/stopped" ]; then :;',
+      '    else echo "compose-mongo-full-id"; fi ;;',
+      '  *"stop mongo"*) touch "$STUB_STATE/stopped" ;;',
+      '  *"up -d"*) rm -f "$STUB_STATE/stopped"; echo started ;;',
+      '  *"exec"*"isWritablePrimary"*) echo true ;;',
+      '  *"exec"*"break_glass_probe"*) exit 1 ;;',
+      '  *"exec"*"upsert"*) echo "root and app users verified" ;;',
+      'esac',
+      'exit 0',
+      '',
+    ].join('\n');
+    writeFileSync(path.join(dir, 'docker'), stub);
+    chmodSync(path.join(dir, 'docker'), 0o755);
+    return new Promise<{ code: number; stdout: string; log: string }>((resolve) => {
+      execFile('bash',
+        [path.join(repoRoot, 'scripts/migrate-mongo-auth.sh'), '--env-file', envFile, ...args],
+        {
+          env: {
+            ...process.env,
+            PATH: `${dir}:${process.env.PATH ?? ''}`,
+            STUB_LOG: logFile,
+            STUB_STATE: dir,
+            STUB_SCENARIO: scenario,
+            COMPOSE_FILE: 'docker-compose.yml',
+            COMPOSE_SMOKE_PROJECT: 'testproj',
+          },
+          timeout: 20_000,
+        },
+        (error, stdout) => resolve({
+          code: error && typeof (error as { code?: unknown }).code === 'number'
+            ? (error as { code: number }).code : 0,
+          stdout,
+          log: readFileSync(logFile, 'utf8'),
+        }));
+    });
+  }
+
+  it('stops the stack, reuses the same service/volume without auth or ports, then restores auth', async () => {
+    const r = await runMigrate('ok', ['--break-glass']);
+    expect(r.code).toBe(0);
+    const lines = r.log.split('\n');
+    const at = (needle: string) => lines.findIndex((l) => l.includes(needle));
+    // Stack (incl. mongo) stops before any mongod starts again, and the
+    // volume-holder check runs between stop and start.
+    expect(at('stop api mongo-init')).toBeGreaterThan(-1);
+    expect(at('stop mongo')).toBeGreaterThan(at('stop api mongo-init'));
+    expect(at('ps -q --no-trunc --filter volume=testproj_mongo-data'))
+      .toBeGreaterThan(at('stop mongo'));
+    const ups = lines.filter((l) => l.includes('up -d --force-recreate --no-deps mongo'));
+    expect(ups).toHaveLength(2); // temporary no-auth, then normal restore
+    expect(at('up -d --force-recreate'))
+      .toBeGreaterThan(at('ps -q --no-trunc --filter volume='));
+    // Temporary override: same service, no auth/keyFile, no published port.
+    expect(r.log).toContain('command: ["--replSet", "rs0", "--bind_ip_all"]');
+    expect(r.log).toContain('ports: !override []');
+    const override = r.log.slice(r.log.indexOf('--- break-glass override'));
+    expect(override.slice(0, override.indexOf('docker compose', 10))).not.toContain('--auth');
+    // Users reset on the temporary, verified again after restore, and
+    // unauthenticated refusal probed last.
+    expect(lines.filter((l) => l.includes('upsert("admin", "root"'))).toHaveLength(2);
+    expect(at('break_glass_probe')).toBeGreaterThan(lines.lastIndexOf(ups[1]));
+    // Never a standalone mongod, never volume deletion/creation.
+    expect(r.log).not.toContain('down -v');
+    expect(r.log).not.toContain('volume rm');
+    expect(r.log).not.toContain('volume create');
+    expect(r.log).not.toMatch(/^docker run /m);
+    expect(r.stdout).toContain('break-glass complete');
+  });
+
+  it('refuses to race a foreign container holding the volume (both paths)', async () => {
+    const bg = await runMigrate('foreign', ['--break-glass']);
+    expect(bg.code).toBe(1);
+    expect(bg.log).toContain('stop mongo');
+    expect(bg.log).not.toContain('up -d');
+    const normal = await runMigrate('foreign', []);
+    expect(normal.code).toBe(1);
+    expect(normal.log).not.toContain('up -d');
+  });
+});

@@ -15,7 +15,17 @@
 # Re-running after rotation is safe (new password authenticates; the stale
 # PREVIOUS entry is ignored). Passwords travel via process environment,
 # never argv, and are never printed.
-# Usage: bash scripts/migrate-mongo-auth.sh [--env-file PATH]
+#
+# Break-glass (root password lost): set a NEW MONGO_ROOT_PASSWORD in .env
+# and run with --break-glass. This is the ONLY recovery path: the script
+# stops the stack, refuses to proceed while any other running container
+# mounts the existing mongo-data volume, recreates the SAME Compose mongo
+# service on the SAME volume temporarily without --auth/--keyFile and with
+# no published port, resets/verifies the users, then recreates the normal
+# authenticated mongo service and verifies logins + unauthenticated
+# refusal. Never run a standalone mongod against the volume, and never
+# delete/recreate the volume.
+# Usage: bash scripts/migrate-mongo-auth.sh [--env-file PATH] [--break-glass]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # Public-safe diagnostics: CI logs may be unavailable, so failures also
@@ -38,7 +48,14 @@ annotate() { # annotate <level> <step> <detail>
   echo "::$1 title=migrate-mongo-auth::$2: $msg"
 }
 ENV_FILE=".env"
-[ "${1:-}" = "--env-file" ] && ENV_FILE="$2"
+BREAK_GLASS=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --env-file) ENV_FILE="${2:?--env-file needs a path}"; shift 2 ;;
+    --break-glass) BREAK_GLASS=1; shift ;;
+    *) annotate error "arguments" "unknown argument: $1 (usage: [--env-file PATH] [--break-glass])"; exit 1 ;;
+  esac
+done
 [ -f "$ENV_FILE" ] || { annotate error "env file" "$ENV_FILE missing — run: bash scripts/init-env.sh"; exit 1; }
 get() { grep -E "^$1=" "$ENV_FILE" | tail -1 | cut -d= -f2- || true; }
 export MONGO_ROOT_PASSWORD="$(get MONGO_ROOT_PASSWORD)"
@@ -48,32 +65,74 @@ export MONGO_ROOT_PASSWORD_PREVIOUS="$(get MONGO_ROOT_PASSWORD_PREVIOUS)"
   annotate error "env secrets" "MONGO_ROOT_PASSWORD/MONGO_APP_PASSWORD missing in $ENV_FILE — run: bash scripts/init-env.sh"; exit 1; }
 COMPOSE=(docker compose --env-file "$ENV_FILE")
 [ -n "${COMPOSE_SMOKE_PROJECT:-}" ] && COMPOSE+=(--project-name "$COMPOSE_SMOKE_PROJECT")
-# Ensure a mongo container is running (old stack, or new stack failing auth).
-# --no-recreate first: during root rotation the changed MONGO_ROOT_PASSWORD
-# in .env would otherwise recreate the container and force a replica-set
-# election mid-migration. Fall back to a plain up when no container exists.
-echo "migrate-mongo-auth: ensuring mongo container is running"
-if ! up_out="$("${COMPOSE[@]}" up -d --no-recreate mongo 2>&1)"; then
-  if ! up_out="$("${COMPOSE[@]}" up -d mongo 2>&1)"; then
-    annotate warning "compose up mongo" "$(printf '%s' "$up_out" | tail -15)"
+
+# --- Volume exclusivity ---------------------------------------------------
+# Two mongod processes must never open the same data volume: the normal
+# Compose mongo service and any standalone/temporary mongod would corrupt
+# or lock each other out. Resolve the EXISTING mongo-data volume (from the
+# mongo container's mounts, else Compose volume labels) and refuse to
+# start while a foreign running container mounts it.
+MONGO_CONTAINER_ID=""
+MONGO_VOLUME=""
+resolve_mongo_volume() {
+  local cid="" project=""
+  cid="$("${COMPOSE[@]}" ps -aq mongo 2>/dev/null | head -1 || true)"
+  if [ -n "$cid" ]; then
+    MONGO_CONTAINER_ID="$(docker inspect --format '{{.Id}}' "$cid" 2>/dev/null || printf '%s' "$cid")"
+    MONGO_VOLUME="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data/db"}}{{.Name}}{{end}}{{end}}' "$cid" 2>/dev/null || true)"
   fi
-fi
+  if [ -z "$MONGO_VOLUME" ]; then
+    project="${COMPOSE_SMOKE_PROJECT:-${COMPOSE_PROJECT_NAME:-}}"
+    if [ -z "$project" ]; then
+      project="$("${COMPOSE[@]}" config --format json 2>/dev/null \
+        | sed -n 's/^[[:space:]]*"name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -1 || true)"
+    fi
+    if [ -n "$project" ]; then
+      MONGO_VOLUME="$(docker volume ls -q \
+        --filter "label=com.docker.compose.project=$project" \
+        --filter "label=com.docker.compose.volume=mongo-data" 2>/dev/null | head -1 || true)"
+      [ -n "$MONGO_VOLUME" ] || MONGO_VOLUME="${project}_mongo-data"
+    fi
+  fi
+}
+# assert_no_volume_holders [allowed-container-id]
+# Fails if a running container other than the allowed one mounts the
+# volume. A not-yet-existing volume has no holders (normal first boot).
+assert_no_volume_holders() {
+  local allowed="${1:-}" holder holders
+  [ -n "$MONGO_VOLUME" ] || return 0
+  docker volume inspect "$MONGO_VOLUME" >/dev/null 2>&1 || return 0
+  holders="$(docker ps -q --no-trunc --filter "volume=$MONGO_VOLUME" 2>/dev/null || true)"
+  for holder in $holders; do
+    if [ "$holder" != "$allowed" ]; then
+      annotate error "volume in use" "running container $holder already mounts volume $MONGO_VOLUME; stop it first — two mongod processes must never share the data volume. No data was changed."
+      return 1
+    fi
+  done
+}
+
 # Wait for a writable PRIMARY, not just hello: user writes fail with
 # NotWritablePrimary while an election is in flight after a restart.
-primary=""
-for i in $(seq 1 60); do
-  if [ "$("${COMPOSE[@]}" exec -T mongo mongosh --quiet --eval 'db.hello().isWritablePrimary' 2>/dev/null | tail -1 | tr -d '[:space:]')" = "true" ]; then
-    primary=1; break
-  fi
-  sleep 2
-done
-[ -n "$primary" ] || {
-  annotate error "writable primary" "mongo did not become writable primary within 120s; ps: $("${COMPOSE[@]}" ps -a mongo 2>&1 | tail -5); logs: $("${COMPOSE[@]}" logs --tail 20 mongo 2>&1 | tail -20)"
-  exit 1; }
-echo "migrate-mongo-auth: mongo is writable primary; applying users"
-if ! eval_out="$("${COMPOSE[@]}" exec -T \
-  -e MONGO_ROOT_PASSWORD -e MONGO_APP_PASSWORD -e MONGO_ROOT_PASSWORD_PREVIOUS \
-  mongo mongosh --quiet --eval '
+wait_primary() { # wait_primary <compose command...>
+  local -a c=("$@")
+  local i
+  for i in $(seq 1 60); do
+    if [ "$("${c[@]}" exec -T mongo mongosh --quiet --eval 'db.hello().isWritablePrimary' 2>/dev/null | tail -1 | tr -d '[:space:]')" = "true" ]; then
+      return 0
+    fi
+    sleep 2
+  done
+  annotate error "writable primary" "mongo did not become writable primary within 120s; ps: $("${c[@]}" ps -a mongo 2>&1 | tail -5); logs: $("${c[@]}" logs --tail 20 mongo 2>&1 | tail -20)"
+  return 1
+}
+
+apply_users() { # apply_users <compose command...>
+  local -a c=("$@")
+  local eval_out
+  echo "migrate-mongo-auth: mongo is writable primary; applying users"
+  if ! eval_out="$("${c[@]}" exec -T \
+    -e MONGO_ROOT_PASSWORD -e MONGO_APP_PASSWORD -e MONGO_ROOT_PASSWORD_PREVIOUS \
+    mongo mongosh --quiet --eval '
 const rootPw = process.env.MONGO_ROOT_PASSWORD;
 const prevRootPw = process.env.MONGO_ROOT_PASSWORD_PREVIOUS || "";
 const appPw = process.env.MONGO_APP_PASSWORD;
@@ -143,11 +202,128 @@ if (!tryAuth(rootPw)) { print("root login FAILED (" + lastAuthDetail + ")"); qui
 if (!tryAuth(appPw, "agentflow", "agentflow")) { print("app login FAILED (" + lastAuthDetail + ")"); quit(1); }
 print("migrate-mongo-auth: root and app users verified");
 ' 2>&1)"; then
-  annotate error "apply users" "$(printf '%s' "$eval_out" | tail -20)"
-  printf '%s\n' "$(sanitize "$eval_out")" >&2
-  exit 1
+    annotate error "apply users" "$(printf '%s' "$eval_out" | tail -20)"
+    printf '%s\n' "$(sanitize "$eval_out")" >&2
+    return 1
+  fi
+  printf '%s\n' "$(sanitize "$eval_out")"
+}
+
+# --- Break-glass: the single lost-root recovery path ----------------------
+BG_COMPOSE=()
+BG_OVERRIDE=""
+BREAK_GLASS_ACTIVE=""
+restore_normal_mongo() {
+  [ -n "$BREAK_GLASS_ACTIVE" ] || return 0
+  echo "migrate-mongo-auth: restoring normal authenticated mongo service"
+  "${BG_COMPOSE[@]}" stop mongo >/dev/null 2>&1 || true
+  # The no-auth mongod is stopped now; anything still holding the volume
+  # is foreign and must not race the normal service either.
+  if ! assert_no_volume_holders; then BREAK_GLASS_ACTIVE=""; return 1; fi
+  local up_out
+  if ! up_out="$("${COMPOSE[@]}" up -d --force-recreate --no-deps mongo 2>&1)"; then
+    annotate error "restore mongo" "$(printf '%s' "$up_out" | tail -15)"
+    BREAK_GLASS_ACTIVE=""; return 1
+  fi
+  # From here the running mongod is the authenticated one (or failing to
+  # start as such) — never leave the no-auth temporary running, and do
+  # not retry restore from the EXIT trap.
+  BREAK_GLASS_ACTIVE=""
+  wait_primary "${COMPOSE[@]}" || return 1
+  apply_users "${COMPOSE[@]}" || return 1
+  if "${COMPOSE[@]}" exec -T mongo mongosh --quiet agentflow \
+      --eval 'db.break_glass_probe.countDocuments({})' >/dev/null 2>&1; then
+    annotate error "restore mongo" "unauthenticated read succeeded after restoring the normal mongo service — authentication is NOT back on; investigate before starting the stack"
+    return 1
+  fi
+  echo "migrate-mongo-auth: normal authenticated mongo restored; unauthenticated access refused"
+}
+cleanup_break_glass() {
+  local status=$?
+  if [ -n "$BREAK_GLASS_ACTIVE" ]; then
+    restore_normal_mongo || true
+  fi
+  [ -n "$BG_OVERRIDE" ] && rm -f "$BG_OVERRIDE"
+  exit "$status"
+}
+run_break_glass() {
+  # The normal service needs its keyfile to come back; check BEFORE
+  # stopping anything (a custom COMPOSE_FILE may mount it elsewhere).
+  if [ -z "${COMPOSE_FILE:-}" ] && [ ! -f .secrets/mongo-keyfile ]; then
+    annotate error "break-glass keyfile" ".secrets/mongo-keyfile missing — run: bash scripts/init-env.sh first, so the normal authenticated mongo service can be restored. Nothing was stopped."
+    return 1
+  fi
+  resolve_mongo_volume
+  if [ -z "$MONGO_VOLUME" ] || ! docker volume inspect "$MONGO_VOLUME" >/dev/null 2>&1; then
+    annotate error "break-glass volume" "existing mongo-data volume not found; refusing to create an alternate volume or start with empty data. Nothing was changed."
+    return 1
+  fi
+  echo "migrate-mongo-auth: break-glass — stopping stack before touching volume $MONGO_VOLUME"
+  "${COMPOSE[@]}" stop api mongo-init >/dev/null 2>&1 || true
+  "${COMPOSE[@]}" stop mongo >/dev/null 2>&1 || true
+  # Authoritative exclusivity check: after stopping our stack, NO running
+  # container may mount the volume. A standalone mongod left running
+  # against it aborts recovery here instead of racing it.
+  assert_no_volume_holders || return 1
+  BG_OVERRIDE="$(mktemp)"
+  # Same service, same volume, same replica set — only auth/keyFile and
+  # the published port are removed, so the temporary mongod is reachable
+  # solely via `docker compose exec` from this host.
+  cat > "$BG_OVERRIDE" <<'EOF'
+services:
+  mongo:
+    entrypoint: ["docker-entrypoint.sh"]
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+    ports: !override []
+EOF
+  BG_COMPOSE=(docker compose --env-file "$ENV_FILE")
+  [ -n "${COMPOSE_SMOKE_PROJECT:-}" ] && BG_COMPOSE+=(--project-name "$COMPOSE_SMOKE_PROJECT")
+  if [ -n "${COMPOSE_FILE:-}" ]; then
+    local -a compose_files=()
+    IFS=':' read -ra compose_files <<< "$COMPOSE_FILE"
+    local f
+    for f in "${compose_files[@]}"; do BG_COMPOSE+=(-f "$f"); done
+  else
+    BG_COMPOSE+=(-f docker-compose.yml)
+  fi
+  BG_COMPOSE+=(-f "$BG_OVERRIDE")
+  trap cleanup_break_glass EXIT
+  BREAK_GLASS_ACTIVE=1
+  echo "migrate-mongo-auth: starting the same Compose mongo service temporarily without auth (no published port) on volume $MONGO_VOLUME"
+  local up_out
+  if ! up_out="$("${BG_COMPOSE[@]}" up -d --force-recreate --no-deps mongo 2>&1)"; then
+    annotate error "break-glass up mongo" "$(printf '%s' "$up_out" | tail -15)"
+    return 1
+  fi
+  wait_primary "${BG_COMPOSE[@]}" || return 1
+  apply_users "${BG_COMPOSE[@]}" || return 1
+  restore_normal_mongo || return 1
+  trap - EXIT
+  rm -f "$BG_OVERRIDE"; BG_OVERRIDE=""
+  echo "migrate-mongo-auth: break-glass complete — now run: docker compose up --build"
+}
+
+if [ -n "$BREAK_GLASS" ]; then
+  run_break_glass
+  exit 0
 fi
-printf '%s\n' "$(sanitize "$eval_out")"
+
+# Normal migration/rotation: refuse to race a foreign mongod that already
+# holds the volume (e.g. a manually started standalone container).
+resolve_mongo_volume
+assert_no_volume_holders "$MONGO_CONTAINER_ID" || exit 1
+# Ensure a mongo container is running (old stack, or new stack failing auth).
+# --no-recreate first: during root rotation the changed MONGO_ROOT_PASSWORD
+# in .env would otherwise recreate the container and force a replica-set
+# election mid-migration. Fall back to a plain up when no container exists.
+echo "migrate-mongo-auth: ensuring mongo container is running"
+if ! up_out="$("${COMPOSE[@]}" up -d --no-recreate mongo 2>&1)"; then
+  if ! up_out="$("${COMPOSE[@]}" up -d mongo 2>&1)"; then
+    annotate warning "compose up mongo" "$(printf '%s' "$up_out" | tail -15)"
+  fi
+fi
+wait_primary "${COMPOSE[@]}" || exit 1
+apply_users "${COMPOSE[@]}" || exit 1
 echo "migrate-mongo-auth: done — now run: docker compose up --build"
 if [ -n "$MONGO_ROOT_PASSWORD_PREVIOUS" ]; then
   echo "migrate-mongo-auth: rotation verified — remove MONGO_ROOT_PASSWORD_PREVIOUS from $ENV_FILE"

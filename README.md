@@ -294,9 +294,24 @@ an explicit environment, never the Mongo root password.
 3. `docker compose up --build`; pre-migration data and webhooks survive,
    unauthenticated host access is refused. If auth fails, mongo-init exits
    immediately naming the migration script.
-Break-glass (root password lost): stop the stack, run mongo temporarily
-without --auth/--keyFile bound to loopback only, reset users with the
-migration script, restart normally. Never delete the volume.
+Break-glass (root password lost) — the single supported recovery path:
+1. Set a NEW `MONGO_ROOT_PASSWORD` in `.env` (remove any
+   `MONGO_ROOT_PASSWORD_PREVIOUS`); keep `.secrets/mongo-keyfile` in place.
+2. Run `bash scripts/migrate-mongo-auth.sh --break-glass`. The script
+   stops the stack (`api`, `mongo-init`, `mongo`) first, then refuses to
+   proceed while any other running container mounts the existing
+   `mongo-data` volume, so no second mongod can ever open the same data.
+   It recreates only the same Compose `mongo` service on that same volume
+   temporarily without `--auth`/`--keyFile` and with no published port
+   (reachable solely via `docker compose exec`), resets root + app users
+   from `.env`, then recreates the normal authenticated `mongo` service
+   and verifies both logins and unauthenticated refusal. On failure it
+   still restores the authenticated service rather than leaving the
+   no-auth temporary running.
+3. `docker compose up --build` to return the stack to normal.
+Never start a standalone mongod against the volume, never create a
+replacement volume, and never delete the volume (`down -v`); recovery
+reuses the existing data exactly as-is and is safe to re-run.
 
 ### Rotating secrets
 - Rolling deploy of keyring code: cipher writes default to v1
@@ -509,7 +524,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-268 tests pass locally (vitest, 21 files).
+270 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 
