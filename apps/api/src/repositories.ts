@@ -848,6 +848,9 @@ export interface WorkflowExecutionRecord {
   agentApproval?: { conversationId: string; approvalId: string };
   agentApprovals?: WorkflowAgentApprovalBinding[];
   cancelRequested: boolean;
+  /** Drive lease owner/expiry (internal, never API-exposed). */
+  runOwnerId?: string;
+  runLeaseUntil?: Date;
   idempotencyKey?: string;
   rerunOf?: string;
   startedAt?: Date; finishedAt?: Date;
@@ -855,7 +858,7 @@ export interface WorkflowExecutionRecord {
 }
 export type WorkflowExecutionPatch = Partial<Pick<WorkflowExecutionRecord,
   'status' | 'output' | 'error' | 'stepRuns' | 'pendingApproval' | 'approvals' | 'agentApproval'
-  | 'agentApprovals'
+  | 'agentApprovals' | 'runOwnerId' | 'runLeaseUntil'
   | 'cancelRequested' | 'startedAt' | 'finishedAt'>>;
 export interface WorkflowExecutionRepository {
   create(input: Omit<WorkflowExecutionRecord, 'id' | 'createdAt' | 'updatedAt'>): Promise<WorkflowExecutionRecord>;
@@ -871,6 +874,25 @@ export interface WorkflowExecutionRepository {
   claimApproval(
     organizationId: string, id: string, approvalId: string,
     decision: 'approve' | 'reject', decidedBy: string, now: Date,
+    leaseUntil?: Date,
+  ): Promise<WorkflowExecutionRecord | null>;
+  /** Atomically take/renew the drive lease for a queued/running
+   *  execution. Fails when another live process holds an unexpired
+   *  lease, so two processes never drive (resume) the same execution. */
+  acquireRunLease(
+    organizationId: string, id: string, ownerId: string, now: Date, leaseUntil: Date,
+  ): Promise<WorkflowExecutionRecord | null>;
+  /** Queued/running executions whose drive lease expired (owner died),
+   *  plus legacy lease-less ones untouched since legacyBefore. */
+  listOrphanedExecutions(
+    now: Date, legacyBefore: Date, limit: number,
+  ): Promise<WorkflowExecutionRecord[]>;
+  /** Atomically fail an orphaned execution (same orphan criteria):
+   *  pending approvals cancelled, decided approvals preserved as the
+   *  decision record, resume bindings and lease dropped. Exactly one
+   *  concurrent recovery wins; a live lease makes it a no-op. */
+  failOrphanedExecution(
+    organizationId: string, id: string, now: Date, legacyBefore: Date,
   ): Promise<WorkflowExecutionRecord | null>;
   /** Atomically fail an execution whose named approval has expired,
    *  cancelling every other still-pending approval in the SAME
@@ -902,6 +924,7 @@ const toExecution = (e: WorkflowExecutionDoc): WorkflowExecutionRecord => ({
   stepRuns: e.stepRuns ?? [], pendingApproval: e.pendingApproval, approvals: e.approvals ?? [],
   agentApproval: e.agentApproval, agentApprovals: e.agentApprovals ?? [],
   cancelRequested: e.cancelRequested ?? false,
+  runOwnerId: e.runOwnerId, runLeaseUntil: e.runLeaseUntil,
   idempotencyKey: e.idempotencyKey,
   rerunOf: e.rerunOf ? String(e.rerunOf) : undefined,
   startedAt: e.startedAt, finishedAt: e.finishedAt,
@@ -1039,6 +1062,7 @@ export class MongooseWorkflowExecutionRepository implements WorkflowExecutionRep
   async claimApproval(
     organizationId: string, id: string, approvalId: string,
     decision: 'approve' | 'reject', decidedBy: string, now: Date,
+    leaseUntil?: Date,
   ) {
     if (!isValidId(organizationId) || !isValidId(id)) return null;
     const e = await WorkflowExecutionModel.findOneAndUpdate(
@@ -1054,13 +1078,101 @@ export class MongooseWorkflowExecutionRepository implements WorkflowExecutionRep
       {
         $set: {
           status: 'running',
+          // Lease from the claim itself: a crash between claim and
+          // resume is recoverable once this expires, never stuck.
+          ...(leaseUntil ? { runLeaseUntil: leaseUntil } : {}),
           'approvals.$.status': decision === 'approve' ? 'approved' : 'rejected',
           'approvals.$.decision': decision,
           'approvals.$.decidedBy': decidedBy,
           'approvals.$.decidedAt': now.toISOString(),
         },
-        $unset: { pendingApproval: '' },
+        $unset: { pendingApproval: '', runOwnerId: '' },
       },
+      { new: true },
+    ).lean();
+    return e ? toExecution(e as WorkflowExecutionDoc) : null;
+  }
+  async acquireRunLease(
+    organizationId: string, id: string, ownerId: string, now: Date, leaseUntil: Date,
+  ) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const e = await WorkflowExecutionModel.findOneAndUpdate(
+      {
+        _id: oid(id), organizationId: oid(organizationId),
+        status: { $in: ['queued', 'running'] },
+        $or: [
+          { runOwnerId: ownerId },
+          { runOwnerId: { $exists: false } },
+          { runLeaseUntil: { $lte: now } },
+          { runLeaseUntil: { $exists: false } },
+        ],
+      },
+      { $set: { runOwnerId: ownerId, runLeaseUntil: leaseUntil } },
+      { new: true },
+    ).lean();
+    return e ? toExecution(e as WorkflowExecutionDoc) : null;
+  }
+  async listOrphanedExecutions(now: Date, legacyBefore: Date, limit: number) {
+    const rows = await WorkflowExecutionModel.find({
+      status: { $in: ['queued', 'running'] },
+      $or: [
+        { runLeaseUntil: { $lte: now } },
+        { runLeaseUntil: { $exists: false }, updatedAt: { $lte: legacyBefore } },
+      ],
+    }).sort({ createdAt: 1 }).limit(limit).lean();
+    return rows.map((r) => toExecution(r as WorkflowExecutionDoc));
+  }
+  async failOrphanedExecution(
+    organizationId: string, id: string, now: Date, legacyBefore: Date,
+  ) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const e = await WorkflowExecutionModel.findOneAndUpdate(
+      {
+        _id: oid(id), organizationId: oid(organizationId),
+        status: { $in: ['queued', 'running'] },
+        $or: [
+          { runLeaseUntil: { $lte: now } },
+          { runLeaseUntil: { $exists: false }, updatedAt: { $lte: legacyBefore } },
+        ],
+      },
+      [
+        {
+          $set: {
+            status: 'failed', finishedAt: now,
+            error: 'Execution was interrupted by a server restart before it '
+              + 'could finish; any recorded approval decision was preserved '
+              + 'but the run was not resumed again, to avoid duplicate '
+              + 'execution. Re-run the workflow.',
+            approvals: {
+              $map: {
+                input: { $ifNull: ['$approvals', []] },
+                as: 'a',
+                in: {
+                  $cond: [
+                    { $eq: ['$$a.status', 'pending'] },
+                    { $mergeObjects: ['$$a', { status: 'cancelled' }] },
+                    '$$a',
+                  ],
+                },
+              },
+            },
+            stepRuns: {
+              $map: {
+                input: { $ifNull: ['$stepRuns', []] },
+                as: 'r',
+                in: {
+                  $cond: [
+                    { $in: ['$$r.status', ['pending', 'running', 'waiting_approval']] },
+                    { $mergeObjects: ['$$r', { status: 'failed' }] },
+                    '$$r',
+                  ],
+                },
+              },
+            },
+          },
+        },
+        { $unset: ['pendingApproval', 'agentApproval', 'agentApprovals', 'runOwnerId', 'runLeaseUntil'] },
+      ] as never,
       { new: true },
     ).lean();
     return e ? toExecution(e as WorkflowExecutionDoc) : null;
@@ -1111,7 +1223,7 @@ export class MongooseWorkflowExecutionRepository implements WorkflowExecutionRep
             },
           },
         },
-        { $unset: ['pendingApproval', 'agentApproval', 'agentApprovals'] },
+        { $unset: ['pendingApproval', 'agentApproval', 'agentApprovals', 'runOwnerId', 'runLeaseUntil'] },
       ] as never,
       { new: true },
     ).lean();

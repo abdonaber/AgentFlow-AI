@@ -63,6 +63,12 @@ export interface WorkflowServiceDeps {
 }
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled']);
+/** Drive lease: renewed by heartbeat while a process drives an
+ *  execution. Expiry means the driver died — recovery fails the
+ *  execution closed (decision preserved, siblings cancelled) rather
+ *  than resuming it a second time or leaving it running forever. */
+const RUN_LEASE_MS = 30_000;
+const RUN_HEARTBEAT_MS = 10_000;
 /** Tools that need a real agent context (attached KBs / per-agent memory). */
 const AGENT_CONTEXT_TOOLS = new Set(['knowledge_search', 'memory_search']);
 
@@ -158,6 +164,8 @@ function boundForRecord(value: unknown): unknown {
 interface RunContext {
   execution: WorkflowExecutionRecord;
   role: Role;
+  ownerId: string;
+  leaseLost: boolean;
   controller: AbortController;
   deadline: number;
   /** Serializes execution-record patches: parallel branches must not
@@ -379,6 +387,7 @@ export class WorkflowService {
         stepId: s.id, type: s.type, name: s.name, status: 'pending' as const,
       })),
       cancelRequested: false, idempotencyKey: input.idempotencyKey,
+      runLeaseUntil: new Date(Date.now() + RUN_LEASE_MS),
     });
     void this.drive(execution, role, { kind: 'start' }).catch(() => undefined);
     return toExecutionSummary(execution);
@@ -411,6 +420,7 @@ export class WorkflowService {
         stepId: s.id, type: s.type, name: s.name, status: 'pending' as const,
       })),
       cancelRequested: false, rerunOf: previous.id,
+      runLeaseUntil: new Date(Date.now() + RUN_LEASE_MS),
     });
     void this.drive(execution, role, { kind: 'start' }).catch(() => undefined);
     return toExecutionSummary(execution);
@@ -434,6 +444,7 @@ export class WorkflowService {
     const updated = await this.deps.executions.update(organizationId, execution.id, {
       status: 'cancelled', cancelRequested: true, pendingApproval: undefined,
       agentApproval: undefined, agentApprovals: undefined,
+      runOwnerId: undefined, runLeaseUntil: undefined,
       approvals: (execution.approvals ?? []).map((a) =>
         a.status === 'pending' ? { ...a, status: 'cancelled' as const } : a),
       finishedAt: new Date(),
@@ -495,7 +506,8 @@ export class WorkflowService {
       }
     }
     const claimed = await this.deps.executions.claimApproval(
-      organizationId, execution.id, approvalId, decision, userId, now);
+      organizationId, execution.id, approvalId, decision, userId, now,
+      new Date(now.getTime() + RUN_LEASE_MS));
     if (!claimed) {
       throw new ApiError(409, API_ERROR_CODES.CONFLICT,
         'Approval was already decided or the execution was cancelled.');
@@ -538,6 +550,37 @@ export class WorkflowService {
     return failed;
   }
 
+  /**
+   * Orphan recovery (startup + periodic, multi-process safe): a
+   * queued/running execution whose drive lease expired belonged to a
+   * process that died — possibly after claiming an approval but
+   * before/during the LangGraph resume, where re-resuming could
+   * duplicate side effects. Fail it closed in one atomic transition:
+   * the recorded decision is preserved, pending siblings are
+   * cancelled, and the error tells the operator to re-run. A live
+   * lease (another API instance still driving) is never touched.
+   * Legacy lease-less executions are only recovered once untouched
+   * for longer than the whole-execution deadline, so a rolling
+   * deploy's old process is not failed under it.
+   */
+  async recoverOrphanedExecutions(now = new Date()): Promise<number> {
+    const legacyBefore = new Date(
+      now.getTime() - this.deps.limits.executionTimeoutMs - 60_000);
+    const orphans = await this.deps.executions
+      .listOrphanedExecutions(now, legacyBefore, 100);
+    let recovered = 0;
+    for (const execution of orphans) {
+      if (this.active.has(execution.id)) continue;
+      const done = await this.deps.executions.failOrphanedExecution(
+        execution.organizationId, execution.id, now, legacyBefore);
+      if (done) {
+        recovered += 1;
+        try { this.deps.onExecutionTerminal?.(done); } catch { /* ignore */ }
+      }
+    }
+    return recovered;
+  }
+
   /* --------------------------------------------------------- driving */
   private async drive(
     execution: WorkflowExecutionRecord, role: Role,
@@ -545,12 +588,30 @@ export class WorkflowService {
       | { kind: 'resume'; interruptId: string; approvalId: string; decision: 'approve' | 'reject' },
   ): Promise<void> {
     const controller = new AbortController();
-    this.active.set(execution.id, controller);
+    const ownerId = randomUUID();
     const ctx: RunContext = {
-      execution, role, controller,
+      execution, role, ownerId, leaseLost: false, controller,
       deadline: Date.now() + this.deps.limits.executionTimeoutMs,
       patchQueue: Promise.resolve(),
     };
+    // Exactly one process drives an execution: a live lease held by
+    // another process (or recovery already failing it) stops this
+    // drive before any step or resume side effect.
+    const acquired = await this.deps.executions.acquireRunLease(
+      execution.organizationId, execution.id, ownerId, new Date(),
+      new Date(Date.now() + RUN_LEASE_MS)).catch(() => null);
+    if (!acquired) return;
+    ctx.execution = acquired;
+    this.active.set(execution.id, controller);
+    const heartbeat = setInterval(() => {
+      void this.deps.executions.acquireRunLease(
+        execution.organizationId, execution.id, ownerId, new Date(),
+        new Date(Date.now() + RUN_LEASE_MS),
+      ).then((renewed) => {
+        if (!renewed) { ctx.leaseLost = true; controller.abort(); }
+      }).catch(() => undefined);
+    }, RUN_HEARTBEAT_MS);
+    heartbeat.unref();
     try {
       await this.patch(ctx, {
         status: 'running',
@@ -626,6 +687,7 @@ export class WorkflowService {
         const all = [...history, ...approvals];
         await this.patch(ctx, {
           status: 'waiting_approval',
+          runOwnerId: undefined, runLeaseUntil: undefined,
           approvals: all,
           pendingApproval: all.find((a) => a.status === 'pending'),
         });
@@ -642,6 +704,7 @@ export class WorkflowService {
       await this.patch(ctx, {
         status: 'completed', output: boundForRecord(output),
         pendingApproval: undefined, agentApproval: undefined, agentApprovals: undefined,
+        runOwnerId: undefined, runLeaseUntil: undefined,
         finishedAt: new Date(),
         approvals: (ctx.execution.approvals ?? []).map((a) =>
           a.status === 'pending' ? { ...a, status: 'cancelled' as const } : a),
@@ -658,6 +721,7 @@ export class WorkflowService {
         await this.patch(ctx, {
           status: 'cancelled', pendingApproval: undefined, finishedAt: new Date(),
           agentApproval: undefined, agentApprovals: undefined,
+          runOwnerId: undefined, runLeaseUntil: undefined,
           approvals: (ctx.execution.approvals ?? []).map((a) =>
             a.status === 'pending' ? { ...a, status: 'cancelled' as const } : a),
           stepRuns: ctx.execution.stepRuns.map((r) =>
@@ -671,6 +735,7 @@ export class WorkflowService {
         await this.patch(ctx, {
           status: 'failed', error: message, pendingApproval: undefined,
           agentApproval: undefined, agentApprovals: undefined, finishedAt: new Date(),
+          runOwnerId: undefined, runLeaseUntil: undefined,
           approvals: (ctx.execution.approvals ?? []).map((a) =>
             a.status === 'pending' ? { ...a, status: 'cancelled' as const } : a),
           stepRuns: ctx.execution.stepRuns.map((r) =>
@@ -678,6 +743,7 @@ export class WorkflowService {
         }).catch(() => undefined);
       }
     } finally {
+      clearInterval(heartbeat);
       this.active.delete(execution.id);
       if (TERMINAL.has(ctx.execution.status)) {
         try { this.deps.onExecutionTerminal?.(ctx.execution); } catch { /* dispatcher must not break runs */ }
@@ -691,6 +757,21 @@ export class WorkflowService {
       | ((execution: WorkflowExecutionRecord) => Parameters<WorkflowExecutionRepository['update']>[2]),
   ): Promise<void> {
     const run = async () => {
+      if (ctx.leaseLost) return;
+      // Recovery (or another owner) already terminated this execution:
+      // never resurrect it with a late patch from the dead drive.
+      if (!TERMINAL.has(ctx.execution.status)) {
+        const fresh = await this.deps.executions
+          .findById(ctx.execution.organizationId, ctx.execution.id)
+          .catch(() => null);
+        if (fresh && TERMINAL.has(fresh.status)
+          && fresh.runOwnerId !== ctx.ownerId) {
+          ctx.leaseLost = true;
+          ctx.controller.abort();
+          ctx.execution = fresh;
+          return;
+        }
+      }
       const resolved = typeof patch === 'function' ? patch(ctx.execution) : patch;
       const updated = await this.deps.executions
         .update(ctx.execution.organizationId, ctx.execution.id, resolved);
@@ -721,7 +802,9 @@ export class WorkflowService {
     // A missing record means the workflow was deleted under this run
     // (possibly by another process): treat it as cancellation so no
     // further side effects happen after its records are gone.
-    if (!fresh || fresh.cancelRequested || ctx.controller.signal.aborted) {
+    if (!fresh || fresh.cancelRequested || ctx.controller.signal.aborted
+      || TERMINAL.has(fresh.status)
+      || (fresh.runOwnerId && fresh.runOwnerId !== ctx.ownerId)) {
       const err = new Error('aborted'); err.name = 'AbortError'; throw err;
     }
     if (Date.now() > ctx.deadline) {

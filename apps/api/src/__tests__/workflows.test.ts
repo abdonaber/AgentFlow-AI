@@ -1017,3 +1017,203 @@ describe('independent approval per interrupt (Hardening PR2)', () => {
     expect(res.text).not.toContain('checkpointId');
   });
 });
+
+/* -------------------------------- approval recovery after restart */
+/**
+ * Restart-recovery evidence levels, kept distinct:
+ * - These tests build a NEW app/service instance over the same
+ *   repositories/checkpoint storage (simulated restart, in-memory
+ *   persistence with production semantics). They prove state-machine
+ *   recovery, not OS process death.
+ * - Real process death (SIGKILL of the API container, new container,
+ *   real MongoDB) is proven in CI by scripts/compose-smoke.sh.
+ */
+describe('approval recovery after restart (simulated instance restart)', () => {
+  const parallelDefinition = (): WorkflowDefinition => ({
+    steps: [
+      step('start', 'start'),
+      step('gateA', 'human_approval', { approvalMessage: 'Approve A?' }),
+      step('gateB', 'human_approval', { approvalMessage: 'Approve B?' }),
+      step('end', 'end'),
+    ] as WorkflowDefinition['steps'],
+    edges: [
+      edge('start', 'gateA'), edge('start', 'gateB'),
+      edge('gateA', 'end'), edge('gateB', 'end'),
+    ],
+  });
+  const restartApp = (deps: ReturnType<typeof makeApp>['deps']) => createApp({
+    ...deps,
+    readiness: { mongo: () => true, redis: () => true },
+    providerFactory: makeFakeProviderFactory().factory,
+    embedder: makeFakeEmbedder(),
+    sseHeartbeatMs: 50,
+  });
+  const decide = (
+    app: App, headers: Headers, executionId: string,
+    approvalId: string, decision: 'approve' | 'reject',
+  ) => request(app).post(`/api/v1/workflow-executions/${executionId}/approval`)
+    .set(headers).send({ approvalId, decision });
+  const settle = () => new Promise((r) => setTimeout(r, 100));
+
+  it('pending approvals survive repeated restarts; each resumes only its own step', async () => {
+    const first = makeApp();
+    const { headers } = await registerUser(first.app, 'rst@example.com', 'Rst Org');
+    const workflow = await createWorkflow(first.app, headers, parallelDefinition());
+    const started = await runWorkflow(first.app, headers, workflow.id);
+    const waiting = await waitExecution(first.app, headers, started.id, ['waiting_approval']);
+    const [a, b] = waiting.pendingApprovals;
+    expect(first.deps.workflowCheckpoints.checkpoints.size).toBeGreaterThan(0);
+
+    // Two successive restarts: startup sweepers must not touch valid
+    // pending approvals or checkpoints.
+    const app2 = restartApp(first.deps);
+    await settle();
+    const app3 = restartApp(first.deps);
+    await settle();
+    const afterRestart = await waitExecution(app3, headers, started.id, ['waiting_approval']);
+    expect(afterRestart.pendingApprovals.map((x: { id: string }) => x.id).sort())
+      .toEqual([a.id, b.id].sort());
+    expect(afterRestart.pendingApprovals.every(
+      (x: { status: string }) => x.status === 'pending')).toBe(true);
+
+    // Concurrent decisions for the same approval after restart:
+    // exactly one wins, the sibling stays pending.
+    const results = await Promise.all([
+      decide(app3, headers, started.id, a.id, 'approve'),
+      decide(app2, headers, started.id, a.id, 'approve'),
+    ]);
+    expect(results.map((r) => r.status).sort()).toEqual([202, 409]);
+    const stillWaiting = await waitExecution(app3, headers, started.id, ['waiting_approval']);
+    const byId = Object.fromEntries(
+      stillWaiting.pendingApprovals.map((x: { id: string }) => [x.id, x]));
+    expect(byId[a.id].status).toBe('approved');
+    expect(byId[b.id].status).toBe('pending');
+    // Consumed decision cannot be replayed after another restart.
+    const app4 = restartApp(first.deps);
+    await settle();
+    await decide(app4, headers, started.id, a.id, 'approve').expect(409);
+
+    await decide(app4, headers, started.id, b.id, 'approve').expect(202);
+    const done = await waitExecution(app4, headers, started.id, ['completed']);
+    expect(done.pendingApprovals.every(
+      (x: { status: string }) => x.status === 'approved')).toBe(true);
+    // Each gate ran exactly once to completion (no duplicate resume).
+    for (const gate of ['gateA', 'gateB']) {
+      const runs = done.stepRuns.filter((r: { stepId: string }) => r.stepId === gate);
+      expect(runs).toHaveLength(1);
+      expect(runs[0].status).toBe('completed');
+    }
+  });
+
+  it('approval expired during downtime fails closed on startup sweep, sibling cancelled', async () => {
+    const first = makeApp();
+    const { headers } = await registerUser(first.app, 'down@example.com', 'Down Org');
+    const workflow = await createWorkflow(first.app, headers, parallelDefinition());
+    const started = await runWorkflow(first.app, headers, workflow.id);
+    await waitExecution(first.app, headers, started.id, ['waiting_approval']);
+    // Server "down": TTL passes with no process to sweep.
+    const row = first.deps.workflowExecutions.rows.get(started.id)!;
+    row.approvals![0]!.expiresAt = new Date(Date.now() - 1000).toISOString();
+    const app2 = restartApp(first.deps);
+    const failed = await waitExecution(app2, headers, started.id, ['failed']);
+    expect(failed.error).toContain('expired');
+    expect(failed.pendingApprovals[0].status).toBe('expired');
+    expect(failed.pendingApprovals[1].status).toBe('cancelled');
+    expect(failed.pendingApprovals.every(
+      (x: { decision?: string }) => x.decision === undefined)).toBe(true);
+  });
+
+  it('crash after claim but before resume: orphan recovery fails closed, decision preserved, no double resume', async () => {
+    const first = makeApp();
+    const { headers, organization, user } = await registerUser(
+      first.app, 'claim@example.com', 'Claim Org');
+    const workflow = await createWorkflow(first.app, headers, parallelDefinition());
+    const started = await runWorkflow(first.app, headers, workflow.id);
+    const waiting = await waitExecution(first.app, headers, started.id, ['waiting_approval']);
+    const [a, b] = waiting.pendingApprovals;
+    // Claim exactly as decideApproval does, then "die" before drive():
+    // status running, decision recorded, lease already expired.
+    const claimed = await first.deps.workflowExecutions.claimApproval(
+      organization.id, started.id, a.id, 'approve', user.id, new Date(),
+      new Date(Date.now() - 1000));
+    expect(claimed?.status).toBe('running');
+
+    const app2 = restartApp(first.deps);
+    // Parallel recoveries (two instances sweeping at once): one wins.
+    const counts = await Promise.all([
+      app2.locals.workflowService.recoverOrphanedExecutions(),
+      app2.locals.workflowService.recoverOrphanedExecutions(),
+    ]);
+    expect(counts.reduce((x, y) => x + y, 0)).toBeLessThanOrEqual(1);
+    const failed = await waitExecution(app2, headers, started.id, ['failed']);
+    expect(failed.error).toContain('interrupted by a server restart');
+    const byId = Object.fromEntries(
+      failed.pendingApprovals.map((x: { id: string }) => [x.id, x]));
+    // Decision record preserved, never auto-approved sibling, sibling
+    // cancelled and no longer decidable.
+    expect(byId[a.id].status).toBe('approved');
+    expect(byId[a.id].decidedBy).toBe(user.id);
+    expect(byId[b.id].status).toBe('cancelled');
+    await decide(app2, headers, started.id, b.id, 'approve').expect(409);
+    await decide(app2, headers, started.id, a.id, 'approve').expect(409);
+    // Recovery is idempotent once terminal.
+    expect(await app2.locals.workflowService.recoverOrphanedExecutions()).toBe(0);
+  });
+
+  it('live drive lease is never recovered; expired lease is', async () => {
+    const first = makeApp();
+    const { headers, organization } = await registerUser(
+      first.app, 'lease@example.com', 'Lease Org');
+    const workflow = await createWorkflow(first.app, headers, parallelDefinition());
+    const started = await runWorkflow(first.app, headers, workflow.id);
+    await waitExecution(first.app, headers, started.id, ['waiting_approval']);
+    const row = first.deps.workflowExecutions.rows.get(started.id)!;
+    // Another API instance is actively driving (fresh lease).
+    row.status = 'running';
+    row.runOwnerId = 'other-process';
+    row.runLeaseUntil = new Date(Date.now() + 60_000);
+    const app2 = restartApp(first.deps);
+    await settle();
+    expect(await app2.locals.workflowService.recoverOrphanedExecutions()).toBe(0);
+    expect(row.status).toBe('running');
+    // That process dies: lease lapses, recovery fails it closed.
+    row.runLeaseUntil = new Date(Date.now() - 1000);
+    expect(await app2.locals.workflowService.recoverOrphanedExecutions()).toBe(1);
+    expect(row.status).toBe('failed');
+    expect(organization.id).toBeTruthy();
+  });
+
+  it('Mongo failOrphanedExecution is one conditional pipeline transition', async () => {
+    const org = 'a'.repeat(24); const id = 'b'.repeat(24);
+    let capturedFilter: Record<string, unknown> = {};
+    let capturedUpdate: unknown;
+    const original = WorkflowExecutionModel.findOneAndUpdate;
+    (WorkflowExecutionModel as { findOneAndUpdate: unknown }).findOneAndUpdate =
+      (filter: Record<string, unknown>, update: unknown) => {
+        capturedFilter = filter;
+        capturedUpdate = update;
+        return {
+          lean: async () => ({
+            _id: id, organizationId: org, workflowId: org, ownerId: org,
+            workflowName: 'W', definition: { steps: [], edges: [] },
+            status: 'failed', input: '', stepRuns: [], cancelRequested: false,
+            createdAt: new Date(), updatedAt: new Date(),
+          }),
+        };
+      };
+    try {
+      const repo = new MongooseWorkflowExecutionRepository();
+      await repo.failOrphanedExecution(org, id, new Date(), new Date());
+    } finally {
+      (WorkflowExecutionModel as { findOneAndUpdate: unknown }).findOneAndUpdate = original;
+    }
+    // Conditional on orphan state only — a live lease cannot match.
+    expect(JSON.stringify(capturedFilter)).toContain('runLeaseUntil');
+    expect(Array.isArray(capturedUpdate)).toBe(true);
+    const serialized = JSON.stringify(capturedUpdate);
+    expect(serialized).toContain('cancelled');
+    expect(serialized).toContain('interrupted by a server restart');
+    expect(serialized).toContain('runLeaseUntil');
+    expect(serialized).toContain('agentApprovals');
+  });
+});

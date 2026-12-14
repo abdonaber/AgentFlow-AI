@@ -305,6 +305,13 @@ export interface WorkflowExecutionDoc {
    *  parallel sibling can neither consume nor overwrite it. */
   agentApprovals?: Array<{ stepId: string; conversationId: string; approvalId: string }>;
   cancelRequested: boolean;
+  /** Drive lease (never API-exposed): the process currently driving a
+   *  queued/running execution renews it; an expired lease means that
+   *  process died (e.g. after claiming an approval, before/during the
+   *  LangGraph resume) and recovery fails the execution closed instead
+   *  of leaving it running forever or resuming it twice. */
+  runOwnerId?: string;
+  runLeaseUntil?: Date;
   idempotencyKey?: string;
   rerunOf?: Types.ObjectId;
   startedAt?: Date; finishedAt?: Date;
@@ -358,6 +365,8 @@ const workflowExecutionSchema = new Schema<WorkflowExecutionDoc>({
   agentApproval: { type: Schema.Types.Mixed },
   agentApprovals: { type: Schema.Types.Mixed, default: [] },
   cancelRequested: { type: Boolean, default: false },
+  runOwnerId: { type: String },
+  runLeaseUntil: { type: Date },
   idempotencyKey: { type: String, maxlength: 128 },
   rerunOf: { type: Schema.Types.ObjectId, ref: 'WorkflowExecution' },
   startedAt: { type: Date },

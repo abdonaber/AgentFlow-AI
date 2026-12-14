@@ -203,6 +203,17 @@ approval that expires fails the execution (sweeper + decision-time check)
 instead of approving implicitly. Internal LangGraph interrupt/checkpoint
 ids are never exposed. Executions paused before PR2 have no interrupt
 binding and fail closed on a decision attempt — re-run the workflow.
+Restart recovery: pending approvals and checkpoints live in MongoDB, so
+killing and restarting the API process loses nothing and each decision
+still resumes only its own interrupt. A drive lease (heartbeat-renewed)
+marks the process running an execution; if it dies after claiming a
+decision but before/during the resume, startup/periodic orphan recovery
+fails that execution closed — decision record preserved, pending
+siblings cancelled, clear re-run error — instead of resuming twice or
+staying `running` forever. A live lease held by another API instance is
+never touched. This is proven against real MongoDB in CI compose-smoke
+(SIGKILL + restart of the API container), separately from the
+simulated-instance-restart unit tests.
 
 Known limits: no loops/cycles (by design), and the builder is a
 structured step/connection editor rather than a drag-and-drop canvas.
@@ -560,7 +571,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-286 tests pass locally (vitest, 21 files).
+291 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 
