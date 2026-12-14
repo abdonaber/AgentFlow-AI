@@ -16,15 +16,26 @@ BASE, STATE_PATH, PHASE = sys.argv[1], sys.argv[2], sys.argv[3]
 
 
 def call(method, path, body=None, headers=None, expect=(200, 201, 202)):
-    req = urllib.request.Request(
-        BASE + path, method=method,
-        data=json.dumps(body).encode() if body is not None else None,
-        headers={"content-type": "application/json", **(headers or {})})
-    try:
-        with urllib.request.urlopen(req, timeout=10) as res:
-            status, payload = res.status, json.loads(res.read() or b"{}")
-    except urllib.error.HTTPError as err:
-        status, payload = err.code, json.loads(err.read() or b"{}")
+    # GETs retry briefly on connection errors (API may still be coming
+    # up after a restart); writes never retry — a retried register/run
+    # could duplicate side effects.
+    attempts = 30 if method == "GET" else 1
+    for attempt in range(attempts):
+        req = urllib.request.Request(
+            BASE + path, method=method,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers={"content-type": "application/json", **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as res:
+                status, payload = res.status, json.loads(res.read() or b"{}")
+            break
+        except urllib.error.HTTPError as err:
+            status, payload = err.code, json.loads(err.read() or b"{}")
+            break
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as err:
+            if attempt == attempts - 1:
+                raise SystemExit(f"{method} {path} connection failed: {err}")
+            time.sleep(0.5)
     if status not in expect:
         raise SystemExit(f"{method} {path} -> {status}: {payload}")
     return status, payload.get("data", payload)
@@ -45,6 +56,17 @@ def headers(state):
             "x-organization-id": state["orgId"]}
 
 
+def describe(data):
+    if not data:
+        return "no execution snapshot"
+    approvals = [(a.get("stepId"), a.get("status"))
+                 for a in data.get("pendingApprovals", [])]
+    steps = [(r.get("stepId"), r.get("status"), r.get("error"))
+             for r in data.get("stepRuns", [])]
+    return (f"status={data.get('status')} error={data.get('error')!r} "
+            f"approvals={approvals} stepRuns={steps}")
+
+
 def wait_status(state, execution_id, statuses):
     deadline = time.time() + 60
     last = None
@@ -54,8 +76,17 @@ def wait_status(state, execution_id, statuses):
         last = data
         if data["status"] in statuses:
             return data
+        # Fail fast on a terminal state instead of polling to timeout:
+        # the snapshot (error/step/approval statuses, no secrets) is
+        # the diagnostic that identifies the failing layer.
+        if data["status"] in ("failed", "cancelled", "completed"):
+            raise SystemExit(
+                f"execution {execution_id} reached {describe(data)} "
+                f"while waiting for {statuses}")
         time.sleep(0.5)
-    raise SystemExit(f"execution {execution_id} stuck at {last and last['status']}")
+    raise SystemExit(
+        f"execution {execution_id} stuck: {describe(last)} "
+        f"while waiting for {statuses}")
 
 
 def start_execution(state):
@@ -63,7 +94,7 @@ def start_execution(state):
                   {"input": "go"}, headers(state))
     waiting = wait_status(state, run["id"], ["waiting_approval"])
     approvals = waiting["pendingApprovals"]
-    assert len(approvals) == 2, approvals
+    assert len(approvals) == 2, describe(waiting)
     assert all(a["status"] == "pending" for a in approvals), approvals
     assert len({a["id"] for a in approvals}) == 2, approvals
     return run["id"], [a["id"] for a in approvals]
@@ -80,6 +111,7 @@ if PHASE == "setup":
     _, data = call("POST", "/api/v1/auth/register", {
         "name": "Restart", "email": email,
         "password": "long-enough-123", "organizationName": "Restart Org"})
+    print("setup: registered", flush=True)
     state = {"token": data["tokens"]["accessToken"],
              "orgId": data["organization"]["id"],
              "userId": data["user"]["id"]}
@@ -96,6 +128,7 @@ if PHASE == "setup":
     _, wf = call("POST", "/api/v1/workflows",
                  {"name": "Restart approvals", "description": "",
                   "definition": definition}, headers(state))
+    print("setup: workflow created", flush=True)
     state["workflowId"] = wf["id"]
     state["executionId"], state["approvalIds"] = start_execution(state)
     save(state)

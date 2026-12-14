@@ -198,8 +198,17 @@ echo "compose-smoke [restart]: pre-restart data survived — SUCCESS"
 echo "compose-smoke: approval restart recovery (SIGKILL api, real MongoDB)"
 RESTART_STATE="$WORK/approval-restart-state.json"
 approval_phase() {
-  python3 scripts/approval-restart-smoke.py "$BASE" "$RESTART_STATE" "$1" \
-    || fail "approval restart phase $1 failed"
+  local out="$WORK/approval-phase-$1.log"
+  if python3 scripts/approval-restart-smoke.py "$BASE" "$RESTART_STATE" "$1" >"$out" 2>&1; then
+    cat "$out"
+  else
+    cat "$out"
+    # Surface the helper's last diagnostic lines in the annotation
+    # (sanitized: no bearer tokens/passwords), not just the phase name.
+    local detail
+    detail="$(tail -n 3 "$out" | sed -E 's/(Bearer|password|token)[^ ,}]*/\1=[redacted]/gi' | tr '\n' ' ' | cut -c1-400)"
+    fail "approval restart phase $1 failed: $detail"
+  fi
 }
 kill_and_restart_api() {
   local label="$1" cid_before pid_before cid_after pid_after
