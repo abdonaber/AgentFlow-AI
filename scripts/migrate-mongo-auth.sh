@@ -134,16 +134,34 @@ assert_no_volume_holders() {
 
 # Wait for a writable PRIMARY, not just hello: user writes fail with
 # NotWritablePrimary while an election is in flight after a restart.
+# Failure classification: a certain authentication failure stops
+# immediately (retrying credentials cannot help); connection failure /
+# election / not-ready keeps waiting until the deadline. stderr is
+# captured and surfaced sanitized, never discarded wholesale.
+is_auth_failure() { # is_auth_failure <text>
+  case "$1" in
+    *[Aa]uthentication\ failed*|*[Aa]uth\ failed*|*Unauthorized*|*unauthorized*|*"code: 18"*|*AuthenticationFailed*)
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
 wait_primary() { # wait_primary <compose command...>
   local -a c=("$@")
-  local i
+  local i probe_out probe_err last_detail="no response"
   for i in $(seq 1 60); do
-    if [ "$("${c[@]}" exec -T mongo mongosh --quiet --eval 'db.hello().isWritablePrimary' 2>/dev/null | tail -1 | tr -d '[:space:]')" = "true" ]; then
+    probe_out="$("${c[@]}" exec -T mongo mongosh --quiet --eval 'db.hello().isWritablePrimary' 2>&1)"
+    if [ "$(printf '%s' "$probe_out" | tail -1 | tr -d '[:space:]')" = "true" ]; then
       return 0
     fi
+    probe_err="$(printf '%s' "$probe_out" | tail -3)"
+    if is_auth_failure "$probe_err"; then
+      annotate error "mongo authentication" "authentication failed while waiting for PRIMARY — check MONGO_ROOT_PASSWORD in $ENV_FILE (rotation: set MONGO_ROOT_PASSWORD_PREVIOUS to the old password; lost root: --break-glass). No data was changed. Detail: $(printf '%s' "$probe_err" | tail -1)"
+      return 1
+    fi
+    last_detail="$(sanitize "$probe_err" | tail -1)"
     sleep 2
   done
-  annotate error "writable primary" "mongo did not become writable primary within 120s; ps: $("${c[@]}" ps -a mongo 2>&1 | tail -5); logs: $("${c[@]}" logs --tail 20 mongo 2>&1 | tail -20)"
+  annotate error "writable primary" "mongo did not become writable primary within 120s (last probe: $last_detail); ps: $("${c[@]}" ps -a mongo 2>&1 | tail -5); logs: $("${c[@]}" logs --tail 20 mongo 2>&1 | tail -20)"
   return 1
 }
 

@@ -50,7 +50,8 @@ describe('docker-compose structure', () => {
   it('compose-smoke covers clean boot and restart with web checks', () => {
     expect(composeSmoke).toContain('up --build');
     expect(composeSmoke).toContain('verify_stack "clean boot"');
-    expect(composeSmoke).toContain('verify_stack "restart"');
+    expect(composeSmoke).toContain('verify_stack "restart (spaced passwords)"');
+    expect(composeSmoke).toContain('trimmed Mongo app password unexpectedly authenticated');
     expect(composeSmoke).toContain('/readiness');
     expect(composeSmoke).toContain('isWritablePrimary');
     expect(composeSmoke).toContain('redis-cli ping');
@@ -110,7 +111,10 @@ function runInitScript(sequence: string[], env: Record<string, string> = {}): Pr
     'n=$(cat "$count_file"); n=$((n + 1)); echo "$n" > "$count_file"',
     'line=$(sed -n "${n}p" "$seq_file")',
     '[ -n "$line" ] || line=$(tail -n 1 "$seq_file")',
-    'if [ "$line" = "CONNREFUSED" ]; then exit 1; fi',
+    'if [ "$line" = "CONNREFUSED" ]; then echo "MongoNetworkError: connect ECONNREFUSED 127.0.0.1:27017" >&2; exit 1; fi',
+    // Real mongosh reports auth failure on stderr (and a careless
+    // diagnostic could echo the password — the script must redact it).
+    'if [ "$line" = "AUTHFAIL" ]; then echo "MongoServerError: Authentication failed. password=$MONGO_ROOT_PASSWORD" >&2; exit 1; fi',
     'echo "$line"',
     '',
   ].join('\n');
@@ -157,6 +161,33 @@ describe('mongo-rs-init logic (stub mongosh)', () => {
     ]);
     expect(r.code).toBe(0);
     expect(r.stdout).toContain('RECONFIGURED');
+  });
+
+  it('authentication failure stops immediately, sanitized, without burning the timeout', async () => {
+    // Regression (Codex P2): probe stderr was discarded, so an auth
+    // failure looked like "not ready" and mongo-init retried for the
+    // full 180s instead of directing the operator to the migration.
+    const r = await runInitScript(['AUTHFAIL', 'PRIMARY'], {
+      MONGO_ROOT_PASSWORD: 'wr0ng $ecret value',
+      MONGO_INIT_TIMEOUT_SECONDS: '180',
+    });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('authentication failed');
+    expect(r.stderr).toContain('migrate-mongo-auth.sh');
+    // Stopped on the first probe: PRIMARY was never consumed.
+    expect(r.stdout).not.toContain('attempt 2');
+    expect(r.stdout).not.toContain('app user synced');
+    // The leaked password in mongosh stderr is redacted, not printed.
+    expect(r.stderr).not.toContain('wr0ng');
+    expect(r.stderr).toContain('[redacted]');
+  });
+
+  it('connection failure is temporary unavailability: keeps waiting, then succeeds', async () => {
+    const r = await runInitScript(['CONNREFUSED', 'CONNREFUSED', 'PRIMARY']);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain('connection/not-ready');
+    expect(r.stdout).toContain('ECONNREFUSED');
+    expect(r.stdout).toContain('attempt 3');
   });
 
   it('fails loudly when PRIMARY never arrives within the timeout', async () => {
@@ -294,15 +325,18 @@ describe('init-env placeholder handling (Codex P2)', () => {
     expect((await run(args)).code).toBe(0);
     expect(readFileSync(envFile, 'utf8')).toBe(once);
   });
-  it('percent-encodes reserved characters in generated host URIs', async () => {
+  it('percent-encodes reserved characters and spaces in generated host URIs, preserving values literally', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'agentflow-init-env-'));
     const envFile = path.join(dir, '.env');
-    writeFileSync(envFile, 'MONGO_APP_PASSWORD=p@ss:w/rd#1\nREDIS_PASSWORD=r@d:is\n');
+    writeFileSync(envFile, 'MONGO_APP_PASSWORD=  p@ss:w/rd#1  \nREDIS_PASSWORD= r@d:is \n');
     const script = path.join(repoRoot, 'scripts/init-env.sh');
     expect((await run([script, '--output', envFile, '--secrets-dir', path.join(dir, '.secrets')])).code).toBe(0);
     const out = readFileSync(envFile, 'utf8');
-    expect(out).toContain('mongodb://agentflow:p%40ss%3Aw%2Frd%231@127.0.0.1:27017/');
-    expect(out).toContain('redis://:r%40d%3Ais@127.0.0.1:6379');
+    expect(out).toContain('mongodb://agentflow:%20%20p%40ss%3Aw%2Frd%231%20%20@127.0.0.1:27017/');
+    // The stored values themselves are byte-identical, spaces included.
+    expect(out).toContain('MONGO_APP_PASSWORD=  p@ss:w/rd#1  \n');
+    expect(out).toContain('REDIS_PASSWORD= r@d:is \n');
+    expect(out).toContain('redis://:%20r%40d%3Ais%20@127.0.0.1:6379');
   });
 });
 
@@ -415,16 +449,17 @@ describe('break-glass lost-root recovery (stub docker)', () => {
     expect(normal.code).toBe(1);
     expect(normal.log).not.toContain('up -d');
   });
-  it('unescapes $$ exactly like Compose, preserving single $ and reserved chars', async () => {
+  it('unescapes $$ exactly like Compose, preserving spaces, single $ and reserved chars', async () => {
     // File values use the documented $$ escape; services receive one $.
     // The script reads the file directly and must pass the SAME actual
-    // passwords to mongosh, or migration/rotation authenticates wrong.
+    // passwords to mongosh — leading/trailing/internal spaces included,
+    // never trimmed — or migration/rotation authenticates wrong.
     const r = await runMigrate('ok', [],
-      'MONGO_ROOT_PASSWORD=ro$$ot$@:/%40\n'
-      + 'MONGO_APP_PASSWORD=a$$$$b$c#d\n'
-      + 'MONGO_ROOT_PASSWORD_PREVIOUS=prev$$x$y\n');
+      'MONGO_ROOT_PASSWORD=  ro$$ot$@:/%40  \n'
+      + 'MONGO_APP_PASSWORD= a$$$$b$c#d \n'
+      + 'MONGO_ROOT_PASSWORD_PREVIOUS= prev$$x$y \n');
     expect(r.code).toBe(0);
-    expect(r.log).toContain('env root=[ro$ot$@:/%40] app=[a$$b$c#d] prev=[prev$x$y]');
+    expect(r.log).toContain('env root=[  ro$ot$@:/%40  ] app=[ a$$b$c#d ] prev=[ prev$x$y ]');
     expect(r.log).not.toContain('ro$$ot');
     // Passwords themselves never print on stdout.
     expect(r.stdout).not.toContain('ro$ot');

@@ -10,7 +10,19 @@
 #     localhost) -> forced reconfig to the compose service name, data kept
 #   - already primary -> succeed immediately
 # Exit 0 only after db.hello() reports isWritablePrimary; a bare ping is
-# never treated as readiness. No real secrets involved (local stack only).
+# never treated as readiness.
+#
+# Failure classification (never wait out the full timeout on a certain
+# failure, never hide the diagnostic):
+#   - Authentication failure (wrong/lost root password, or a pre-auth
+#     volume): mongosh reports it on stderr — captured, sanitized and
+#     surfaced immediately with exit 1, pointing at the migration
+#     script. Retrying cannot fix credentials.
+#   - Connection failure / mongod still starting / election in flight:
+#     keep waiting until MONGO_INIT_TIMEOUT_SECONDS, then fail with
+#     the last sanitized probe detail.
+# Passwords travel via environment/argv to mongosh only and are redacted
+# from every printed diagnostic (literal and $$-escaped spellings).
 set -uo pipefail
 
 MONGO_HOST="${MONGO_HOST:-mongo}"
@@ -20,10 +32,31 @@ MEMBER_HOST="${MONGO_MEMBER_HOST:-$MONGO_HOST:$MONGO_PORT}"
 TIMEOUT="${MONGO_INIT_TIMEOUT_SECONDS:-180}"
 POLL="${MONGO_INIT_POLL_SECONDS:-2}"
 
+sanitize() {
+  local text="$1" secret
+  for secret in "${MONGO_ROOT_PASSWORD:-}" "${MONGO_APP_PASSWORD:-}"; do
+    [ -n "$secret" ] || continue
+    text="${text//$secret/[redacted]}"
+    local escaped="${secret//\$/\$\$}"
+    [ "$escaped" != "$secret" ] && text="${text//$escaped/[redacted]}"
+  done
+  printf '%s' "$text" | sed -E \
+    -e 's#(mongodb(\+srv)?://)[^/@[:space:]]+@#\1[redacted]@#g' \
+    -e 's/((password|passwd|pwd|secret|token)[=: ]+)[^[:space:],}]+/\1[redacted]/gi' \
+    -e 's/[0-9a-fA-F]{32,}/[redacted]/g'
+}
+is_auth_failure() { # is_auth_failure <text>
+  case "$1" in
+    *[Aa]uthentication\ failed*|*[Aa]uth\ failed*|*Unauthorized*|*unauthorized*|*"code: 18"*|*"codeName: 'AuthenticationFailed'"*|*AuthenticationFailed*)
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # One probe per iteration. Prints exactly one token line:
 #   PRIMARY | INITIATED ... | RECONFIGURED ... | WAITING ... | ERROR ...
-# Connection failures make mongosh exit non-zero with no token; the shell
-# loop treats that as WAITING (mongod still starting).
+# Connection/auth failures make mongosh exit non-zero with the reason on
+# stderr; the shell loop classifies stderr instead of discarding it.
 read -r -d '' PROBE_JS <<EOF || true
 const memberHost = "$MEMBER_HOST";
 const replicaSet = "$REPLICA_SET";
@@ -60,38 +93,58 @@ try {
 }
 EOF
 
+ERR_FILE="$(mktemp)"
+trap 'rm -f "$ERR_FILE"' EXIT
 deadline=$((SECONDS + TIMEOUT))
 attempt=0
+last_detail="no response"
 while :; do
   attempt=$((attempt + 1))
-  output="$(mongosh --quiet --host "$MONGO_HOST" --port "$MONGO_PORT" -u root -p "${MONGO_ROOT_PASSWORD:-}" --authenticationDatabase admin --eval "$PROBE_JS" 2>/dev/null | tail -n 1)"
+  output="$(mongosh --quiet --host "$MONGO_HOST" --port "$MONGO_PORT" -u root -p "${MONGO_ROOT_PASSWORD:-}" --authenticationDatabase admin --eval "$PROBE_JS" 2>"$ERR_FILE" | tail -n 1)"
+  probe_err="$(tail -n 3 "$ERR_FILE")"
+  # Certain authentication failure: stop NOW (attempt 1), do not burn
+  # the whole timeout retrying credentials that cannot start working.
+  if is_auth_failure "$output" || is_auth_failure "$probe_err"; then
+    echo "::error title=mongo-rs-init::MongoDB authentication failed (root login rejected). If this volume predates auth or the root password rotated, run: bash scripts/migrate-mongo-auth.sh (data is preserved; never down -v). Detail: $(sanitize "${probe_err:-$output}" | tail -n 1)" >&2
+    exit 1
+  fi
   case "$output" in
     PRIMARY)
-      # Sync the least-privilege app user (idempotent).
-      mongosh --quiet --host "$MONGO_HOST" --port "$MONGO_PORT" -u root -p "${MONGO_ROOT_PASSWORD:-}" --authenticationDatabase admin --eval '
+      # Sync the least-privilege app user (idempotent). The app
+      # password travels via environment exactly as configured —
+      # spaces and reserved characters are part of the credential.
+      if ! sync_err="$(mongosh --quiet --host "$MONGO_HOST" --port "$MONGO_PORT" -u root -p "${MONGO_ROOT_PASSWORD:-}" --authenticationDatabase admin --eval '
         const d = db.getSiblingDB("agentflow");
         try { d.createUser({user:"agentflow",pwd:process.env.MONGO_APP_PASSWORD,roles:[{role:"readWrite",db:"agentflow"}]}); }
-        catch(e){ if(e.code===51003||/already exists/.test(String(e))) d.updateUser("agentflow",{pwd:process.env.MONGO_APP_PASSWORD,roles:[{role:"readWrite",db:"agentflow"}]}); else throw e; }' >/dev/null 2>&1 \
-        || { echo "mongo-rs-init: app user sync failed" >&2; exit 1; }
+        catch(e){ if(e.code===51003||/already exists/.test(String(e))) d.updateUser("agentflow",{pwd:process.env.MONGO_APP_PASSWORD,roles:[{role:"readWrite",db:"agentflow"}]}); else throw e; }' 2>&1 >/dev/null)"; then
+        if is_auth_failure "$sync_err"; then
+          echo "::error title=mongo-rs-init::MongoDB authentication failed while syncing the app user. Run: bash scripts/migrate-mongo-auth.sh (data is preserved; never down -v). Detail: $(sanitize "$sync_err" | tail -n 1)" >&2
+        else
+          echo "::error title=mongo-rs-init::app user sync failed: $(sanitize "$sync_err" | tail -n 3)" >&2
+        fi
+        exit 1
+      fi
       echo "mongo-rs-init: replica set '$REPLICA_SET' PRIMARY at $MEMBER_HOST (attempt $attempt), app user synced"
       exit 0
       ;;
-    *Authentication*|*auth*failed*|*Unauthorized*)
-      echo "::error title=mongo-rs-init::MongoDB authentication failed. If this volume predates auth, run: bash scripts/migrate-mongo-auth.sh (data is preserved; never down -v)" >&2
-      exit 1
-      ;;
     INITIATED*|RECONFIGURED*)
       echo "mongo-rs-init: $output — waiting for PRIMARY"
+      last_detail="$output"
       ;;
     ERROR*)
-      echo "mongo-rs-init: $output — retrying"
+      echo "mongo-rs-init: $(sanitize "$output") — retrying"
+      last_detail="$(sanitize "$output")"
       ;;
     *)
-      echo "mongo-rs-init: waiting for mongod/replica set (attempt $attempt) ${output:+[$output]}"
+      # No token: connection refused / mongod still starting. This is
+      # temporary unavailability, not an auth verdict — keep waiting,
+      # but keep the sanitized reason for the timeout diagnostic.
+      last_detail="$(sanitize "${probe_err:-no response}" | tail -n 1)"
+      echo "mongo-rs-init: waiting for mongod/replica set (attempt $attempt) [connection/not-ready: $last_detail]"
       ;;
   esac
   if [ "$SECONDS" -ge "$deadline" ]; then
-    echo "::error title=mongo-rs-init::replica set '$REPLICA_SET' did not reach PRIMARY within ${TIMEOUT}s (last probe: ${output:-no response})" >&2
+    echo "::error title=mongo-rs-init::replica set '$REPLICA_SET' did not reach PRIMARY within ${TIMEOUT}s (last probe: $last_detail)" >&2
     exit 1
   fi
   sleep "$POLL"

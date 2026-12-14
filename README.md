@@ -339,7 +339,16 @@ reuses the existing data exactly as-is and is safe to re-run.
   in a Compose .env file write a literal $ as $$ so Compose
   interpolation passes one $ through — scripts/migrate-mongo-auth.sh
   applies the same $$ unescape when reading .env directly, so it
-  authenticates with the actual single-$ password.
+  authenticates with the actual single-$ password. Passwords are
+  preserved literally everywhere (API config, scripts, Compose):
+  leading/trailing/internal spaces are part of the credential and
+  are never trimmed; a whitespace-only value is a real password,
+  only an absent/empty variable means none. Supply space-padded
+  passwords via the environment/secret store so the exact value
+  reaches every service (unquoted .env parsing may trim them).
+  If mongo-init reports MongoDB authentication failed it stops
+  immediately (no 180s retry) and points at the migration script;
+  connection/not-ready states still wait with a bounded timeout.
 - Cipher-status check (operator CLI, no HTTP endpoint):
   `docker compose exec api bun apps/api/dist/cipher-status.js`
   (locally: `bun run cipher-status` with env pointing at the DB).
@@ -543,7 +552,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-274 tests pass locally (vitest, 21 files).
+277 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

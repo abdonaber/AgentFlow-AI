@@ -161,8 +161,23 @@ APP_PW='p%40$@:/smoke'
 
 echo "compose-smoke: restart against existing volume (init must be idempotent, data must survive)"
 "${COMPOSE[@]}" down
+# Literal-password proof: app/Redis passwords with leading/trailing/
+# internal spaces plus $ @ : / supplied via the environment (exact
+# values, no .env parsing). Compose must pass them byte-identical to
+# mongo-init (app user sync), Redis (--requirepass) and the API
+# (config must not trim), or readiness/auth below fails. Root stays
+# as-is so mongo-init can still authenticate to sync the app user.
+export MONGO_APP_PASSWORD='  p $ $$ @ : / smoke  '
+export REDIS_PASSWORD='  r $ $$ @ : / smoke  '
+APP_PW="$MONGO_APP_PASSWORD"
 "${COMPOSE[@]}" up -d || fail "docker compose up after restart failed"
-verify_stack "restart"
+verify_stack "restart (spaced passwords)"
+# Exact-value proof: the spaced app password authenticates, its
+# trimmed variant must NOT.
+if "${COMPOSE[@]}" exec -T mongo mongosh --quiet -u agentflow -p 'p $ $$ @ : / smoke' --authenticationDatabase agentflow agentflow --eval 'db.compose_smoke_markers.countDocuments({})' >/dev/null 2>&1; then
+  fail "trimmed Mongo app password unexpectedly authenticated — spaces were not preserved literally"
+fi
+echo "compose-smoke: spaced Mongo/Redis passwords preserved literally (trimmed variant refused) — SUCCESS"
 
 found="$("${COMPOSE[@]}" exec -T mongo mongosh --quiet -u agentflow -p "$APP_PW" --authenticationDatabase agentflow agentflow --eval \
   "db.compose_smoke_markers.countDocuments({ marker: '$MARKER' })" | tail -n 1 | tr -d '[:space:]')"

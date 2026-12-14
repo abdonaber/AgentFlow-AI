@@ -7,6 +7,15 @@ import { z } from 'zod';
 
 const emptyToUndefined = (v: unknown) => (typeof v === 'string' && v.trim() === '' ? undefined : v);
 const optionalString = z.preprocess(emptyToUndefined, z.string().trim().min(1).optional());
+/** Raw service passwords are NEVER trimmed: MongoDB/Redis receive the
+ *  exact value Compose passes, so leading/trailing/internal spaces are
+ *  part of the credential. Only a truly absent/empty variable means
+ *  "no password"; a whitespace-only value is a real password and must
+ *  not be silently converted to absent or to a trimmed variant. */
+const rawPassword = z.preprocess(
+  (v: unknown) => (v === '' ? undefined : v),
+  z.string().min(1).optional(),
+);
 
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -16,8 +25,8 @@ const envSchema = z.object({
   /** Raw passwords injected (percent-encoded) into the URI userinfo by
    *  loadConfig, so reserved characters cannot break the URI. Compose
    *  passes these instead of interpolating secrets into URIs. */
-  MONGO_APP_PASSWORD: optionalString,
-  REDIS_PASSWORD: optionalString,
+  MONGO_APP_PASSWORD: rawPassword,
+  REDIS_PASSWORD: rawPassword,
   JWT_SECRET: optionalString,
   /** Previous JWT secret, retained ONLY as decrypt-only legacy material
    *  for webhook ciphers created when the trigger key was JWT-derived.

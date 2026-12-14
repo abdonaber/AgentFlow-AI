@@ -173,6 +173,39 @@ describe('production secret hardening (PR1)', () => {
     expect(decodeURIComponent(new URL(embedded.mongoUri).password)).toBe('p%40$');
   });
 
+  it('preserves Mongo/Redis passwords literally, including leading/trailing spaces', () => {
+    // Regression (Codex P2): optionalString trimmed raw passwords while
+    // Compose passed the original to MongoDB/Redis, so the API
+    // authenticated with a different credential and could not connect.
+    for (const password of [
+      '  p@ss:w/rd  ', ' leading', 'trailing ', 'inner space $ $$ @ : /',
+      '  $ $$ @ : /  ', '   ',
+    ]) {
+      const config = loadConfig({
+        ...prodBase, TRIGGER_SECRET_ENCRYPTION_KEY: TRIGGER_KEY,
+        MONGODB_URI: 'mongodb://agentflow@mongo:27017/agentflow?authSource=agentflow',
+        MONGO_APP_PASSWORD: password,
+        REDIS_URL: 'redis://redis:6379',
+        REDIS_PASSWORD: password,
+      });
+      expect(decodeURIComponent(new URL(config.mongoUri).password)).toBe(password);
+      expect(decodeURIComponent(new URL(config.redisUrl).password)).toBe(password);
+      // Spaces are encoded, never dropped or left raw in the URI.
+      expect(new URL(config.mongoUri).password).not.toContain(' ');
+    }
+    // Absent/empty means no password; whitespace-only above is a real
+    // one and was NOT converted to absent.
+    const absent = loadConfig({
+      ...prodBase, TRIGGER_SECRET_ENCRYPTION_KEY: TRIGGER_KEY,
+      MONGODB_URI: 'mongodb://agentflow@mongo:27017/agentflow',
+      MONGO_APP_PASSWORD: '',
+      REDIS_URL: 'redis://redis:6379',
+      REDIS_PASSWORD: undefined,
+    });
+    expect(absent.mongoUri).not.toContain(':@');
+    expect(new URL(absent.redisUrl).password).toBe('');
+  });
+
   it('gates trigger key rotation: distribute NEXT decrypt-only, promote only fleet-ready', () => {
     const distribute = loadConfig({
       ...prodBase, TRIGGER_SECRET_ENCRYPTION_KEY: TRIGGER_KEY,
