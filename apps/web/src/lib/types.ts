@@ -329,6 +329,7 @@ export interface WorkflowStepRun {
   durationMs?: number;
 }
 export interface WorkflowPendingApproval {
+  id: string;
   stepId: string;
   kind: string;
   message: string;
@@ -336,6 +337,13 @@ export interface WorkflowPendingApproval {
   args?: Record<string, unknown>;
   requestedAt: string;
   expiresAt: string;
+  status: 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled';
+  decision?: 'approve' | 'reject';
+  decidedBy?: string;
+  decidedAt?: string;
+  /** Pre-PR2 approval, no interrupt binding: shown for visibility but
+   *  never resumable — deciding fails the execution; re-run instead. */
+  legacy?: boolean;
 }
 export interface WorkflowExecution {
   id: string;
@@ -348,6 +356,7 @@ export interface WorkflowExecution {
   output?: unknown;
   error?: string;
   stepRuns: WorkflowStepRun[];
+  pendingApprovals: WorkflowPendingApproval[];
   pendingApproval?: WorkflowPendingApproval;
   rerunOf?: string;
   createdAt: string;

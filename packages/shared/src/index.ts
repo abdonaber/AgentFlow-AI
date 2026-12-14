@@ -507,6 +507,9 @@ export const runWorkflowSchema = z.object({
 }).strict();
 export type RunWorkflowInput = z.infer<typeof runWorkflowSchema>;
 export const workflowApprovalDecisionSchema = z.object({
+  /** Public approval id from pendingApprovals; a decision without it (a
+   *  general resume) is rejected — one decision decides one interrupt. */
+  approvalId: z.string().trim().min(1).max(128),
   decision: z.enum(['approve', 'reject']),
   note: z.string().trim().max(1000).optional(),
 }).strict();
@@ -549,6 +552,8 @@ export interface WorkflowStepRun {
   durationMs?: number;
 }
 export interface WorkflowPendingApproval {
+  /** Public, opaque approval id (never the internal LangGraph interrupt id). */
+  id: string;
   stepId: string;
   kind: 'human_approval' | 'tool_approval' | 'agent_tool_approval';
   message: string;
@@ -556,6 +561,14 @@ export interface WorkflowPendingApproval {
   args?: Record<string, unknown>;
   requestedAt: string;
   expiresAt: string;
+  status: 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled';
+  decision?: 'approve' | 'reject';
+  decidedBy?: string;
+  decidedAt?: string;
+  /** Pre-PR2 approval with no interrupt binding: surfaced so it is not
+   *  invisible/stuck, but it can never resume the graph — a decision
+   *  attempt fails the execution closed and the workflow must re-run. */
+  legacy?: boolean;
 }
 export interface WorkflowExecution {
   id: string;
@@ -568,6 +581,9 @@ export interface WorkflowExecution {
   output?: unknown;
   error?: string;
   stepRuns: WorkflowStepRun[];
+  /** Every approval of this execution, each decided independently. */
+  pendingApprovals: WorkflowPendingApproval[];
+  /** First still-pending approval (convenience/back-compat). */
   pendingApproval?: WorkflowPendingApproval;
   rerunOf?: string;
   createdAt: string;

@@ -701,10 +701,10 @@ export function cancelWorkflowExecution(id: string): Promise<WorkflowExecution> 
   });
 }
 export function decideWorkflowApproval(
-  id: string, decision: 'approve' | 'reject',
+  id: string, approvalId: string, decision: 'approve' | 'reject',
 ): Promise<WorkflowExecution> {
   return request<WorkflowExecution>(`/workflow-executions/${encodeURIComponent(id)}/approval`, {
-    method: 'POST', body: { decision },
+    method: 'POST', body: { approvalId, decision },
   });
 }
 export function rerunWorkflowExecution(

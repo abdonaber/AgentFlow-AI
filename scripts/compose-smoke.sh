@@ -185,6 +185,106 @@ found="$("${COMPOSE[@]}" exec -T mongo mongosh --quiet -u agentflow -p "$APP_PW"
   || fail "persistence marker missing after restart (count=$found) — restart was destructive"
 echo "compose-smoke [restart]: pre-restart data survived — SUCCESS"
 
+
+# --- Process-restart approval recovery (real SIGKILL, real MongoDB) ---
+# Two independent human approvals pause a workflow; the API container is
+# killed abruptly (not graceful shutdown) and restarted as a new
+# process. Pending approvals + LangGraph checkpoints must survive in
+# MongoDB, startup sweepers must not touch valid approvals, each
+# decision resumes only its own interrupt, an approval expiring during
+# downtime fails closed, and an execution claimed-then-crashed (lease
+# expired, decision recorded) is failed closed by orphan recovery with
+# the decision preserved — never resumed twice.
+echo "compose-smoke: approval restart recovery (SIGKILL api, real MongoDB)"
+RESTART_STATE="$WORK/approval-restart-state.json"
+approval_phase() {
+  local out="$WORK/approval-phase-$1.log"
+  if python3 scripts/approval-restart-smoke.py "$BASE" "$RESTART_STATE" "$1" >"$out" 2>&1; then
+    cat "$out"
+  else
+    cat "$out"
+    # Surface the helper's last diagnostic lines in the annotation
+    # (sanitized: no bearer tokens/passwords), not just the phase name.
+    local detail
+    detail="$(tail -n 3 "$out" | sed -E 's/(Bearer|password|token)[^ ,}]*/\1=[redacted]/gi' | tr '\n' ' ' | cut -c1-400)"
+    fail "approval restart phase $1 failed: $detail"
+  fi
+}
+kill_and_restart_api() {
+  local label="$1" cid_before pid_before cid_after pid_after
+  cid_before="$("${COMPOSE[@]}" ps -q api)"
+  pid_before="$(docker inspect -f '{{.State.Pid}}' "$cid_before")"
+  [ -n "$pid_before" ] && [ "$pid_before" != "0" ] \
+    || fail "[$label] could not read api pid before kill"
+  "${COMPOSE[@]}" kill api >/dev/null || fail "[$label] docker compose kill api failed"
+  sleep 2
+  if curl -fsS "$BASE/health" >/dev/null 2>&1; then
+    fail "[$label] api still answering after SIGKILL"
+  fi
+  "${COMPOSE[@]}" up -d api >/dev/null || fail "[$label] api restart failed"
+  verify_stack "$label"
+  cid_after="$("${COMPOSE[@]}" ps -q api)"
+  pid_after="$(docker inspect -f '{{.State.Pid}}' "$cid_after")"
+  [ -n "$pid_after" ] && [ "$pid_after" != "0" ] && [ "$pid_after" != "$pid_before" ] \
+    || fail "[$label] api pid did not change across kill/restart ($pid_before -> $pid_after)"
+  echo "compose-smoke [$label]: api SIGKILLed (pid $pid_before) and restarted as new process (pid $pid_after) — SUCCESS"
+}
+approval_phase setup
+EXEC_ID="$(python3 -c "import json;print(json.load(open('$RESTART_STATE'))['executionId'])")"
+# Approvals + checkpoints are really in MongoDB, not process memory.
+mongo_counts="$("${COMPOSE[@]}" exec -T -e APP_PW="$APP_PW" mongo mongosh --quiet \
+  -u agentflow -p "$APP_PW" --authenticationDatabase agentflow agentflow --eval "
+    const e = db.workflowexecutions.findOne({_id: ObjectId('$EXEC_ID')});
+    print(e.status + ':' + e.approvals.filter(a => a.status === 'pending').length
+      + ':' + db.workflowcheckpoints.countDocuments({threadId: '$EXEC_ID'}));" \
+  | tail -n 1 | tr -d '[:space:]')"
+case "$mongo_counts" in
+  waiting_approval:2:[1-9]*) ;;
+  *) fail "approvals/checkpoints not persisted in MongoDB (got $mongo_counts)" ;;
+esac
+echo "compose-smoke: 2 pending approvals + checkpoints persisted in MongoDB ($mongo_counts) — SUCCESS"
+kill_and_restart_api "approval restart 1"
+approval_phase verify-pending
+approval_phase decide-first
+kill_and_restart_api "approval restart 2"
+approval_phase verify-after-first
+approval_phase decide-second
+# Expiry during downtime: kill api, move one approval past its TTL in
+# MongoDB, restart — startup sweeper must fail it closed.
+approval_phase setup-expiry
+EXPIRY_ID="$(python3 -c "import json;print(json.load(open('$RESTART_STATE'))['expiryExecutionId'])")"
+"${COMPOSE[@]}" kill api >/dev/null || fail "kill api before expiry phase failed"
+sleep 2
+"${COMPOSE[@]}" exec -T -e APP_PW="$APP_PW" mongo mongosh --quiet \
+  -u agentflow -p "$APP_PW" --authenticationDatabase agentflow agentflow --eval "
+    db.workflowexecutions.updateOne({_id: ObjectId('$EXPIRY_ID')},
+      {\$set: {'approvals.0.expiresAt': new Date(Date.now() - 1000).toISOString()}});" \
+  >/dev/null || fail "could not expire approval in MongoDB"
+"${COMPOSE[@]}" up -d api >/dev/null || fail "api restart after expiry failed"
+verify_stack "approval expiry restart"
+approval_phase verify-expired
+# Crash after claim, before resume: kill api, record the claim exactly
+# as claimApproval does (approved + running + expired drive lease),
+# restart — orphan recovery must fail closed, preserving the decision.
+approval_phase setup-orphan
+ORPHAN_ID="$(python3 -c "import json;print(json.load(open('$RESTART_STATE'))['orphanExecutionId'])")"
+USER_ID="$(python3 -c "import json;print(json.load(open('$RESTART_STATE'))['userId'])")"
+"${COMPOSE[@]}" kill api >/dev/null || fail "kill api before orphan phase failed"
+sleep 2
+"${COMPOSE[@]}" exec -T -e APP_PW="$APP_PW" mongo mongosh --quiet \
+  -u agentflow -p "$APP_PW" --authenticationDatabase agentflow agentflow --eval "
+    db.workflowexecutions.updateOne({_id: ObjectId('$ORPHAN_ID')}, {
+      \$set: {status: 'running', 'approvals.0.status': 'approved',
+        'approvals.0.decision': 'approve', 'approvals.0.decidedBy': '$USER_ID',
+        'approvals.0.decidedAt': new Date().toISOString(),
+        runLeaseUntil: new Date(Date.now() - 1000)},
+      \$unset: {pendingApproval: '', runOwnerId: ''}});" \
+  >/dev/null || fail "could not simulate claimed-then-crashed execution"
+"${COMPOSE[@]}" up -d api >/dev/null || fail "api restart after orphan phase failed"
+verify_stack "approval orphan restart"
+approval_phase verify-orphan
+echo "compose-smoke: approval process-restart recovery — SUCCESS"
+
 # Unauthenticated access from the host ports must be refused.
 if "${COMPOSE[@]}" exec -T mongo mongosh --quiet agentflow --eval 'db.compose_smoke_markers.countDocuments({})' >/dev/null 2>&1; then
   fail "unauthenticated MongoDB read unexpectedly succeeded"

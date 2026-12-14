@@ -46,10 +46,18 @@ function execution(status: WorkflowExecution['status']): WorkflowExecution {
       },
       { stepId: 'end', type: 'end', name: 'End', status: status === 'completed' ? 'completed' : 'pending' },
     ],
+    pendingApprovals: status === 'waiting_approval'
+      ? [{
+        id: 'approval-1', stepId: 'gate', kind: 'human_approval', message: 'Proceed?',
+        requestedAt: '2026-01-01T00:00:00.000Z', expiresAt: '2026-01-02T00:00:00.000Z',
+        status: 'pending' as const,
+      }]
+      : [],
     pendingApproval: status === 'waiting_approval'
       ? {
-        stepId: 'gate', kind: 'human_approval', message: 'Proceed?',
+        id: 'approval-1', stepId: 'gate', kind: 'human_approval', message: 'Proceed?',
         requestedAt: '2026-01-01T00:00:00.000Z', expiresAt: '2026-01-02T00:00:00.000Z',
+        status: 'pending' as const,
       }
       : undefined,
     output: status === 'completed' ? { text: 'done' } : undefined,
@@ -153,5 +161,58 @@ describe('Workflows page', () => {
 
     await waitFor(() => expect(screen.getByText('Final output')).toBeTruthy());
     expect(calls.some((c) => c.url.endsWith('/approval'))).toBe(true);
+  });
+
+  it('shows a legacy approval as non-resumable with a fail-and-re-run action', async () => {
+    seedSession();
+    const legacyExecution: WorkflowExecution = {
+      ...execution('waiting_approval'),
+      pendingApprovals: [{
+        id: 'legacy', stepId: 'gate', kind: 'human_approval', message: 'Proceed?',
+        requestedAt: '2026-01-01T00:00:00.000Z', expiresAt: '2026-01-02T00:00:00.000Z',
+        status: 'pending', legacy: true,
+      }],
+    };
+    legacyExecution.pendingApproval = legacyExecution.pendingApprovals[0];
+    let failed = false;
+    mockFetch(baseHandler((call) => {
+      if (call.method === 'POST' && call.url === '/api/v1/workflows/wf-1/run') {
+        return jsonResponse({ data: legacyExecution }, 202);
+      }
+      if (call.url === '/api/v1/workflow-executions/exec-1/events') {
+        return sseResponse([legacyExecution]);
+      }
+      if (call.method === 'POST' && call.url === '/api/v1/workflow-executions/exec-1/approval') {
+        failed = true;
+        return jsonResponse(
+          { error: { message: 'Legacy approval cannot be resumed safely; re-run the workflow.' } },
+          409,
+        );
+      }
+      if (call.method === 'GET' && call.url === '/api/v1/workflow-executions/exec-1') {
+        return jsonResponse({
+          data: {
+            ...execution('failed'), pendingApprovals: [], pendingApproval: undefined,
+            error: 'This approval predates independent approval tracking. Re-run the workflow.',
+          },
+        });
+      }
+      return null;
+    }));
+    render(<AuthProvider><WorkflowsPage /></AuthProvider>);
+
+    expect(await screen.findByText('Approval flow')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Run input'), { target: { value: 'go' } });
+    fireEvent.click(screen.getByRole('button', { name: /Run workflow/ }));
+
+    expect(await screen.findByText('Approval required')).toBeTruthy();
+    expect(screen.getByText(/cannot be resumed safely/)).toBeTruthy();
+    // No unsafe/misleading resume actions for a legacy approval.
+    expect(screen.queryByRole('button', { name: /^Approve$/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Reject$/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /Fail execution \(re-run required\)/ }));
+    await waitFor(() => expect(failed).toBe(true));
+    // Refreshed terminal state offers Re-run.
+    expect(await screen.findByRole('button', { name: /Re-run/ })).toBeTruthy();
   });
 });

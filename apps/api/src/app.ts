@@ -289,6 +289,23 @@ export function createApp(deps: AppDeps): Express {
       workflows: workflowService, createLimiter, runLimiter,
       sseHeartbeatMs: deps.sseHeartbeatMs,
     };
+    // Approval expiry + orphan recovery sweepers (fail-closed): cover
+    // approvals expired during downtime and executions whose driver
+    // died after claiming a decision. Atomic transitions and drive
+    // leases make multi-process safe; valid pending approvals and
+    // live-leased executions are never touched.
+    const sweepApprovals = () => {
+      void workflowService.sweepExpiredApprovals().catch((err) =>
+        logger.warn({ err }, 'approval expiry sweep failed'));
+      void workflowService.recoverOrphanedExecutions().catch((err) =>
+        logger.warn({ err }, 'orphan recovery sweep failed'));
+    };
+    sweepApprovals();
+    if (config.nodeEnv !== 'test') {
+      const sweep = setInterval(sweepApprovals, 30_000);
+      sweep.unref();
+    }
+    app.locals.workflowService = workflowService;
     app.use('/api/v1/workflows', workflowsRouter(workflowRouteDeps));
     app.use('/api/v1/workflow-executions', workflowExecutionsRouter(workflowRouteDeps));
     if (deps.workflowTriggers && deps.triggerJobs && deps.triggerEvents) {

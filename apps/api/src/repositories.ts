@@ -825,6 +825,17 @@ export interface WorkflowRepository {
   releaseRunReservation(organizationId: string, id: string, token: string): Promise<boolean>;
 }
 
+/** Internal approval record: public fields plus the LangGraph interrupt
+ *  identity and the checkpoint it was raised on. interruptId/checkpointId
+ *  are never exposed to clients. */
+export type WorkflowApprovalRecord = WorkflowPendingApproval & {
+  interruptId: string;
+  checkpointId?: string;
+};
+/** Resume binding for ONE agent-step interrupt (never API-exposed). */
+export interface WorkflowAgentApprovalBinding {
+  stepId: string; conversationId: string; approvalId: string;
+}
 export interface WorkflowExecutionRecord {
   id: string; organizationId: string; workflowId: string; ownerId: string;
   workflowName: string; definition: WorkflowDefinition;
@@ -832,15 +843,22 @@ export interface WorkflowExecutionRecord {
   input: string; output?: unknown; error?: string;
   stepRuns: WorkflowStepRun[];
   pendingApproval?: WorkflowPendingApproval;
+  approvals?: WorkflowApprovalRecord[];
+  /** Legacy single binding (read-only compat, see models.ts). */
   agentApproval?: { conversationId: string; approvalId: string };
+  agentApprovals?: WorkflowAgentApprovalBinding[];
   cancelRequested: boolean;
+  /** Drive lease owner/expiry (internal, never API-exposed). */
+  runOwnerId?: string;
+  runLeaseUntil?: Date;
   idempotencyKey?: string;
   rerunOf?: string;
   startedAt?: Date; finishedAt?: Date;
   createdAt: Date; updatedAt: Date;
 }
 export type WorkflowExecutionPatch = Partial<Pick<WorkflowExecutionRecord,
-  'status' | 'output' | 'error' | 'stepRuns' | 'pendingApproval' | 'agentApproval'
+  'status' | 'output' | 'error' | 'stepRuns' | 'pendingApproval' | 'approvals' | 'agentApproval'
+  | 'agentApprovals' | 'runOwnerId' | 'runLeaseUntil'
   | 'cancelRequested' | 'startedAt' | 'finishedAt'>>;
 export interface WorkflowExecutionRepository {
   create(input: Omit<WorkflowExecutionRecord, 'id' | 'createdAt' | 'updatedAt'>): Promise<WorkflowExecutionRecord>;
@@ -849,8 +867,41 @@ export interface WorkflowExecutionRepository {
   /** Owner filter applies before pagination/count when ownerId is given. */
   listForWorkflow(organizationId: string, workflowId: string, page: number, limit: number, ownerId?: string): Promise<{ items: WorkflowExecutionRecord[]; total: number }>;
   update(organizationId: string, id: string, patch: WorkflowExecutionPatch): Promise<WorkflowExecutionRecord | null>;
-  /** Atomically claim a waiting_approval execution for a decision. */
-  claimWaitingApproval(organizationId: string, id: string): Promise<WorkflowExecutionRecord | null>;
+  /** Atomically claim ONE pending approval for a decision (single-use):
+   *  conditional on execution waiting, that approval still pending and
+   *  unexpired; records decision/decidedBy/decidedAt in the same update
+   *  and flips the execution to running so no second resume can race. */
+  claimApproval(
+    organizationId: string, id: string, approvalId: string,
+    decision: 'approve' | 'reject', decidedBy: string, now: Date,
+    leaseUntil?: Date,
+  ): Promise<WorkflowExecutionRecord | null>;
+  /** Atomically take/renew the drive lease for a queued/running
+   *  execution. Fails when another live process holds an unexpired
+   *  lease, so two processes never drive (resume) the same execution. */
+  acquireRunLease(
+    organizationId: string, id: string, ownerId: string, now: Date, leaseUntil: Date,
+  ): Promise<WorkflowExecutionRecord | null>;
+  /** Queued/running executions whose drive lease expired (owner died),
+   *  plus legacy lease-less ones untouched since legacyBefore. */
+  listOrphanedExecutions(
+    now: Date, legacyBefore: Date, limit: number,
+  ): Promise<WorkflowExecutionRecord[]>;
+  /** Atomically fail an orphaned execution (same orphan criteria):
+   *  pending approvals cancelled, decided approvals preserved as the
+   *  decision record, resume bindings and lease dropped. Exactly one
+   *  concurrent recovery wins; a live lease makes it a no-op. */
+  failOrphanedExecution(
+    organizationId: string, id: string, now: Date, legacyBefore: Date,
+  ): Promise<WorkflowExecutionRecord | null>;
+  /** Atomically fail an execution whose named approval has expired,
+   *  cancelling every other still-pending approval in the SAME
+   *  transition so no sibling stays decidable on a failed execution. */
+  expireApproval(
+    organizationId: string, id: string, approvalId: string, now: Date,
+  ): Promise<WorkflowExecutionRecord | null>;
+  /** Waiting executions (expiry sweeper), oldest first, bounded. */
+  listWaitingApprovals(limit: number): Promise<WorkflowExecutionRecord[]>;
   /** Flag every non-terminal execution cancelRequested (no page limit, so
    *  runs owned by another API process stop at their next step check)
    *  and return the ids of ALL executions of the workflow. */
@@ -870,8 +921,10 @@ const toExecution = (e: WorkflowExecutionDoc): WorkflowExecutionRecord => ({
   workflowId: String(e.workflowId), ownerId: String(e.ownerId),
   workflowName: e.workflowName, definition: e.definition, status: e.status,
   input: e.input ?? '', output: e.output, error: e.error,
-  stepRuns: e.stepRuns ?? [], pendingApproval: e.pendingApproval,
-  agentApproval: e.agentApproval, cancelRequested: e.cancelRequested ?? false,
+  stepRuns: e.stepRuns ?? [], pendingApproval: e.pendingApproval, approvals: e.approvals ?? [],
+  agentApproval: e.agentApproval, agentApprovals: e.agentApprovals ?? [],
+  cancelRequested: e.cancelRequested ?? false,
+  runOwnerId: e.runOwnerId, runLeaseUntil: e.runLeaseUntil,
   idempotencyKey: e.idempotencyKey,
   rerunOf: e.rerunOf ? String(e.rerunOf) : undefined,
   startedAt: e.startedAt, finishedAt: e.finishedAt,
@@ -1006,14 +1059,186 @@ export class MongooseWorkflowExecutionRepository implements WorkflowExecutionRep
     ).lean();
     return e ? toExecution(e as WorkflowExecutionDoc) : null;
   }
-  async claimWaitingApproval(organizationId: string, id: string) {
+  async claimApproval(
+    organizationId: string, id: string, approvalId: string,
+    decision: 'approve' | 'reject', decidedBy: string, now: Date,
+    leaseUntil?: Date,
+  ) {
     if (!isValidId(organizationId) || !isValidId(id)) return null;
     const e = await WorkflowExecutionModel.findOneAndUpdate(
-      { _id: oid(id), organizationId: oid(organizationId), status: 'waiting_approval' },
-      { $set: { status: 'running' }, $unset: { pendingApproval: '' } },
+      {
+        _id: oid(id), organizationId: oid(organizationId), status: 'waiting_approval',
+        approvals: {
+          $elemMatch: {
+            id: approvalId, status: 'pending',
+            expiresAt: { $gt: now.toISOString() },
+          },
+        },
+      },
+      {
+        $set: {
+          status: 'running',
+          // Lease from the claim itself: a crash between claim and
+          // resume is recoverable once this expires, never stuck.
+          ...(leaseUntil ? { runLeaseUntil: leaseUntil } : {}),
+          'approvals.$.status': decision === 'approve' ? 'approved' : 'rejected',
+          'approvals.$.decision': decision,
+          'approvals.$.decidedBy': decidedBy,
+          'approvals.$.decidedAt': now.toISOString(),
+        },
+        $unset: { pendingApproval: '', runOwnerId: '' },
+      },
       { new: true },
     ).lean();
     return e ? toExecution(e as WorkflowExecutionDoc) : null;
+  }
+  async acquireRunLease(
+    organizationId: string, id: string, ownerId: string, now: Date, leaseUntil: Date,
+  ) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const e = await WorkflowExecutionModel.findOneAndUpdate(
+      {
+        _id: oid(id), organizationId: oid(organizationId),
+        status: { $in: ['queued', 'running'] },
+        $or: [
+          { runOwnerId: ownerId },
+          { runOwnerId: { $exists: false } },
+          { runLeaseUntil: { $lte: now } },
+          { runLeaseUntil: { $exists: false } },
+        ],
+      },
+      { $set: { runOwnerId: ownerId, runLeaseUntil: leaseUntil } },
+      { new: true },
+    ).lean();
+    return e ? toExecution(e as WorkflowExecutionDoc) : null;
+  }
+  async listOrphanedExecutions(now: Date, legacyBefore: Date, limit: number) {
+    const rows = await WorkflowExecutionModel.find({
+      status: { $in: ['queued', 'running'] },
+      $or: [
+        { runLeaseUntil: { $lte: now } },
+        { runLeaseUntil: { $exists: false }, updatedAt: { $lte: legacyBefore } },
+      ],
+    }).sort({ createdAt: 1 }).limit(limit).lean();
+    return rows.map((r) => toExecution(r as WorkflowExecutionDoc));
+  }
+  async failOrphanedExecution(
+    organizationId: string, id: string, now: Date, legacyBefore: Date,
+  ) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const e = await WorkflowExecutionModel.findOneAndUpdate(
+      {
+        _id: oid(id), organizationId: oid(organizationId),
+        status: { $in: ['queued', 'running'] },
+        $or: [
+          { runLeaseUntil: { $lte: now } },
+          { runLeaseUntil: { $exists: false }, updatedAt: { $lte: legacyBefore } },
+        ],
+      },
+      [
+        {
+          $set: {
+            status: 'failed', finishedAt: now,
+            error: 'Execution was interrupted by a server restart before it '
+              + 'could finish; any recorded approval decision was preserved '
+              + 'but the run was not resumed again, to avoid duplicate '
+              + 'execution. Re-run the workflow.',
+            approvals: {
+              $map: {
+                input: { $ifNull: ['$approvals', []] },
+                as: 'a',
+                in: {
+                  $cond: [
+                    { $eq: ['$$a.status', 'pending'] },
+                    { $mergeObjects: ['$$a', { status: 'cancelled' }] },
+                    '$$a',
+                  ],
+                },
+              },
+            },
+            stepRuns: {
+              $map: {
+                input: { $ifNull: ['$stepRuns', []] },
+                as: 'r',
+                in: {
+                  $cond: [
+                    { $in: ['$$r.status', ['pending', 'running', 'waiting_approval']] },
+                    { $mergeObjects: ['$$r', { status: 'failed' }] },
+                    '$$r',
+                  ],
+                },
+              },
+            },
+          },
+        },
+        { $unset: ['pendingApproval', 'agentApproval', 'agentApprovals', 'runOwnerId', 'runLeaseUntil'] },
+      ] as never,
+      // Mongoose 9 refuses array (pipeline) updates without this flag;
+      // without it expire/orphan transitions throw before reaching
+      // MongoDB and the sweeper silently leaves executions waiting.
+      { new: true, updatePipeline: true },
+    ).lean();
+    return e ? toExecution(e as WorkflowExecutionDoc) : null;
+  }
+  async expireApproval(organizationId: string, id: string, approvalId: string, now: Date) {
+    if (!isValidId(organizationId) || !isValidId(id)) return null;
+    const e = await WorkflowExecutionModel.findOneAndUpdate(
+      {
+        _id: oid(id), organizationId: oid(organizationId), status: 'waiting_approval',
+        approvals: {
+          $elemMatch: {
+            id: approvalId, status: 'pending',
+            expiresAt: { $lte: now.toISOString() },
+          },
+        },
+      },
+      // Aggregation pipeline: one atomic transition marks the named
+      // approval expired, cancels every other pending approval, fails
+      // the execution and drops all resume bindings together.
+      [
+        {
+          $set: {
+            status: 'failed', finishedAt: now,
+            error: 'Approval request expired before a decision was made.',
+            approvals: {
+              $map: {
+                input: { $ifNull: ['$approvals', []] },
+                as: 'a',
+                in: {
+                  $cond: [
+                    {
+                      $and: [
+                        { $eq: ['$$a.id', approvalId] },
+                        { $eq: ['$$a.status', 'pending'] },
+                      ],
+                    },
+                    { $mergeObjects: ['$$a', { status: 'expired' }] },
+                    {
+                      $cond: [
+                        { $eq: ['$$a.status', 'pending'] },
+                        { $mergeObjects: ['$$a', { status: 'cancelled' }] },
+                        '$$a',
+                      ],
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        },
+        { $unset: ['pendingApproval', 'agentApproval', 'agentApprovals', 'runOwnerId', 'runLeaseUntil'] },
+      ] as never,
+      // Mongoose 9 refuses array (pipeline) updates without this flag;
+      // without it expire/orphan transitions throw before reaching
+      // MongoDB and the sweeper silently leaves executions waiting.
+      { new: true, updatePipeline: true },
+    ).lean();
+    return e ? toExecution(e as WorkflowExecutionDoc) : null;
+  }
+  async listWaitingApprovals(limit: number) {
+    const rows = await WorkflowExecutionModel.find({ status: 'waiting_approval' })
+      .sort({ createdAt: 1 }).limit(limit).lean();
+    return rows.map((r) => toExecution(r as WorkflowExecutionDoc));
   }
   async requestCancellationForWorkflow(organizationId: string, workflowId: string) {
     if (!isValidId(organizationId) || !isValidId(workflowId)) return [];

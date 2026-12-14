@@ -295,9 +295,23 @@ export interface WorkflowExecutionDoc {
   input: string; output?: unknown; error?: string;
   stepRuns: WorkflowStepRun[];
   pendingApproval?: WorkflowPendingApproval;
-  /** Internal resume data for agent tool approvals (never API-exposed). */
+  /** Internal approval records incl. LangGraph interrupt/checkpoint ids (never API-exposed raw). */
+  approvals?: Array<WorkflowPendingApproval & { interruptId: string; checkpointId?: string }>;
+  /** Legacy single agent-approval resume data (pre-PR2 fix; read only
+   *  when unambiguous, never written). Never API-exposed. */
   agentApproval?: { conversationId: string; approvalId: string };
+  /** Per-step agent tool-approval bindings: each interrupt raised by an
+   *  agent step binds to that step's own conversation/approval, so a
+   *  parallel sibling can neither consume nor overwrite it. */
+  agentApprovals?: Array<{ stepId: string; conversationId: string; approvalId: string }>;
   cancelRequested: boolean;
+  /** Drive lease (never API-exposed): the process currently driving a
+   *  queued/running execution renews it; an expired lease means that
+   *  process died (e.g. after claiming an approval, before/during the
+   *  LangGraph resume) and recovery fails the execution closed instead
+   *  of leaving it running forever or resuming it twice. */
+  runOwnerId?: string;
+  runLeaseUntil?: Date;
   idempotencyKey?: string;
   rerunOf?: Types.ObjectId;
   startedAt?: Date; finishedAt?: Date;
@@ -328,7 +342,10 @@ const workflowSchema = new Schema<WorkflowDoc>({
   definition: { type: Schema.Types.Mixed, required: true },
   runReservationToken: { type: String },
   runReservationLeaseUntil: { type: Date },
-}, { timestamps: true });
+  // minimize:false — Mongoose otherwise strips empty objects from the
+  // Mixed definition (e.g. a start/end step's config: {}), and the
+  // stored definition then crashes run validation on read-back.
+}, { timestamps: true, minimize: false });
 workflowSchema.index({ organizationId: 1, createdAt: -1 });
 
 const workflowExecutionSchema = new Schema<WorkflowExecutionDoc>({
@@ -347,13 +364,19 @@ const workflowExecutionSchema = new Schema<WorkflowExecutionDoc>({
   error: { type: String, maxlength: 1000 },
   stepRuns: { type: Schema.Types.Mixed, default: [] },
   pendingApproval: { type: Schema.Types.Mixed },
+  approvals: { type: Schema.Types.Mixed, default: [] },
   agentApproval: { type: Schema.Types.Mixed },
+  agentApprovals: { type: Schema.Types.Mixed, default: [] },
   cancelRequested: { type: Boolean, default: false },
+  runOwnerId: { type: String },
+  runLeaseUntil: { type: Date },
   idempotencyKey: { type: String, maxlength: 128 },
   rerunOf: { type: Schema.Types.ObjectId, ref: 'WorkflowExecution' },
   startedAt: { type: Date },
   finishedAt: { type: Date },
-}, { timestamps: true });
+  // See workflowSchema: keep empty config objects in the definition
+  // snapshot (and empty approval args) exactly as written.
+}, { timestamps: true, minimize: false });
 workflowExecutionSchema.index({ organizationId: 1, workflowId: 1, createdAt: -1 });
 workflowExecutionSchema.index({ organizationId: 1, ownerId: 1, createdAt: -1 });
 // Idempotent run creation: one execution per (org, workflow, key).

@@ -668,13 +668,108 @@ export class InMemoryWorkflowExecutions implements WorkflowExecutionRepository {
     e.updatedAt = now();
     return e;
   }
-  async claimWaitingApproval(organizationId: string, id: string) {
-    const e = await this.findById(organizationId, id);
-    if (!e || e.status !== 'waiting_approval') return null;
+  async claimApproval(
+    organizationId: string, id: string, approvalId: string,
+    decision: 'approve' | 'reject', decidedBy: string, at: Date,
+    leaseUntil?: Date,
+  ) {
+    // Synchronous check-and-set mirrors the atomic conditional update:
+    // exactly one concurrent decision for an approval wins.
+    const e = this.rows.get(id);
+    if (!e || e.organizationId !== organizationId || e.status !== 'waiting_approval') return null;
+    const approval = e.approvals?.find((a) => a.id === approvalId);
+    if (!approval || approval.status !== 'pending'
+      || new Date(approval.expiresAt).getTime() <= at.getTime()) return null;
+    approval.status = decision === 'approve' ? 'approved' : 'rejected';
+    approval.decision = decision;
+    approval.decidedBy = decidedBy;
+    approval.decidedAt = at.toISOString();
     e.status = 'running';
+    if (leaseUntil) e.runLeaseUntil = leaseUntil;
+    delete e.runOwnerId;
     delete e.pendingApproval;
     e.updatedAt = now();
     return e;
+  }
+  async acquireRunLease(
+    organizationId: string, id: string, ownerId: string, at: Date, leaseUntil: Date,
+  ) {
+    const e = this.rows.get(id);
+    if (!e || e.organizationId !== organizationId
+      || !['queued', 'running'].includes(e.status)) return null;
+    const held = e.runOwnerId && e.runOwnerId !== ownerId
+      && e.runLeaseUntil && e.runLeaseUntil.getTime() > at.getTime();
+    if (held) return null;
+    e.runOwnerId = ownerId;
+    e.runLeaseUntil = leaseUntil;
+    e.updatedAt = now();
+    return e;
+  }
+  private orphaned(e: WorkflowExecutionRecord, at: Date, legacyBefore: Date) {
+    if (!['queued', 'running'].includes(e.status)) return false;
+    if (e.runLeaseUntil) return e.runLeaseUntil.getTime() <= at.getTime();
+    return e.updatedAt.getTime() <= legacyBefore.getTime();
+  }
+  async listOrphanedExecutions(at: Date, legacyBefore: Date, limit: number) {
+    return [...this.rows.values()]
+      .filter((e) => this.orphaned(e, at, legacyBefore))
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+      .slice(0, limit);
+  }
+  async failOrphanedExecution(
+    organizationId: string, id: string, at: Date, legacyBefore: Date,
+  ) {
+    const e = this.rows.get(id);
+    if (!e || e.organizationId !== organizationId
+      || !this.orphaned(e, at, legacyBefore)) return null;
+    for (const a of e.approvals ?? []) {
+      if (a.status === 'pending') a.status = 'cancelled';
+    }
+    e.stepRuns = e.stepRuns.map((r) =>
+      ['pending', 'running', 'waiting_approval'].includes(r.status)
+        ? { ...r, status: 'failed' as const } : r);
+    e.status = 'failed';
+    e.error = 'Execution was interrupted by a server restart before it '
+      + 'could finish; any recorded approval decision was preserved '
+      + 'but the run was not resumed again, to avoid duplicate '
+      + 'execution. Re-run the workflow.';
+    e.finishedAt = at;
+    delete e.pendingApproval;
+    delete e.agentApproval;
+    delete e.agentApprovals;
+    delete e.runOwnerId;
+    delete e.runLeaseUntil;
+    e.updatedAt = now();
+    return e;
+  }
+  async expireApproval(organizationId: string, id: string, approvalId: string, at: Date) {
+    const e = this.rows.get(id);
+    if (!e || e.organizationId !== organizationId || e.status !== 'waiting_approval') return null;
+    const approval = e.approvals?.find((a) => a.id === approvalId);
+    if (!approval || approval.status !== 'pending'
+      || new Date(approval.expiresAt).getTime() > at.getTime()) return null;
+    // Same atomic transition as Mongo: named approval expires, every
+    // other pending approval is cancelled, resume bindings dropped.
+    for (const a of e.approvals ?? []) {
+      if (a.id === approvalId && a.status === 'pending') a.status = 'expired';
+      else if (a.status === 'pending') a.status = 'cancelled';
+    }
+    e.status = 'failed';
+    e.error = 'Approval request expired before a decision was made.';
+    e.finishedAt = at;
+    delete e.pendingApproval;
+    delete e.agentApproval;
+    delete e.agentApprovals;
+    delete e.runOwnerId;
+    delete e.runLeaseUntil;
+    e.updatedAt = now();
+    return e;
+  }
+  async listWaitingApprovals(limit: number) {
+    return [...this.rows.values()]
+      .filter((e) => e.status === 'waiting_approval')
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+      .slice(0, limit);
   }
   async requestCancellationForWorkflow(organizationId: string, workflowId: string) {
     const scoped = [...this.rows.values()]

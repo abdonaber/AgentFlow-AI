@@ -461,7 +461,7 @@ describe('job reliability', () => {
     expect([...deps.workflowExecutions.rows.values()]).toHaveLength(1);
     // Approve: checkpoint resume completes the automatically-started run.
     await request(app).post(`/api/v1/workflow-executions/${waiting.id}/approval`)
-      .set(user.headers).send({ decision: 'approve' }).expect(202);
+      .set(user.headers).send({ approvalId: waiting.pendingApproval.id, decision: 'approve' }).expect(202);
     const done = await waitExecution(app, user.headers, waiting.id);
     expect(done.status).toBe('completed');
 
