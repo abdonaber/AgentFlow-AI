@@ -1169,12 +1169,12 @@ export interface WorkflowTriggerRepository {
   replaceWebhookSecretCipher(
     organizationId: string, id: string, expectedCipher: string, newCipher: string,
   ): Promise<boolean>;
-  /** Operator key-rotation check: total webhook ciphers and how many are
-   *  NOT on the current key (cipher does not start with `currentPrefix`,
-   *  i.e. legacy v1 or a previous v2 key). A previous key may be removed
-   *  from the keyring only when notCurrent is 0. Counts only — cipher
-   *  values never leave the repository. */
-  webhookSecretCipherCounts(currentPrefix: string): Promise<{ total: number; notCurrent: number }>;
+  /** Operator key-rotation check input: every stored webhook cipher,
+   *  for INTERNAL aggregation only (format/keyId counts and a decrypt
+   *  attempt per cipher, so undecryptable/unknown rows block key
+   *  removal). Cipher values must never reach operator output, logs or
+   *  any HTTP response — only the aggregated status may. */
+  listWebhookSecretCiphers(): Promise<string[]>;
 }
 
 export interface TriggerJobRecord {
@@ -1401,16 +1401,13 @@ export class MongooseWorkflowTriggerRepository implements WorkflowTriggerReposit
     ).lean();
     return Boolean(t);
   }
-  async webhookSecretCipherCounts(currentPrefix: string) {
-    const hasCipher = { webhookSecretCipher: { $exists: true, $nin: [null, ''] } };
-    const current = new RegExp(`^${escapeRegExp(currentPrefix)}`);
-    const [total, notCurrent] = await Promise.all([
-      WorkflowTriggerModel.countDocuments(hasCipher),
-      WorkflowTriggerModel.countDocuments({
-        webhookSecretCipher: { $exists: true, $nin: [null, ''], $not: current },
-      }),
-    ]);
-    return { total, notCurrent };
+  async listWebhookSecretCiphers() {
+    const rows = await WorkflowTriggerModel.find(
+      { webhookSecretCipher: { $exists: true, $nin: [null, ''] } },
+      { webhookSecretCipher: 1 },
+    ).lean();
+    return rows.map((r) => (r as { webhookSecretCipher?: string }).webhookSecretCipher)
+      .filter((c): c is string => Boolean(c));
   }
 }
 

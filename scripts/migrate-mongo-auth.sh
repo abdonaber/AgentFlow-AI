@@ -34,7 +34,11 @@ cd "$(dirname "$0")/.."
 sanitize() {
   local text="$1" secret
   for secret in "${MONGO_ROOT_PASSWORD:-}" "${MONGO_APP_PASSWORD:-}" "${MONGO_ROOT_PASSWORD_PREVIOUS:-}"; do
-    [ -n "$secret" ] && text="${text//$secret/[redacted]}"
+    [ -n "$secret" ] || continue
+    text="${text//$secret/[redacted]}"
+    # Also redact the Compose-escaped ($$) spelling as written in .env.
+    local escaped="${secret//\$/\$\$}"
+    [ "$escaped" != "$secret" ] && text="${text//$escaped/[redacted]}"
   done
   printf '%s' "$text" | sed -E \
     -e 's#(mongodb(\+srv)?://)[^/@[:space:]]+@#\1[redacted]@#g' \
@@ -57,7 +61,24 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -f "$ENV_FILE" ] || { annotate error "env file" "$ENV_FILE missing — run: bash scripts/init-env.sh"; exit 1; }
-get() { grep -E "^$1=" "$ENV_FILE" | tail -1 | cut -d= -f2- || true; }
+# Compose .env interpolation treats $$ as an escaped literal $ (the
+# documented way to write a $ in a password); the running services
+# therefore receive ONE $. This script reads the file directly, so it
+# must apply exactly that unescape — and nothing else: a single $ and
+# every other character pass through untouched, so no general
+# substitution can corrupt reserved characters (% @ : / # ...).
+# Left-to-right, non-overlapping: $$ -> $, $$$$ -> $$, $$$ -> $$.
+unescape_compose_dollars() {
+  local v="$1" out=""
+  while [ -n "$v" ]; do
+    case "$v" in
+      '$$'*) out+='$'; v="${v:2}" ;;
+      *) out+="${v:0:1}"; v="${v:1}" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+get() { unescape_compose_dollars "$(grep -E "^$1=" "$ENV_FILE" | tail -1 | cut -d= -f2- || true)"; }
 export MONGO_ROOT_PASSWORD="$(get MONGO_ROOT_PASSWORD)"
 export MONGO_APP_PASSWORD="$(get MONGO_APP_PASSWORD)"
 export MONGO_ROOT_PASSWORD_PREVIOUS="$(get MONGO_ROOT_PASSWORD_PREVIOUS)"

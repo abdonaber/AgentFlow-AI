@@ -68,6 +68,7 @@ services:
       REDIS_URL: redis://redis:6379
       REDIS_PASSWORD: ${REDIS_PASSWORD:?run bun run init-env first}
       JWT_SECRET: ${JWT_SECRET:?run bun run init-env first}
+      JWT_SECRET_PREVIOUS: ${JWT_SECRET_PREVIOUS:-}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?run bun run init-env first}
       TRIGGER_SECRET_ENCRYPTION_KEY: ${TRIGGER_SECRET_ENCRYPTION_KEY:?run bun run init-env first}
       TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS: ${TRIGGER_SECRET_ENCRYPTION_KEY_PREVIOUS:-}

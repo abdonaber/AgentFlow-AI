@@ -49,6 +49,8 @@ export interface TriggerServiceDeps {
    *  the first material encrypts (v2); the rest are decrypt-only
    *  (previous keys, legacy JWT-derived material) for rotation. */
   secretKeyMaterials: string[];
+  /** Keyring with roles for operator status (keyIds only in output). */
+  secretKeyring?: Array<{ material: string; role: string }>;
   /** Format for new cipher writes. Default 'v1' (rolling-deploy safe:
    *  pre-keyring replicas can still decrypt); 'v2' only once every
    *  replica runs keyring code. Decryption accepts both always. */
@@ -124,6 +126,142 @@ export const toEventSummary = (e: TriggerEventRecordInternal): TriggerEventRecor
   createdAt: e.createdAt.toISOString(),
 });
 
+
+/** Decrypt one cipher against the keyring. Shared by delivery and the
+ *  operator cipher-status check, so status decryptability is proven by
+ *  the exact production path, not a prefix heuristic. */
+export function decryptWebhookSecretCipher(
+  cipherText: string,
+  secretKeyMaterials: string[],
+  opts: { currentKeyId: string; nextKeyId?: string; writeVersion: 'v1' | 'v2' },
+): { secret: string; needsRewrap: boolean; version: string; keyId?: string } {
+  const parts = cipherText.split('.');
+  const version = parts[0] ?? '';
+  if (version === 'v2') {
+    const [, keyId, iv, tag, data] = parts;
+    if (!keyId || !iv || !tag || !data || parts.length !== 5) {
+      throw new SecretDecryptError(version, keyId);
+    }
+    const material = secretKeyMaterials.find((m) => triggerSecretKeyId(m) === keyId);
+    if (!material) throw new SecretDecryptError(version, keyId);
+    try {
+      return {
+        secret: decryptWith(material, iv, tag, data),
+        needsRewrap: keyId !== opts.currentKeyId && keyId !== (opts.nextKeyId ?? ''),
+        version, keyId,
+      };
+    } catch {
+      throw new SecretDecryptError(version, keyId);
+    }
+  }
+  if (version === 'v1') {
+    const [, iv, tag, data] = parts;
+    if (!iv || !tag || !data || parts.length !== 4) {
+      throw new SecretDecryptError(version);
+    }
+    for (const material of secretKeyMaterials) {
+      try {
+        return {
+          secret: decryptWith(material, iv, tag, data),
+          needsRewrap: triggerSecretKeyId(material) !== (opts.nextKeyId ?? '')
+            && (opts.writeVersion === 'v2'
+              || triggerSecretKeyId(material) !== opts.currentKeyId),
+          version,
+          keyId: triggerSecretKeyId(material),
+        };
+      } catch { /* GCM tag rejected this material; try the next. */ }
+    }
+    throw new SecretDecryptError(version);
+  }
+  throw new SecretDecryptError(version || 'unknown');
+}
+
+export interface WebhookSecretCipherStatus {
+  currentKeyId: string;
+  total: number;
+  /** Decryptable ciphers whose key is not the current key, plus every
+   *  undecryptable/unknown cipher (conservative: they may need a
+   *  previous key, so they block removal). */
+  notCurrent: number;
+  /** Decryptable ciphers not yet in the target state (v2 on current,
+   *  or v1-on-current while v1 writes are still the rolling default). */
+  needsRewrap: number;
+  undecryptable: number;
+  unknownFormat: number;
+  byFormat: { v1: number; v2: number; unknown: number };
+  /** Counts by keyId (v1 rows attributed to the material that actually
+   *  decrypts them; undecryptable rows under "unknown"). */
+  byKeyId: Record<string, number>;
+  keyring: Array<{ keyId: string; role: string }>;
+  /** True ONLY when nothing needs a non-current key and nothing is
+   *  undecryptable/unknown: removing previous/JWT-legacy material is
+   *  then safe. Any undecryptable row blocks completion. */
+  readyToRemovePreviousKeys: boolean;
+  migrationComplete: boolean;
+  writeVersion: 'v1' | 'v2';
+  keyRotationStage: 'stable' | 'distribute' | 'promote';
+  nextKeyId?: string;
+}
+
+/**
+ * Operator cipher-status aggregation. Output contains ONLY counts,
+ * formats, derived keyIds and roles — never key material, IVs, tags or
+ * cipher data. Every cipher is actually decrypted (secret discarded)
+ * so a row whose key is missing from the keyring, or whose format is
+ * unknown, is reported undecryptable and blocks key removal instead of
+ * being silently counted as migrated.
+ */
+export function computeWebhookSecretCipherStatus(
+  ciphers: string[],
+  keyring: Array<{ material: string; role: string }>,
+  opts: {
+    writeVersion: 'v1' | 'v2';
+    keyRotationStage?: 'stable' | 'distribute' | 'promote';
+    nextSecretEncryptionKey?: string;
+  },
+): WebhookSecretCipherStatus {
+  const materials = keyring.map((e) => e.material);
+  const currentKeyId = triggerSecretKeyId(materials[0] ?? '');
+  const nextKeyId = opts.nextSecretEncryptionKey
+    ? triggerSecretKeyId(opts.nextSecretEncryptionKey) : undefined;
+  const byFormat = { v1: 0, v2: 0, unknown: 0 };
+  const byKeyId: Record<string, number> = {};
+  let notCurrent = 0; let needsRewrap = 0;
+  let undecryptable = 0; let unknownFormat = 0;
+  for (const cipher of ciphers) {
+    const version = cipher.split('.')[0] ?? '';
+    if (version === 'v1' || version === 'v2') byFormat[version] += 1;
+    else { byFormat.unknown += 1; unknownFormat += 1; }
+    try {
+      const d = decryptWebhookSecretCipher(cipher, materials, {
+        currentKeyId, nextKeyId, writeVersion: opts.writeVersion,
+      });
+      const keyId = d.keyId ?? 'unknown';
+      byKeyId[keyId] = (byKeyId[keyId] ?? 0) + 1;
+      if (keyId !== currentKeyId) notCurrent += 1;
+      if (d.needsRewrap) needsRewrap += 1;
+    } catch {
+      undecryptable += 1;
+      notCurrent += 1;
+      const declared = version === 'v2' ? (cipher.split('.')[1] ?? 'unknown') : 'unknown';
+      byKeyId[declared] = (byKeyId[declared] ?? 0) + 1;
+    }
+  }
+  const ready = notCurrent === 0 && undecryptable === 0 && unknownFormat === 0;
+  return {
+    currentKeyId,
+    total: ciphers.length,
+    notCurrent, needsRewrap, undecryptable, unknownFormat,
+    byFormat, byKeyId,
+    keyring: keyring.map((e) => ({ keyId: triggerSecretKeyId(e.material), role: e.role })),
+    readyToRemovePreviousKeys: ready,
+    migrationComplete: ready && needsRewrap === 0,
+    writeVersion: opts.writeVersion,
+    keyRotationStage: opts.keyRotationStage ?? 'stable',
+    nextKeyId,
+  };
+}
+
 export class TriggerService {
   private timer: ReturnType<typeof setInterval> | null = null;
   private ticking = false;
@@ -176,84 +314,39 @@ export class TriggerService {
   private decryptSecret(cipherText: string): {
     secret: string; needsRewrap: boolean; version: string; keyId?: string;
   } {
-    const parts = cipherText.split('.');
-    const version = parts[0] ?? '';
-    if (version === 'v2') {
-      const [, keyId, iv, tag, data] = parts;
-      if (!keyId || !iv || !tag || !data || parts.length !== 5) {
-        throw new SecretDecryptError(version, keyId);
-      }
-      const material = this.deps.secretKeyMaterials
-        .find((m) => triggerSecretKeyId(m) === keyId);
-      if (!material) throw new SecretDecryptError(version, keyId);
-      try {
-        return {
-          secret: decryptWith(material, iv, tag, data),
-          needsRewrap: keyId !== this.currentKeyId()
-            && keyId !== (this.deps.nextSecretEncryptionKey ? triggerSecretKeyId(this.deps.nextSecretEncryptionKey) : ''),
-          version, keyId,
-        };
-      } catch {
-        throw new SecretDecryptError(version, keyId);
-      }
-    }
-    if (version === 'v1') {
-      const [, iv, tag, data] = parts;
-      if (!iv || !tag || !data || parts.length !== 4) {
-        throw new SecretDecryptError(version);
-      }
-      for (const material of this.deps.secretKeyMaterials) {
-        try {
-          return {
-            secret: decryptWith(material, iv, tag, data),
-            // In v1-write mode only re-wrap when the key actually
-            // changed; v1-on-current-key is already the target state
-            // until the operator enables v2 writes.
-            needsRewrap: material !== this.deps.nextSecretEncryptionKey
-              && (this.writeVersion() === 'v2'
-                || triggerSecretKeyId(material) !== this.currentKeyId()),
-            version,
-            keyId: triggerSecretKeyId(material),
-          };
-        } catch { /* GCM tag rejected this material; try the next. */ }
-      }
-      throw new SecretDecryptError(version);
-    }
-    throw new SecretDecryptError(version || 'unknown');
+    return decryptWebhookSecretCipher(cipherText, this.deps.secretKeyMaterials, {
+      currentKeyId: this.currentKeyId(),
+      nextKeyId: this.deps.nextSecretEncryptionKey
+        ? triggerSecretKeyId(this.deps.nextSecretEncryptionKey) : undefined,
+      writeVersion: this.writeVersion(),
+    });
   }
 
   /**
-   * Operator rotation check (internal only, no HTTP endpoint): how many
-   * webhook ciphers are not yet on the current key. Safe rolling
-   * rotation: (1) distribute the new key decrypt-only as
+   * Operator rotation check: aggregated cipher status (see
+   * computeWebhookSecretCipherStatus). Exposed to operators via the
+   * cipher-status CLI (apps/api/src/cipher-status.ts), never HTTP.
+   * Safe rolling rotation: (1) distribute the new key decrypt-only as
    * TRIGGER_SECRET_ENCRYPTION_KEY_NEXT with stage=distribute to EVERY
-   * replica (current still encrypts); (2) verify every replica runs it;
-   * (3) promote: NEXT becomes current, old key moves to PREVIOUS,
-   * stage=promote + FLEET_READY=true (boot refuses promotion without
-   * the attestation); ciphers re-wrap lazily on delivery and a
-   * still-distributing replica decrypts promoted writes via NEXT
-   * without downgrading them. Rollback before promotion: drop NEXT.
-   * Rollback after promotion: reverse current/PREVIOUS with the same
-   * gate. Remove a previous key ONLY when notCurrent is 0 —
-   * before that, removing it makes the remaining ciphers undecryptable
-   * (their webhooks answer 404). Same rule for the JWT legacy entry:
-   * rotate JWT_SECRET freely only once notCurrent is 0.
+   * replica; (2) verify every replica runs it; (3) promote with
+   * FLEET_READY attestation, old key retained in PREVIOUS; ciphers
+   * re-wrap lazily (CAS) on delivery. JWT rotation: retain the old
+   * JWT_SECRET in JWT_SECRET_PREVIOUS (decrypt-only) the same way.
+   * Remove ANY previous/legacy material ONLY when
+   * readyToRemovePreviousKeys is true — undecryptable or unknown rows
+   * keep it false, because removing their key would strand them.
    */
-  async webhookSecretCipherStatus(): Promise<{
-    currentKeyId: string; total: number; notCurrent: number;
-    readyToRemovePreviousKeys: boolean; writeVersion: 'v1' | 'v2';
-    keyRotationStage: 'stable' | 'distribute' | 'promote'; nextKeyId?: string;
-  }> {
-    const currentKeyId = this.currentKeyId();
-    const { total, notCurrent } = await this.deps.triggers
-      .webhookSecretCipherCounts(`v2.${currentKeyId}.`);
-    return {
-      currentKeyId, total, notCurrent,
-      readyToRemovePreviousKeys: notCurrent === 0,
+  async webhookSecretCipherStatus(): Promise<WebhookSecretCipherStatus> {
+    const ciphers = await this.deps.triggers.listWebhookSecretCiphers();
+    const keyring = this.deps.secretKeyring
+      ?? this.deps.secretKeyMaterials.map((material, i) => ({
+        material, role: i === 0 ? 'current' : 'previous',
+      }));
+    return computeWebhookSecretCipherStatus(ciphers, keyring, {
       writeVersion: this.writeVersion(),
-      keyRotationStage: this.deps.keyRotationStage ?? 'stable',
-      nextKeyId: this.deps.nextSecretEncryptionKey ? triggerSecretKeyId(this.deps.nextSecretEncryptionKey) : undefined,
-    };
+      keyRotationStage: this.deps.keyRotationStage,
+      nextSecretEncryptionKey: this.deps.nextSecretEncryptionKey,
+    });
   }
 
   /* ------------------------------------------------------------ CRUD */

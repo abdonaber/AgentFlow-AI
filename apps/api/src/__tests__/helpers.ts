@@ -831,13 +831,9 @@ export class InMemoryWorkflowTriggers implements WorkflowTriggerRepository {
     if (!t || t.webhookSecretCipher !== expectedCipher) return false;
     t.webhookSecretCipher = newCipher; t.updatedAt = now(); return true;
   }
-  async webhookSecretCipherCounts(currentPrefix: string) {
-    const ciphers = [...this.rows.values()]
+  async listWebhookSecretCiphers() {
+    return [...this.rows.values()]
       .map((t) => t.webhookSecretCipher).filter((c): c is string => Boolean(c));
-    return {
-      total: ciphers.length,
-      notCurrent: ciphers.filter((c) => !c.startsWith(currentPrefix)).length,
-    };
   }
 }
 

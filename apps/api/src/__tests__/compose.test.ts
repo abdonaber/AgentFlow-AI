@@ -188,6 +188,11 @@ describe('PR1 hardening structure', () => {
     expect(api).toContain('TRIGGER_SECRET_ENCRYPTION_KEY_NEXT:');
     expect(api).toContain('TRIGGER_SECRET_KEY_ROTATION_STAGE:');
     expect(api).toContain('TRIGGER_SECRET_KEY_ROTATION_FLEET_READY:');
+    // Previous JWT (decrypt-only legacy) must reach the API, and the
+    // operator cipher-status CLI must be exercised against real Mongo.
+    expect(api).toContain('JWT_SECRET_PREVIOUS: ${JWT_SECRET_PREVIOUS:-}');
+    expect(composeSmoke).toContain('apps/api/dist/cipher-status.js');
+    expect(composeSmoke).toContain('readyToRemovePreviousKeys');
     // Passwords travel separately, never interpolated raw into URIs
     // (reserved chars like @ and : would break URI parsing).
     expect(api).toContain('MONGO_APP_PASSWORD: ${MONGO_APP_PASSWORD:?');
@@ -307,13 +312,13 @@ describe('break-glass lost-root recovery (stub docker)', () => {
   // the Compose mongo service — the two could race the same volume.
   // Recovery is now one path inside the script; a stub docker records
   // every call so ordering and exclusivity are asserted, not assumed.
-  function runMigrate(scenario: 'ok' | 'foreign', args: string[]) {
+  function runMigrate(scenario: 'ok' | 'foreign', args: string[], envContent?: string) {
     const dir = mkdtempSync(path.join(tmpdir(), 'agentflow-break-glass-'));
     const envFile = path.join(dir, '.env');
     const logFile = path.join(dir, 'docker.log');
-    writeFileSync(envFile,
-      'MONGO_ROOT_PASSWORD=new-root-password-0123456789abcdef\n'
-      + 'MONGO_APP_PASSWORD=app-password-0123456789abcdef0123\n');
+    writeFileSync(envFile, envContent
+      ?? ('MONGO_ROOT_PASSWORD=new-root-password-0123456789abcdef\n'
+        + 'MONGO_APP_PASSWORD=app-password-0123456789abcdef0123\n'));
     writeFileSync(logFile, '');
     const stub = [
       '#!/usr/bin/env bash',
@@ -338,7 +343,7 @@ describe('break-glass lost-root recovery (stub docker)', () => {
       '  *"up -d"*) rm -f "$STUB_STATE/stopped"; echo started ;;',
       '  *"exec"*"isWritablePrimary"*) echo true ;;',
       '  *"exec"*"break_glass_probe"*) exit 1 ;;',
-      '  *"exec"*"upsert"*) echo "root and app users verified" ;;',
+      '  *"exec"*"upsert"*) echo "env root=[$MONGO_ROOT_PASSWORD] app=[$MONGO_APP_PASSWORD] prev=[$MONGO_ROOT_PASSWORD_PREVIOUS]" >> "$STUB_LOG"; echo "root and app users verified" ;;',
       'esac',
       'exit 0',
       '',
@@ -410,4 +415,19 @@ describe('break-glass lost-root recovery (stub docker)', () => {
     expect(normal.code).toBe(1);
     expect(normal.log).not.toContain('up -d');
   });
+  it('unescapes $$ exactly like Compose, preserving single $ and reserved chars', async () => {
+    // File values use the documented $$ escape; services receive one $.
+    // The script reads the file directly and must pass the SAME actual
+    // passwords to mongosh, or migration/rotation authenticates wrong.
+    const r = await runMigrate('ok', [],
+      'MONGO_ROOT_PASSWORD=ro$$ot$@:/%40\n'
+      + 'MONGO_APP_PASSWORD=a$$$$b$c#d\n'
+      + 'MONGO_ROOT_PASSWORD_PREVIOUS=prev$$x$y\n');
+    expect(r.code).toBe(0);
+    expect(r.log).toContain('env root=[ro$ot$@:/%40] app=[a$$b$c#d] prev=[prev$x$y]');
+    expect(r.log).not.toContain('ro$$ot');
+    // Passwords themselves never print on stdout.
+    expect(r.stdout).not.toContain('ro$ot');
+  });
+
 });

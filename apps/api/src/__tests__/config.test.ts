@@ -202,6 +202,32 @@ describe('production secret hardening (PR1)', () => {
     expect(promote.triggers.secretKeyMaterials).toContain(TRIGGER_KEY);
   });
 
+  it('retains JWT_SECRET_PREVIOUS decrypt-only in the keyring, never as current', () => {
+    const OLD_JWT = PREVIOUS_2;
+    const config = loadConfig({
+      ...prodBase, TRIGGER_SECRET_ENCRYPTION_KEY: TRIGGER_KEY,
+      JWT_SECRET_PREVIOUS: OLD_JWT,
+    });
+    // Current encrypting material is the dedicated key; current and
+    // previous JWT values are legacy decrypt-only entries after it.
+    expect(config.triggers.secretKeyMaterials).toEqual([TRIGGER_KEY, JWT, OLD_JWT]);
+    expect(config.triggers.secretKeyring.map((e) => e.role))
+      .toEqual(['current', 'jwt-legacy', 'jwt-previous-legacy']);
+    // Also without a dedicated key: new JWT encrypts, old only decrypts.
+    const noDedicated = loadConfig({ ...prodBase, JWT_SECRET_PREVIOUS: OLD_JWT });
+    expect(noDedicated.triggers.secretKeyMaterials).toEqual([JWT, OLD_JWT]);
+    expect(noDedicated.triggers.secretKeyring.map((e) => e.role))
+      .toEqual(['current', 'jwt-previous-legacy']);
+    // Same validation as every other secret; distinct in production.
+    expect(() => loadConfig({ ...prodBase, JWT_SECRET_PREVIOUS: 'short' }))
+      .toThrow(/at least 32/);
+    expect(() => loadConfig({
+      ...prodBase, JWT_SECRET_PREVIOUS: KNOWN_SHIPPED_PLACEHOLDER_SECRETS[0],
+    })).toThrow(/known placeholder/);
+    expect(() => loadConfig({ ...prodBase, JWT_SECRET_PREVIOUS: JWT }))
+      .toThrow(/must be different/);
+  });
+
   it('warns instead of rejecting when the dedicated trigger key is absent in production', () => {
     const config = loadConfig({ ...prodBase });
     expect(config.triggers.secretKeyMaterials).toEqual([JWT]);

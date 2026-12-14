@@ -300,6 +300,7 @@ export function createApp(deps: AppDeps): Express {
         executions: deps.workflowExecutions,
         workflowService,
         secretKeyMaterials: config.triggers.secretKeyMaterials,
+        secretKeyring: config.triggers.secretKeyring,
         cipherWriteVersion: config.triggers.cipherWriteVersion,
         nextSecretEncryptionKey: config.triggers.nextSecretEncryptionKey,
         keyRotationStage: config.triggers.keyRotationStage,

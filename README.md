@@ -332,15 +332,34 @@ reuses the existing data exactly as-is and is safe to re-run.
   promoted writes via NEXT without downgrading them. Rollback before
   promotion: drop NEXT/stage. Rollback after: reverse current/PREVIOUS
   under the same gate. Webhook ciphers lazily re-wrap (CAS) on
-  delivery; remove a previous key ONLY after verifying zero ciphers
-  still need it (not-current count is 0 — cipher status in triggers
-  service). Passwords with reserved chars (% $ @ : /) are supported:
-  keep them in the separate *_PASSWORD variables (the API encodes the
-  complete URI component); in a Compose .env file write a literal $
-  as $$ so Compose interpolation passes one $ through.
-- JWT_SECRET rotation never breaks webhook decryption when a dedicated
-  trigger key is set (JWT remains a decrypt-only legacy key otherwise
-  until v1 count is zero).
+  delivery; remove a previous key ONLY after the cipher-status check
+  (below) reports readyToRemovePreviousKeys=true. Passwords with
+  reserved chars (% $ @ : /) are supported: keep them in the separate
+  *_PASSWORD variables (the API encodes the complete URI component);
+  in a Compose .env file write a literal $ as $$ so Compose
+  interpolation passes one $ through — scripts/migrate-mongo-auth.sh
+  applies the same $$ unescape when reading .env directly, so it
+  authenticates with the actual single-$ password.
+- Cipher-status check (operator CLI, no HTTP endpoint):
+  `docker compose exec api bun apps/api/dist/cipher-status.js`
+  (locally: `bun run cipher-status` with env pointing at the DB).
+  It prints one JSON object with cipher counts by format (v1/v2/
+  unknown) and keyId, needsRewrap, undecryptable and unknownFormat
+  counts, the keyring as keyIds+roles, and readyToRemovePreviousKeys.
+  It never prints key material, passwords, IVs or cipher data. Exit
+  code 0 means safe to remove previous/JWT-legacy material; exit 2
+  means NOT ready — keep every previous key. Any undecryptable or
+  unknown-format row keeps ready=false and migrationComplete=false,
+  so a stranded cipher can never be counted as migrated.
+- JWT_SECRET rotation: copy the OLD value to JWT_SECRET_PREVIOUS
+  (decrypt-only legacy material; it never signs tokens and never
+  encrypts new webhook secrets), set the new JWT_SECRET, and redeploy
+  every replica with both values. Webhooks created when the trigger
+  key was JWT-derived keep decrypting via JWT_SECRET_PREVIOUS and
+  re-wrap (CAS) to the dedicated/current key on delivery. Remove
+  JWT_SECRET_PREVIOUS only after cipher-status reports
+  readyToRemovePreviousKeys=true; dropping it earlier strands dormant
+  JWT-derived webhooks (they answer 404).
 - Mongo root password: copy the current value to
   MONGO_ROOT_PASSWORD_PREVIOUS in .env, set MONGO_ROOT_PASSWORD to the
   new value, run scripts/migrate-mongo-auth.sh (authenticates with the
@@ -524,7 +543,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-270 tests pass locally (vitest, 21 files).
+274 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

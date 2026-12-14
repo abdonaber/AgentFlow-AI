@@ -19,6 +19,12 @@ const envSchema = z.object({
   MONGO_APP_PASSWORD: optionalString,
   REDIS_PASSWORD: optionalString,
   JWT_SECRET: optionalString,
+  /** Previous JWT secret, retained ONLY as decrypt-only legacy material
+   *  for webhook ciphers created when the trigger key was JWT-derived.
+   *  It never signs tokens and never encrypts new webhook secrets.
+   *  Remove it only after the cipher-status check proves no cipher
+   *  still needs it. */
+  JWT_SECRET_PREVIOUS: optionalString,
   JWT_REFRESH_SECRET: optionalString,
   CORS_ALLOWED_ORIGINS: optionalString,
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
@@ -134,6 +140,9 @@ export interface AppConfig {
      *  JWT_SECRET as legacy decrypt-only when a dedicated key is set],
      *  de-duplicated. Only the first entry ever encrypts. */
     secretKeyMaterials: string[];
+    /** Same keyring with operator-facing roles (materials stay secret;
+     *  status output exposes only derived keyIds + roles). */
+    secretKeyring: Array<{ material: string; role: string }>;
     cipherWriteVersion: 'v1' | 'v2';
   };
   /** Non-fatal boot warnings (logged by createApp). Never contains a
@@ -321,6 +330,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 
   const namedSecrets: Array<[string, string | undefined]> = [
     ['JWT_SECRET', e.JWT_SECRET],
+    ['JWT_SECRET_PREVIOUS', e.JWT_SECRET_PREVIOUS],
     ['JWT_REFRESH_SECRET', e.JWT_REFRESH_SECRET],
     ['TRIGGER_SECRET_ENCRYPTION_KEY', e.TRIGGER_SECRET_ENCRYPTION_KEY],
     ...previousTriggerKeys.map((v, i): [string, string] =>
@@ -407,7 +417,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     // keyring keeps JWT_SECRET as legacy decrypt-only material once a
     // dedicated key is added, so migrating loses no webhook secret.
     warnings.push(
-      'TRIGGER_SECRET_ENCRYPTION_KEY is not set in production: webhook secrets are encrypted with material derived from JWT_SECRET. Set a dedicated key; existing webhook secrets keep decrypting via the legacy keyring entry and are re-wrapped on use.');
+      'TRIGGER_SECRET_ENCRYPTION_KEY is not set in production: webhook secrets are encrypted with material derived from JWT_SECRET. Set a dedicated key; existing webhook secrets keep decrypting via the legacy keyring entry and are re-wrapped on use; when rotating JWT_SECRET, retain the old value in JWT_SECRET_PREVIOUS (decrypt-only) until the cipher-status check proves no cipher needs it.');
   }
   warnings.push(...uriWarnings('MONGODB_URI', e.MONGODB_URI ? withPassword(e.MONGODB_URI, e.MONGO_APP_PASSWORD, 'agentflow') : undefined));
   warnings.push(...uriWarnings('REDIS_URL', e.REDIS_URL ? withPassword(e.REDIS_URL, e.REDIS_PASSWORD) : undefined));
@@ -430,16 +440,28 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       'JWT secrets are ephemeral and no dedicated TRIGGER_SECRET_ENCRYPTION_KEY is set: webhook secrets encrypted in this run will not decrypt after a restart. Set stable secrets before creating webhook triggers.');
   }
   // Keyring composition: current first (the only encrypting material),
-  // then previous keys decrypt-only, then JWT_SECRET as legacy
-  // decrypt-only material when a dedicated key exists — that last entry
-  // is what lets pre-dedicated-key (v1, JWT-derived) webhook secrets
-  // keep decrypting until lazy re-wrap moves them to the current key.
-  const secretKeyMaterials = [...new Set([
-    e.TRIGGER_SECRET_ENCRYPTION_KEY ?? jwtSecret,
-    ...(e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT ? [e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT] : []),
-    ...previousTriggerKeys,
-    ...(e.TRIGGER_SECRET_ENCRYPTION_KEY ? [jwtSecret] : []),
-  ])];
+  // then NEXT/previous keys decrypt-only, then JWT material as legacy
+  // decrypt-only: the CURRENT JWT secret (when a dedicated key exists,
+  // pre-dedicated-key ciphers were JWT-derived) and JWT_SECRET_PREVIOUS
+  // (the pre-rotation JWT secret). Retaining the previous JWT value is
+  // what makes JWT rotation safe before dormant JWT-derived webhooks
+  // have lazily re-wrapped: without it, rotating JWT_SECRET dropped
+  // the old material and those webhooks answered 404. Neither JWT
+  // entry ever encrypts once a dedicated key is current, and the
+  // previous entry never encrypts at all.
+  const keyringEntries: Array<{ material: string; role: string }> = [
+    { material: e.TRIGGER_SECRET_ENCRYPTION_KEY ?? jwtSecret, role: 'current' },
+    ...(e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT
+      ? [{ material: e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT, role: 'next' }] : []),
+    ...previousTriggerKeys.map((material) => ({ material, role: 'previous' })),
+    ...(e.TRIGGER_SECRET_ENCRYPTION_KEY
+      ? [{ material: jwtSecret, role: 'jwt-legacy' }] : []),
+    ...(e.JWT_SECRET_PREVIOUS
+      ? [{ material: e.JWT_SECRET_PREVIOUS, role: 'jwt-previous-legacy' }] : []),
+  ];
+  const secretKeyring = keyringEntries.filter(
+    (entry, i) => keyringEntries.findIndex((x) => x.material === entry.material) === i);
+  const secretKeyMaterials = secretKeyring.map((entry) => entry.material);
   return {
     nodeEnv: e.NODE_ENV,
     isProduction,
@@ -489,6 +511,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       nextSecretEncryptionKey: e.TRIGGER_SECRET_ENCRYPTION_KEY_NEXT,
       keyRotationStage: rotationStage,
       secretKeyMaterials,
+      secretKeyring,
       cipherWriteVersion: e.TRIGGER_SECRET_CIPHER_WRITE_VERSION,
     },
     warnings,
