@@ -624,6 +624,42 @@ describe('review regressions: authorization, output selection, deletion', () => 
     expect('pendingApproval' in row).toBe(false);
   });
 
+  it('Mongo expireApproval cancels sibling pendings in one pipeline transition', async () => {
+    const org = 'a'.repeat(24); const id = 'b'.repeat(24);
+    let capturedFilter: Record<string, unknown> = {};
+    let capturedUpdate: unknown;
+    const original = WorkflowExecutionModel.findOneAndUpdate;
+    // TEST ONLY stub: captures the filter/update Mongoose would send.
+    (WorkflowExecutionModel as { findOneAndUpdate: unknown }).findOneAndUpdate =
+      (filter: Record<string, unknown>, update: unknown) => {
+        capturedFilter = filter;
+        capturedUpdate = update;
+        return {
+          lean: async () => ({
+            _id: id, organizationId: org, workflowId: org, ownerId: org,
+            workflowName: 'W', definition: { steps: [], edges: [] },
+            status: 'failed', input: '', stepRuns: [], cancelRequested: false,
+            createdAt: new Date(), updatedAt: new Date(),
+          }),
+        };
+      };
+    try {
+      const repo = new MongooseWorkflowExecutionRepository();
+      await repo.expireApproval(org, id, 'approval-1', new Date());
+    } finally {
+      (WorkflowExecutionModel as { findOneAndUpdate: unknown }).findOneAndUpdate = original;
+    }
+    expect(capturedFilter.status).toBe('waiting_approval');
+    const serialized = JSON.stringify(capturedUpdate);
+    // One atomic pipeline: named approval expired, other pendings
+    // cancelled, resume bindings unset — no second write.
+    expect(Array.isArray(capturedUpdate)).toBe(true);
+    expect(serialized).toContain('expired');
+    expect(serialized).toContain('cancelled');
+    expect(serialized).toContain('agentApprovals');
+    expect(serialized).toContain('pendingApproval');
+  });
+
   it('converging branches and multiple Ends report the executed path output', async () => {
     const { app } = makeApp({ behavior: { chatContent: 'taken' } });
     const { headers } = await registerUser(app, 'conv@example.com', 'Conv Org');
@@ -857,6 +893,12 @@ describe('independent approval per interrupt (Hardening PR2)', () => {
     const failed = await waitExecution(app, headers, started.id, ['failed']);
     expect(failed.error).toContain('expired');
     expect(failed.pendingApprovals[0].status).toBe('expired');
+    // The sibling pending approval is cancelled in the same atomic
+    // transition — never left decidable on a failed execution.
+    expect(failed.pendingApprovals[1].status).toBe('cancelled');
+    expect(failed.pendingApprovals[1].decision).toBeUndefined();
+    await decide(app, headers, started.id,
+      waiting.pendingApprovals[1].id, 'approve').expect(409);
 
     const second = await runWorkflow(app, headers, workflow.id);
     await waitExecution(app, headers, second.id, ['waiting_approval']);
@@ -866,6 +908,7 @@ describe('independent approval per interrupt (Hardening PR2)', () => {
     expect(swept).toBe(1);
     const failed2 = await waitExecution(app, headers, second.id, ['failed']);
     expect(failed2.pendingApprovals[1].status).toBe('expired');
+    expect(failed2.pendingApprovals[0].status).toBe('cancelled');
   });
 
   it('legacy approval without interrupt binding fails closed with re-run guidance', async () => {
@@ -887,6 +930,73 @@ describe('independent approval per interrupt (Hardening PR2)', () => {
     expect(JSON.stringify(res.body)).toContain('re-run');
     const after = await waitExecution(app, headers, legacy.id, ['failed']);
     expect(after.error).toContain('Re-run');
+  });
+
+  it('parallel agent steps bind approvals per interrupt; neither consumes the sibling', async () => {
+    const transported: string[] = [];
+    const { app, deps } = makeApp({
+      behavior: {
+        chatContent: 'agent done',
+        toolCallScript: [
+          [{ id: 'c1', name: 'http_request', args: { url: 'https://example.com/a', method: 'POST', body: 'a' } }],
+          [{ id: 'c2', name: 'http_request', args: { url: 'https://example.com/b', method: 'POST', body: 'b' } }],
+        ],
+      },
+      toolDependencyOverrides: {
+        httpResolve: async () => [{ address: '93.184.216.34', family: 4 }],
+        httpTransport: async (req) => {
+          transported.push(req.url.toString());
+          return { status: 200, headers: {}, body: 'posted', truncated: false };
+        },
+      },
+    });
+    const { headers } = await registerUser(app, 'pagent@example.com', 'PAgent Org');
+    const agent = await createAgent(app, headers, { toolNames: ['http_request'] });
+    const definition: WorkflowDefinition = {
+      steps: [
+        step('start', 'start'),
+        step('agentA', 'agent', { agentId: agent.id, prompt: 'post A' }),
+        step('agentB', 'agent', { agentId: agent.id, prompt: 'post B' }),
+        step('end', 'end'),
+      ] as WorkflowDefinition['steps'],
+      edges: [
+        edge('start', 'agentA'), edge('start', 'agentB'),
+        edge('agentA', 'end'), edge('agentB', 'end'),
+      ],
+    };
+    const workflow = await createWorkflow(app, headers, definition);
+    const started = await runWorkflow(app, headers, workflow.id);
+    const waiting = await waitExecution(app, headers, started.id, ['waiting_approval']);
+    expect(waiting.pendingApprovals).toHaveLength(2);
+    expect(waiting.pendingApprovals.every(
+      (a: { kind: string }) => a.kind === 'agent_tool_approval')).toBe(true);
+    expect(transported).toEqual([]);
+    // Each step persisted its OWN binding/conversation (no overwrite).
+    const row = deps.workflowExecutions.rows.get(started.id)!;
+    expect(row.agentApprovals).toHaveLength(2);
+    expect(new Set(row.agentApprovals!.map((b) => b.stepId))).toEqual(new Set(['agentA', 'agentB']));
+    expect(new Set(row.agentApprovals!.map((b) => b.conversationId)).size).toBe(2);
+    expect(new Set(row.agentApprovals!.map((b) => b.approvalId)).size).toBe(2);
+
+    const [first, second] = waiting.pendingApprovals;
+    await decide(app, headers, started.id, first.id, 'approve').expect(202);
+    const stillWaiting = await waitExecution(app, headers, started.id, ['waiting_approval']);
+    // Only the decided step's own call executed, exactly once.
+    expect(transported).toEqual([first.args.url]);
+    const byId = Object.fromEntries(
+      stillWaiting.pendingApprovals.map((x: { id: string }) => [x.id, x]));
+    expect(byId[first.id].status).toBe('approved');
+    expect(byId[second.id].status).toBe('pending');
+    // The sibling binding survived untouched for its own decision.
+    expect(row.agentApprovals).toHaveLength(1);
+    expect(row.agentApprovals![0]!.stepId).toBe(second.stepId);
+
+    await decide(app, headers, started.id, second.id, 'approve').expect(202);
+    const done = await waitExecution(app, headers, started.id, ['completed']);
+    expect(transported).toEqual([first.args.url, second.args.url]);
+    expect(done.pendingApprovals.every(
+      (x: { status: string }) => x.status === 'approved')).toBe(true);
+    expect(row.agentApprovals ?? []).toEqual([]);
   });
 
   it('SSE snapshot exposes each approval independently without internal ids', async () => {

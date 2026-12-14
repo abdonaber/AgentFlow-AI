@@ -694,11 +694,18 @@ export class InMemoryWorkflowExecutions implements WorkflowExecutionRepository {
     const approval = e.approvals?.find((a) => a.id === approvalId);
     if (!approval || approval.status !== 'pending'
       || new Date(approval.expiresAt).getTime() > at.getTime()) return null;
-    approval.status = 'expired';
+    // Same atomic transition as Mongo: named approval expires, every
+    // other pending approval is cancelled, resume bindings dropped.
+    for (const a of e.approvals ?? []) {
+      if (a.id === approvalId && a.status === 'pending') a.status = 'expired';
+      else if (a.status === 'pending') a.status = 'cancelled';
+    }
     e.status = 'failed';
     e.error = 'Approval request expired before a decision was made.';
     e.finishedAt = at;
     delete e.pendingApproval;
+    delete e.agentApproval;
+    delete e.agentApprovals;
     e.updatedAt = now();
     return e;
   }

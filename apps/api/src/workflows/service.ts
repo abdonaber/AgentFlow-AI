@@ -433,6 +433,7 @@ export class WorkflowService {
     // a later approval decision finds no waiting execution to claim.
     const updated = await this.deps.executions.update(organizationId, execution.id, {
       status: 'cancelled', cancelRequested: true, pendingApproval: undefined,
+      agentApproval: undefined, agentApprovals: undefined,
       approvals: (execution.approvals ?? []).map((a) =>
         a.status === 'pending' ? { ...a, status: 'cancelled' as const } : a),
       finishedAt: new Date(),
@@ -500,7 +501,7 @@ export class WorkflowService {
         'Approval was already decided or the execution was cancelled.');
     }
     void this.drive(claimed, role, {
-      kind: 'resume', interruptId: approval.interruptId, decision,
+      kind: 'resume', interruptId: approval.interruptId, approvalId: approval.id, decision,
     }).catch(() => undefined);
     const after = await this.deps.executions.findById(organizationId, execution.id);
     return toExecutionSummary(after ?? claimed);
@@ -540,7 +541,8 @@ export class WorkflowService {
   /* --------------------------------------------------------- driving */
   private async drive(
     execution: WorkflowExecutionRecord, role: Role,
-    mode: { kind: 'start' } | { kind: 'resume'; interruptId: string; decision: 'approve' | 'reject' },
+    mode: { kind: 'start' }
+      | { kind: 'resume'; interruptId: string; approvalId: string; decision: 'approve' | 'reject' },
   ): Promise<void> {
     const controller = new AbortController();
     this.active.set(execution.id, controller);
@@ -575,7 +577,11 @@ export class WorkflowService {
         : await graph.invoke(
           // Keyed resume: only the decided interrupt resumes; parallel
           // interrupts remain paused for their own decisions.
-          new Command({ resume: { [mode.interruptId]: { decision: mode.decision } } }),
+          new Command({
+            resume: {
+              [mode.interruptId]: { decision: mode.decision, approvalId: mode.approvalId },
+            },
+          }),
           config);
 
       const interrupts = (result as {
@@ -635,7 +641,8 @@ export class WorkflowService {
       const output = endStep ? result.outputs[endStep.id] : result.outputs;
       await this.patch(ctx, {
         status: 'completed', output: boundForRecord(output),
-        pendingApproval: undefined, finishedAt: new Date(),
+        pendingApproval: undefined, agentApproval: undefined, agentApprovals: undefined,
+        finishedAt: new Date(),
         approvals: (ctx.execution.approvals ?? []).map((a) =>
           a.status === 'pending' ? { ...a, status: 'cancelled' as const } : a),
       });
@@ -650,6 +657,7 @@ export class WorkflowService {
       if (cancelled) {
         await this.patch(ctx, {
           status: 'cancelled', pendingApproval: undefined, finishedAt: new Date(),
+          agentApproval: undefined, agentApprovals: undefined,
           approvals: (ctx.execution.approvals ?? []).map((a) =>
             a.status === 'pending' ? { ...a, status: 'cancelled' as const } : a),
           stepRuns: ctx.execution.stepRuns.map((r) =>
@@ -662,7 +670,7 @@ export class WorkflowService {
           : 'Workflow execution failed.';
         await this.patch(ctx, {
           status: 'failed', error: message, pendingApproval: undefined,
-          finishedAt: new Date(),
+          agentApproval: undefined, agentApprovals: undefined, finishedAt: new Date(),
           approvals: (ctx.execution.approvals ?? []).map((a) =>
             a.status === 'pending' ? { ...a, status: 'cancelled' as const } : a),
           stepRuns: ctx.execution.stepRuns.map((r) =>
@@ -870,6 +878,39 @@ export class WorkflowService {
     }
   }
 
+  /** Bind an agent tool approval to exactly one step/interrupt. The
+   *  functional patch merges against the latest serialized snapshot,
+   *  so parallel agent steps never overwrite each other's binding. */
+  private setAgentApproval(
+    ctx: RunContext, stepId: string, conversationId: string, approvalId: string,
+  ): Promise<void> {
+    return this.patch(ctx, (execution) => ({
+      agentApprovals: [
+        ...(execution.agentApprovals ?? []).filter((b) => b.stepId !== stepId),
+        { stepId, conversationId, approvalId },
+      ],
+    }));
+  }
+  /** Consume only this step's binding; siblings keep theirs. */
+  private clearAgentApproval(ctx: RunContext, stepId: string): Promise<void> {
+    return this.patch(ctx, (execution) => ({
+      agentApprovals: (execution.agentApprovals ?? []).filter((b) => b.stepId !== stepId),
+      agentApproval: undefined,
+    }));
+  }
+  /** The resume decision must name a workflow approval raised by this
+   *  very step; a sibling's decision can never drive this interrupt. */
+  private assertDecisionBindsStep(
+    ctx: RunContext, stepId: string, approvalId: string | undefined,
+  ): void {
+    if (!approvalId) return;
+    const record = (ctx.execution.approvals ?? []).find((a) => a.id === approvalId);
+    if (!record || record.stepId !== stepId || record.kind !== 'agent_tool_approval') {
+      throw new WorkflowStepError(
+        'Approval decision does not bind to this step; refusing to resume.');
+    }
+  }
+
   /**
    * Agent step through the real Agent Runtime (memory/RAG/tools included).
    * The run lives in a dedicated conversation owned by the execution owner.
@@ -883,23 +924,35 @@ export class WorkflowService {
   ): Promise<unknown> {
     const { organizationId, ownerId } = ctx.execution;
     const prompt = renderTemplate(step.config.prompt ?? '', state);
-    const prior = ctx.execution.agentApproval;
+    // Per-interrupt binding: this step resumes only its OWN agent
+    // approval/conversation. A parallel sibling step has its own entry
+    // and can neither consume nor overwrite this one.
+    let prior = (ctx.execution.agentApprovals ?? []).find((b) => b.stepId === step.id);
+    if (!prior && ctx.execution.agentApproval) {
+      // Legacy execution-wide binding: usable only when exactly one
+      // agent step exists (unambiguous); otherwise fail closed rather
+      // than let one step consume a sibling's approval.
+      const agentSteps = ctx.execution.definition.steps.filter((s) => s.type === 'agent');
+      if (agentSteps.length !== 1) {
+        throw new WorkflowStepError(
+          'Legacy agent approval cannot be bound safely to one step; re-run the workflow.');
+      }
+      prior = { stepId: step.id, ...ctx.execution.agentApproval };
+    }
     if (prior) {
-      const decision = interruptWorkflow<{ decision: 'approve' | 'reject' }>({
+      const decision = interruptWorkflow<{ decision: 'approve' | 'reject'; approvalId?: string }>({
         stepId: step.id, kind: 'agent_tool_approval',
         message: 'The agent requested a sensitive tool call. Approve it to continue?',
       });
-      await this.patch(ctx, { agentApproval: undefined });
+      this.assertDecisionBindsStep(ctx, step.id, decision.approvalId);
+      await this.clearAgentApproval(ctx, step.id);
       const result = await this.deps.runtime.decideApproval(
         organizationId, prior.conversationId, prior.approvalId, ownerId, ctx.role,
         decision.decision, { signal });
       if (result.approval) {
-        // Another sensitive call: pause again with the new approval.
-        await this.patch(ctx, {
-          agentApproval: {
-            conversationId: prior.conversationId, approvalId: result.approval.id,
-          },
-        });
+        // Another sensitive call: pause again with the new approval,
+        // still bound to this step only.
+        await this.setAgentApproval(ctx, step.id, prior.conversationId, result.approval.id);
         return this.runAgentStep(ctx, step, state, signal);
       }
       return {
@@ -917,22 +970,19 @@ export class WorkflowService {
       organizationId, conversation.id, ownerId, ctx.role);
     const result = await this.deps.runtime.execute(prepared, prompt, { signal });
     if (result.approval) {
-      await this.patch(ctx, {
-        agentApproval: { conversationId: conversation.id, approvalId: result.approval.id },
-      });
-      const decision = interruptWorkflow<{ decision: 'approve' | 'reject' }>({
+      await this.setAgentApproval(ctx, step.id, conversation.id, result.approval.id);
+      const decision = interruptWorkflow<{ decision: 'approve' | 'reject'; approvalId?: string }>({
         stepId: step.id, kind: 'agent_tool_approval',
         message: `The agent wants to run sensitive tool "${result.approval.toolName}". Approve it to continue?`,
         toolName: result.approval.toolName, args: result.approval.args,
       });
-      await this.patch(ctx, { agentApproval: undefined });
+      this.assertDecisionBindsStep(ctx, step.id, decision.approvalId);
+      await this.clearAgentApproval(ctx, step.id);
       const resumed = await this.deps.runtime.decideApproval(
         organizationId, conversation.id, result.approval.id, ownerId, ctx.role,
         decision.decision, { signal });
       if (resumed.approval) {
-        await this.patch(ctx, {
-          agentApproval: { conversationId: conversation.id, approvalId: resumed.approval.id },
-        });
+        await this.setAgentApproval(ctx, step.id, conversation.id, resumed.approval.id);
         return this.runAgentStep(ctx, step, state, signal);
       }
       return {

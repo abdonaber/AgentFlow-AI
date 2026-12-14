@@ -297,8 +297,13 @@ export interface WorkflowExecutionDoc {
   pendingApproval?: WorkflowPendingApproval;
   /** Internal approval records incl. LangGraph interrupt/checkpoint ids (never API-exposed raw). */
   approvals?: Array<WorkflowPendingApproval & { interruptId: string; checkpointId?: string }>;
-  /** Internal resume data for agent tool approvals (never API-exposed). */
+  /** Legacy single agent-approval resume data (pre-PR2 fix; read only
+   *  when unambiguous, never written). Never API-exposed. */
   agentApproval?: { conversationId: string; approvalId: string };
+  /** Per-step agent tool-approval bindings: each interrupt raised by an
+   *  agent step binds to that step's own conversation/approval, so a
+   *  parallel sibling can neither consume nor overwrite it. */
+  agentApprovals?: Array<{ stepId: string; conversationId: string; approvalId: string }>;
   cancelRequested: boolean;
   idempotencyKey?: string;
   rerunOf?: Types.ObjectId;
@@ -351,6 +356,7 @@ const workflowExecutionSchema = new Schema<WorkflowExecutionDoc>({
   pendingApproval: { type: Schema.Types.Mixed },
   approvals: { type: Schema.Types.Mixed, default: [] },
   agentApproval: { type: Schema.Types.Mixed },
+  agentApprovals: { type: Schema.Types.Mixed, default: [] },
   cancelRequested: { type: Boolean, default: false },
   idempotencyKey: { type: String, maxlength: 128 },
   rerunOf: { type: Schema.Types.ObjectId, ref: 'WorkflowExecution' },

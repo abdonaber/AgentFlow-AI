@@ -832,6 +832,10 @@ export type WorkflowApprovalRecord = WorkflowPendingApproval & {
   interruptId: string;
   checkpointId?: string;
 };
+/** Resume binding for ONE agent-step interrupt (never API-exposed). */
+export interface WorkflowAgentApprovalBinding {
+  stepId: string; conversationId: string; approvalId: string;
+}
 export interface WorkflowExecutionRecord {
   id: string; organizationId: string; workflowId: string; ownerId: string;
   workflowName: string; definition: WorkflowDefinition;
@@ -840,7 +844,9 @@ export interface WorkflowExecutionRecord {
   stepRuns: WorkflowStepRun[];
   pendingApproval?: WorkflowPendingApproval;
   approvals?: WorkflowApprovalRecord[];
+  /** Legacy single binding (read-only compat, see models.ts). */
   agentApproval?: { conversationId: string; approvalId: string };
+  agentApprovals?: WorkflowAgentApprovalBinding[];
   cancelRequested: boolean;
   idempotencyKey?: string;
   rerunOf?: string;
@@ -849,6 +855,7 @@ export interface WorkflowExecutionRecord {
 }
 export type WorkflowExecutionPatch = Partial<Pick<WorkflowExecutionRecord,
   'status' | 'output' | 'error' | 'stepRuns' | 'pendingApproval' | 'approvals' | 'agentApproval'
+  | 'agentApprovals'
   | 'cancelRequested' | 'startedAt' | 'finishedAt'>>;
 export interface WorkflowExecutionRepository {
   create(input: Omit<WorkflowExecutionRecord, 'id' | 'createdAt' | 'updatedAt'>): Promise<WorkflowExecutionRecord>;
@@ -865,7 +872,9 @@ export interface WorkflowExecutionRepository {
     organizationId: string, id: string, approvalId: string,
     decision: 'approve' | 'reject', decidedBy: string, now: Date,
   ): Promise<WorkflowExecutionRecord | null>;
-  /** Atomically fail an execution whose named approval has expired. */
+  /** Atomically fail an execution whose named approval has expired,
+   *  cancelling every other still-pending approval in the SAME
+   *  transition so no sibling stays decidable on a failed execution. */
   expireApproval(
     organizationId: string, id: string, approvalId: string, now: Date,
   ): Promise<WorkflowExecutionRecord | null>;
@@ -891,7 +900,8 @@ const toExecution = (e: WorkflowExecutionDoc): WorkflowExecutionRecord => ({
   workflowName: e.workflowName, definition: e.definition, status: e.status,
   input: e.input ?? '', output: e.output, error: e.error,
   stepRuns: e.stepRuns ?? [], pendingApproval: e.pendingApproval, approvals: e.approvals ?? [],
-  agentApproval: e.agentApproval, cancelRequested: e.cancelRequested ?? false,
+  agentApproval: e.agentApproval, agentApprovals: e.agentApprovals ?? [],
+  cancelRequested: e.cancelRequested ?? false,
   idempotencyKey: e.idempotencyKey,
   rerunOf: e.rerunOf ? String(e.rerunOf) : undefined,
   startedAt: e.startedAt, finishedAt: e.finishedAt,
@@ -1067,14 +1077,42 @@ export class MongooseWorkflowExecutionRepository implements WorkflowExecutionRep
           },
         },
       },
-      {
-        $set: {
-          status: 'failed', finishedAt: now,
-          error: 'Approval request expired before a decision was made.',
-          'approvals.$.status': 'expired',
+      // Aggregation pipeline: one atomic transition marks the named
+      // approval expired, cancels every other pending approval, fails
+      // the execution and drops all resume bindings together.
+      [
+        {
+          $set: {
+            status: 'failed', finishedAt: now,
+            error: 'Approval request expired before a decision was made.',
+            approvals: {
+              $map: {
+                input: { $ifNull: ['$approvals', []] },
+                as: 'a',
+                in: {
+                  $cond: [
+                    {
+                      $and: [
+                        { $eq: ['$$a.id', approvalId] },
+                        { $eq: ['$$a.status', 'pending'] },
+                      ],
+                    },
+                    { $mergeObjects: ['$$a', { status: 'expired' }] },
+                    {
+                      $cond: [
+                        { $eq: ['$$a.status', 'pending'] },
+                        { $mergeObjects: ['$$a', { status: 'cancelled' }] },
+                        '$$a',
+                      ],
+                    },
+                  ],
+                },
+              },
+            },
+          },
         },
-        $unset: { pendingApproval: '' },
-      },
+        { $unset: ['pendingApproval', 'agentApproval', 'agentApprovals'] },
+      ] as never,
       { new: true },
     ).lean();
     return e ? toExecution(e as WorkflowExecutionDoc) : null;
