@@ -378,13 +378,17 @@ export class TriggerService {
   ): Promise<{ trigger: WorkflowTrigger; webhook?: WebhookSecretOnce }> {
     const workflow = await this.deps.workflows.findById(organizationId, input.workflowId);
     if (!workflow) throw ApiError.notFound('Workflow not found');
+    // A source filter only matches internal workflow.* events; external
+    // events carry no source, so keeping one would never match.
+    const sourceWorkflowId = input.type === 'event'
+      && input.eventType?.startsWith('workflow.') ? input.sourceWorkflowId : undefined;
     let source: Awaited<ReturnType<WorkflowRepository['findById']>> = null;
-    if (input.sourceWorkflowId) {
-      source = await this.deps.workflows.findById(organizationId, input.sourceWorkflowId);
+    if (sourceWorkflowId) {
+      source = await this.deps.workflows.findById(organizationId, sourceWorkflowId);
       if (!source) throw ApiError.notFound('Source workflow not found');
     }
     if (input.type === 'event' && input.eventType?.startsWith('workflow.')
-      && !input.sourceWorkflowId) {
+      && !sourceWorkflowId) {
       throw new ApiError(422, API_ERROR_CODES.VALIDATION_ERROR,
         'workflow.* event triggers require an explicit sourceWorkflowId');
     }
@@ -422,7 +426,7 @@ export class TriggerService {
       timeZone: input.type === 'schedule' ? input.timeZone : undefined,
       nextRunAt: input.enabled ? nextRunAt : undefined,
       eventType: input.type === 'event' ? input.eventType : undefined,
-      sourceWorkflowId: input.type === 'event' ? input.sourceWorkflowId : undefined,
+      sourceWorkflowId,
       webhookTokenHash, webhookSecretCipher,
     });
     const summary = toTriggerSummary(record);
@@ -450,7 +454,19 @@ export class TriggerService {
       }
     }
     if (input.enabled === true) await this.assertCompliant(existing);
-    if (input.sourceWorkflowId) {
+    // Validate the effective type/source after the patch, so an update
+    // cannot convert a source-less trigger into workflow.* (which would
+    // be treated as legacy unfiltered) or clear the source of one.
+    const effectiveEventType = input.eventType ?? existing.eventType;
+    const effectiveSourceId = input.sourceWorkflowId === undefined
+      ? existing.sourceWorkflowId : input.sourceWorkflowId ?? undefined;
+    const isWorkflowEvent = existing.type === 'event'
+      && !!effectiveEventType?.startsWith('workflow.');
+    if (isWorkflowEvent && !effectiveSourceId) {
+      throw new ApiError(422, API_ERROR_CODES.VALIDATION_ERROR,
+        'workflow.* event triggers require an explicit sourceWorkflowId');
+    }
+    if (input.sourceWorkflowId && isWorkflowEvent) {
       const source = await this.deps.workflows.findById(organizationId, input.sourceWorkflowId);
       if (!source) throw ApiError.notFound('Source workflow not found');
       if (!hasRoleAtLeast(role, 'admin')
@@ -460,6 +476,8 @@ export class TriggerService {
     }
     const patch: Record<string, unknown> = { ...input };
     if (input.sourceWorkflowId === null) patch.sourceWorkflowId = undefined;
+    // External events have no source; drop any filter so it can match.
+    if (existing.type === 'event' && !isWorkflowEvent) patch.sourceWorkflowId = undefined;
     const cronExpression = input.cronExpression ?? existing.cronExpression;
     const timeZone = input.timeZone ?? existing.timeZone;
     const enabled = input.enabled ?? existing.enabled;
@@ -732,6 +750,18 @@ export class TriggerService {
     },
   ): Promise<TriggerEventRecord> {
     const actorId = input.actorId ?? 'system';
+    // Pre-PR3 events were keyed `event:<key>` (org-scoped, no actor).
+    // A retry of such an event must find it, not create a duplicate.
+    if (input.idempotencyKey) {
+      const legacy = await this.deps.events.findByIdempotencyKey(
+        organizationId, `event:${input.idempotencyKey}`);
+      if (legacy) {
+        if (legacy.status !== 'pending' && legacy.status !== 'failed') {
+          return toEventSummary(legacy);
+        }
+        return this.fanOutEvent(legacy, input.actorRole);
+      }
+    }
     const { event, created } = await this.deps.events.createIdempotent({
       organizationId, type: input.type,
       payload: boundPayload(input.payload),

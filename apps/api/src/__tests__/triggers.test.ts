@@ -1113,4 +1113,57 @@ describe('hardening PR3 trigger/event permissions', () => {
     expect(job.executionId).toBeUndefined();
     expect(deps.workflowTriggers.rows.get(created.body.data.trigger.id)!.enabled).toBe(false);
   });
+  it('update cannot convert to workflow.* without source; external source filter is dropped', async () => {
+    const { app, deps, a } = await twoMembers();
+    const target = await createWorkflow(app, a.headers);
+    const source = await createWorkflow(app, a.headers);
+    const created = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: target.id, name: 'Ext', type: 'event',
+      eventType: 'user.signed_up', sourceWorkflowId: source.id,
+    }).expect(201);
+    const id = created.body.data.trigger.id;
+    // External events carry no source: filter dropped at creation.
+    expect(created.body.data.trigger.sourceWorkflowId).toBeUndefined();
+    // Converting to workflow.* without a source is rejected, unchanged.
+    await request(app).patch(`/api/v1/triggers/${id}`).set(a.headers)
+      .send({ eventType: 'workflow.completed' }).expect(422);
+    expect(deps.workflowTriggers.rows.get(id)!.eventType).toBe('user.signed_up');
+    // With an explicit source it succeeds; clearing it afterwards fails.
+    await request(app).patch(`/api/v1/triggers/${id}`).set(a.headers)
+      .send({ eventType: 'workflow.completed', sourceWorkflowId: source.id }).expect(200);
+    await request(app).patch(`/api/v1/triggers/${id}`).set(a.headers)
+      .send({ sourceWorkflowId: null }).expect(422);
+    expect(deps.workflowTriggers.rows.get(id)!.sourceWorkflowId).toBe(source.id);
+    // Converting back to external drops the source filter.
+    const back = await request(app).patch(`/api/v1/triggers/${id}`).set(a.headers)
+      .send({ eventType: 'user.signed_up' }).expect(200);
+    expect(back.body.data.sourceWorkflowId).toBeUndefined();
+  });
+
+  it('legacy event idempotency key (event:<key>) is honoured, no duplicate event or jobs', async () => {
+    const { app, deps, a } = await twoMembers();
+    const wf = await createWorkflow(app, a.headers);
+    await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: wf.id, name: 'Evt', type: 'event', eventType: 'user.signed_up',
+    }).expect(201);
+    // Event recorded before PR3 under the old org-scoped key, fan-out pending.
+    const { event: legacy } = await deps.triggerEvents.createIdempotent({
+      organizationId: a.organization.id, type: 'user.signed_up', payload: { n: 1 },
+      status: 'pending', matchedTriggerIds: [], jobIds: [],
+      idempotencyKey: 'event:legacy-key-1',
+    });
+    const retry = await request(app).post('/api/v1/events').set(a.headers).send({
+      type: 'user.signed_up', payload: { n: 1 }, idempotencyKey: 'legacy-key-1',
+    }).expect(202);
+    expect(retry.body.data.id).toBe(legacy.id);
+    expect(deps.triggerEvents.rows.size).toBe(1);
+    expect(deps.triggerJobs.rows.size).toBe(1);
+    // A second retry still returns the same event without new jobs.
+    const again = await request(app).post('/api/v1/events').set(a.headers).send({
+      type: 'user.signed_up', payload: { n: 1 }, idempotencyKey: 'legacy-key-1',
+    }).expect(202);
+    expect(again.body.data.id).toBe(legacy.id);
+    expect(deps.triggerEvents.rows.size).toBe(1);
+    expect(deps.triggerJobs.rows.size).toBe(1);
+  });
 });

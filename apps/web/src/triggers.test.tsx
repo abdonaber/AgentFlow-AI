@@ -107,4 +107,36 @@ describe('TriggersPage', () => {
       expect(screen.queryByText(/whsec_test-secret/)).toBeNull();
     });
   });
+  it('shows source selector only for workflow.* events and omits it for external events', async () => {
+    seedSession();
+    const { calls } = mockFetch((call) => {
+      if (call.url.startsWith('/api/v1/triggers') && call.method === 'GET') {
+        return jsonResponse(paginated([]));
+      }
+      if (call.url.startsWith('/api/v1/workflows')) {
+        return jsonResponse(paginated([workflow]));
+      }
+      if (call.url.startsWith('/api/v1/events')) return jsonResponse(paginated([]));
+      if (call.url === '/api/v1/triggers' && call.method === 'POST') {
+        return jsonResponse({ data: { trigger: scheduleTrigger } }, 201);
+      }
+      return jsonResponse(paginated([]));
+    });
+    render(<AuthProvider><TriggersPage /></AuthProvider>);
+    await screen.findByText('New trigger');
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Ext' } });
+    fireEvent.change(screen.getByLabelText('Type'), { target: { value: 'event' } });
+    // Default event type is workflow.completed: selector visible, pick source.
+    fireEvent.change(screen.getByLabelText(/Source workflow/), { target: { value: 'wf-1' } });
+    // Switching to an external event hides the selector...
+    fireEvent.change(screen.getByLabelText('Event type'), { target: { value: 'user.signed_up' } });
+    expect(screen.queryByLabelText(/Source workflow/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /Create trigger/ }));
+    await waitFor(() => {
+      const post = calls.find((c) => c.url === '/api/v1/triggers' && c.method === 'POST');
+      expect(post?.body).toMatchObject({ type: 'event', eventType: 'user.signed_up' });
+      expect(post).toBeTruthy();
+      expect((post!.body as Record<string, unknown>).sourceWorkflowId).toBeUndefined();
+    });
+  });
 });

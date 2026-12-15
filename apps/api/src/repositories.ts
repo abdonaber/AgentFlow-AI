@@ -1445,6 +1445,8 @@ export interface TriggerEventRecordInternal {
   createdAt: Date; updatedAt: Date;
 }
 export interface TriggerEventRepository {
+  findByIdempotencyKey(organizationId: string, idempotencyKey: string):
+    Promise<TriggerEventRecordInternal | null>;
   createIdempotent(input: Omit<TriggerEventRecordInternal, 'id' | 'createdAt' | 'updatedAt'>):
     Promise<{ event: TriggerEventRecordInternal; created: boolean }>;
   update(organizationId: string, id: string, patch: Partial<Pick<TriggerEventRecordInternal,
@@ -1725,6 +1727,13 @@ export class MongooseTriggerJobRepository implements TriggerJobRepository {
 }
 
 export class MongooseTriggerEventRepository implements TriggerEventRepository {
+  async findByIdempotencyKey(organizationId: string, idempotencyKey: string) {
+    if (!isValidId(organizationId)) return null;
+    const e = await TriggerEventModel.findOne({
+      organizationId: oid(organizationId), idempotencyKey,
+    }).lean();
+    return e ? toEvent(e as TriggerEventDoc) : null;
+  }
   async createIdempotent(input: Omit<TriggerEventRecordInternal, 'id' | 'createdAt' | 'updatedAt'>) {
     try {
       const e = await TriggerEventModel.create({
