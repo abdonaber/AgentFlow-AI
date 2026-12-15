@@ -1316,4 +1316,86 @@ describe('hardening PR3 trigger/event permissions', () => {
     expect(fired.body.data.status).toBe('queued');
     expect(deps.triggerJobs.rows.size).toBe(1);
   });
+
+  it('retry of a job on a disabled trigger is rejected until re-enabled', async () => {
+    const { app, deps, a } = await twoMembers();
+    const wf = await createWorkflow(app, a.headers);
+    const created = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: wf.id, name: 'Manual', type: 'manual', enabled: false,
+    }).expect(201);
+    const id = created.body.data.trigger.id;
+    const { job } = await deps.triggerJobs.createIdempotent({
+      organizationId: a.organization.id, triggerId: id, workflowId: wf.id,
+      ownerId: a.user.id, status: 'dead_letter', source: 'manual',
+      input: 'go', attempts: 3, maxAttempts: 3,
+      runAt: new Date(Date.now() - 1000), idempotencyKey: 'retry-disabled-1',
+    });
+    // No 202 and no re-queue that would only dead-letter at claim; the
+    // job keeps its finished state and attempt count.
+    const rejected = await request(app)
+      .post(`/api/v1/trigger-jobs/${job.id}/retry`)
+      .set(a.headers).send({}).expect(409);
+    expect(rejected.body.error.message).toContain('disabled');
+    const stored = deps.triggerJobs.rows.get(job.id)!;
+    expect(stored.status).toBe('dead_letter');
+    expect(stored.attempts).toBe(3);
+    // After enabling, the same job retries normally.
+    await request(app).patch(`/api/v1/triggers/${id}`).set(a.headers)
+      .send({ enabled: true }).expect(200);
+    const retried = await request(app)
+      .post(`/api/v1/trigger-jobs/${job.id}/retry`)
+      .set(a.headers).send({}).expect(202);
+    expect(retried.body.data.status).toBe('queued');
+    expect(deps.triggerJobs.rows.get(job.id)!.attempts).toBe(0);
+  });
+
+  it('workflow trigger sourced from its own target is rejected on create and update', async () => {
+    const { app, deps, a } = await twoMembers();
+    const target = await createWorkflow(app, a.headers);
+    const source = await createWorkflow(app, a.headers);
+    // Create with source === target: fan-out could never match it.
+    await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: target.id, name: 'Self', type: 'event',
+      eventType: 'workflow.completed', sourceWorkflowId: target.id,
+    }).expect(422);
+    expect(deps.workflowTriggers.rows.size).toBe(0);
+    // A valid trigger cannot be patched into the self-sourced state.
+    const created = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: target.id, name: 'Link', type: 'event',
+      eventType: 'workflow.completed', sourceWorkflowId: source.id,
+    }).expect(201);
+    const id = created.body.data.trigger.id;
+    await request(app).patch(`/api/v1/triggers/${id}`).set(a.headers)
+      .send({ sourceWorkflowId: target.id }).expect(422);
+    expect(deps.workflowTriggers.rows.get(id)!.sourceWorkflowId).toBe(source.id);
+    // Converting an external trigger to workflow.* with itself as
+    // source is likewise rejected and leaves it unchanged.
+    const external = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: target.id, name: 'Ext', type: 'event',
+      eventType: 'user.signed_up',
+    }).expect(201);
+    await request(app).patch(`/api/v1/triggers/${external.body.data.trigger.id}`)
+      .set(a.headers)
+      .send({ eventType: 'workflow.completed', sourceWorkflowId: target.id })
+      .expect(422);
+    expect(deps.workflowTriggers.rows
+      .get(external.body.data.trigger.id)!.eventType).toBe('user.signed_up');
+    // A legacy self-sourced row can still be pure-disabled, but cannot
+    // be re-enabled or fired: compliance disables it instead.
+    const legacy = await deps.workflowTriggers.create({
+      organizationId: a.organization.id, workflowId: target.id, ownerId: a.user.id,
+      name: 'LegacySelf', type: 'event', enabled: true, input: '',
+      concurrencyPolicy: 'allow', maxAttempts: 1,
+      eventType: 'workflow.completed', sourceWorkflowId: target.id,
+    });
+    await request(app).post(`/api/v1/triggers/${legacy.id}/fire`)
+      .set(a.headers).send({}).expect(409);
+    expect(deps.workflowTriggers.rows.get(legacy.id)!.enabled).toBe(false);
+    await request(app).patch(`/api/v1/triggers/${legacy.id}`).set(a.headers)
+      .send({ enabled: false }).expect(200);
+    // Re-enable hits the compliance gate (409) before source validation.
+    await request(app).patch(`/api/v1/triggers/${legacy.id}`).set(a.headers)
+      .send({ enabled: true }).expect(409);
+    expect(deps.workflowTriggers.rows.get(legacy.id)!.enabled).toBe(false);
+  });
 });

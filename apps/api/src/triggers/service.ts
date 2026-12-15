@@ -392,6 +392,13 @@ export class TriggerService {
       throw new ApiError(422, API_ERROR_CODES.VALIDATION_ERROR,
         'workflow.* event triggers require an explicit sourceWorkflowId');
     }
+    // Fan-out skips a trigger whose target is the event source (self-
+    // loop guard), so source === target could never fire: reject the
+    // dead configuration instead of storing it.
+    if (sourceWorkflowId && sourceWorkflowId === input.workflowId) {
+      throw new ApiError(422, API_ERROR_CODES.VALIDATION_ERROR,
+        'workflow.* event trigger source must differ from its target workflow');
+    }
     // Precise ownership rule: a regular user creates only on a target
     // they own, and must own the source too when one is named. Owning
     // the source alone never grants a trigger on another's target;
@@ -468,6 +475,14 @@ export class TriggerService {
     if (!disableOnly && isWorkflowEvent && !effectiveSourceId) {
       throw new ApiError(422, API_ERROR_CODES.VALIDATION_ERROR,
         'workflow.* event triggers require an explicit sourceWorkflowId');
+    }
+    // Same dead configuration as at creation (source === target never
+    // matches fan-out); a pure disable of a legacy self-sourced row
+    // stays exempt so it can always be switched off.
+    if (!disableOnly && isWorkflowEvent
+      && effectiveSourceId === existing.workflowId) {
+      throw new ApiError(422, API_ERROR_CODES.VALIDATION_ERROR,
+        'workflow.* event trigger source must differ from its target workflow');
     }
     if (input.sourceWorkflowId && isWorkflowEvent) {
       const source = await this.deps.workflows.findById(organizationId, input.sourceWorkflowId);
@@ -587,6 +602,13 @@ export class TriggerService {
    *  never executed. */
   private async compliance(trigger: WorkflowTriggerRecord): Promise<
     { ok: true; ownerRole: Role } | { ok: false; reason: string }> {
+    // Legacy self-sourced workflow.* row: fan-out can never match it,
+    // so it is non-compliant for every owner (admin included) and is
+    // disabled instead of executed through any other path.
+    if (trigger.sourceWorkflowId
+      && trigger.sourceWorkflowId === trigger.workflowId) {
+      return { ok: false, reason: 'Trigger source is its own target workflow' };
+    }
     const membership = await this.membershipOf(trigger.organizationId, trigger.ownerId);
     if (!membership) return { ok: false, reason: 'Trigger owner is no longer a member' };
     if (hasRoleAtLeast(membership.role, 'admin')) return { ok: true, ownerRole: membership.role };
@@ -981,6 +1003,14 @@ export class TriggerService {
     if (!job) throw ApiError.notFound('Trigger job not found');
     const trigger = await this.requireTrigger(organizationId, job.triggerId);
     this.assertCanModify(trigger, userId, role);
+    // Reject before re-queueing, like manual fire: a retried job on a
+    // disabled trigger would only dead-letter at claim time, so a 202
+    // would promise a run that can never happen. The job stays in its
+    // finished state and can be retried once the trigger is enabled.
+    if (!trigger.enabled) {
+      throw new ApiError(409, API_ERROR_CODES.CONFLICT,
+        'Trigger is disabled; enable it before retrying.');
+    }
     await this.assertCompliant(trigger);
     if (!['dead_letter', 'failed', 'skipped', 'cancelled'].includes(job.status)) {
       throw new ApiError(409, API_ERROR_CODES.CONFLICT,

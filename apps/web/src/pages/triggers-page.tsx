@@ -120,8 +120,11 @@ export function TriggersPage() {
       cronExpression: type === 'schedule' ? cronExpression.trim() : undefined,
       timeZone: type === 'schedule' ? timeZone : undefined,
       eventType: type === 'event' ? eventType.trim() : undefined,
+      // Source must differ from the target (fan-out skips self-events,
+      // so source === target could never fire; the API rejects it).
       sourceWorkflowId: type === 'event' && eventType.trim().startsWith('workflow.')
-        && sourceWorkflowId ? sourceWorkflowId : undefined,
+        && sourceWorkflowId && sourceWorkflowId !== workflowId
+        ? sourceWorkflowId : undefined,
     });
     setIssuedSecret(result.webhook ?? null);
     setSelectedId(result.trigger.id);
@@ -240,10 +243,12 @@ export function TriggersPage() {
                 {eventType.trim().startsWith('workflow.') && (
                   <>
                     <Label htmlFor="trigger-source">Source workflow (required for workflow.*)</Label>
-                    <Select id="trigger-source" value={sourceWorkflowId}
+                    <Select id="trigger-source"
+                      value={sourceWorkflowId === workflowId ? '' : sourceWorkflowId}
                       onChange={(e) => setSourceWorkflowId(e.target.value)}>
                       <option value="">Select source workflow…</option>
-                      {workflows.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+                      {workflows.filter((w) => w.id !== workflowId)
+                        .map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
                     </Select>
                   </>
                 )}
@@ -373,7 +378,11 @@ export function TriggersPage() {
                 </span>
                 {job.lastError && <span className="text-destructive">{job.lastError}</span>}
                 {['dead_letter', 'failed', 'skipped', 'cancelled'].includes(job.status) && (
-                  <Button size="sm" variant="outline" disabled={busy}
+                  <Button size="sm" variant="outline"
+                    disabled={busy
+                      || triggers.find((t) => t.id === selectedId)?.enabled === false}
+                    title={triggers.find((t) => t.id === selectedId)?.enabled === false
+                      ? 'Enable the trigger before retrying' : undefined}
                     onClick={() => act(async () => { await retryTriggerJob(job.id); },
                       'Job re-queued.')}>
                     Retry

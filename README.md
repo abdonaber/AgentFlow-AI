@@ -237,9 +237,12 @@ event never disables a valid trigger. Job execution revalidates membership, role
 and ownership at the dispatch point; legacy non-compliant triggers are
 disabled instead of executed, and trigger input/jobs/event payloads are
 visible only to the trigger owner, the actor, or an admin (including
-disable-only PATCH responses). Manual fire on a disabled trigger is
-rejected before enqueueing instead of queueing a job that would only
-dead-letter.
+disable-only PATCH responses). Manual fire and job retry on a disabled
+trigger are rejected before enqueueing/re-queueing instead of queueing
+a job that would only dead-letter. A workflow.* trigger whose source is
+its own target is rejected at create/update (fan-out skips self-events,
+so it could never fire; the source selector omits the target), and a
+legacy self-sourced row is disabled instead of executed.
 
 ### Triggers & scheduling (Phase 6)
 
@@ -593,7 +596,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-306 tests pass locally (vitest, 21 files).
+309 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

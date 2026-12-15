@@ -114,7 +114,9 @@ describe('TriggersPage', () => {
         return jsonResponse(paginated([]));
       }
       if (call.url.startsWith('/api/v1/workflows')) {
-        return jsonResponse(paginated([workflow]));
+        return jsonResponse(paginated([
+          workflow, { ...workflow, id: 'wf-2', name: 'Source flow' },
+        ]));
       }
       if (call.url.startsWith('/api/v1/events')) return jsonResponse(paginated([]));
       if (call.url === '/api/v1/triggers' && call.method === 'POST') {
@@ -126,8 +128,14 @@ describe('TriggersPage', () => {
     await screen.findByText('New trigger');
     fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Ext' } });
     fireEvent.change(screen.getByLabelText('Type'), { target: { value: 'event' } });
-    // Default event type is workflow.completed: selector visible, pick source.
-    fireEvent.change(screen.getByLabelText(/Source workflow/), { target: { value: 'wf-1' } });
+    // Default event type is workflow.completed: selector visible. The
+    // target workflow itself is not offered as a source (source ===
+    // target could never fire); pick the other workflow.
+    const sourceSelect = screen.getByLabelText(/Source workflow/) as HTMLSelectElement;
+    const optionValues = [...sourceSelect.options].map((o) => o.value);
+    expect(optionValues).not.toContain('wf-1');
+    expect(optionValues).toContain('wf-2');
+    fireEvent.change(sourceSelect, { target: { value: 'wf-2' } });
     // Switching to an external event hides the selector...
     fireEvent.change(screen.getByLabelText('Event type'), { target: { value: 'user.signed_up' } });
     expect(screen.queryByLabelText(/Source workflow/)).toBeNull();
@@ -161,5 +169,33 @@ describe('TriggersPage', () => {
     expect(fireButtons).toHaveLength(2);
     expect((fireButtons[0] as HTMLButtonElement).disabled).toBe(false);
     expect((fireButtons[1] as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('disables Retry for a job whose trigger is disabled', async () => {
+    seedSession();
+    const job = {
+      id: 'job-1', organizationId: TEST_ORG.id, triggerId: 'tr-2',
+      workflowId: 'wf-1', status: 'dead_letter', source: 'manual',
+      input: '', attempts: 3, maxAttempts: 3,
+      runAt: '2026-12-13T05:00:00.000Z',
+      createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+    mockFetch((call) => {
+      if (call.url.includes('/jobs')) return jsonResponse(paginated([job]));
+      if (call.url.startsWith('/api/v1/triggers') && call.method === 'GET') {
+        return jsonResponse(paginated([
+          { ...scheduleTrigger, id: 'tr-2', name: 'Paused run', enabled: false },
+        ]));
+      }
+      if (call.url.startsWith('/api/v1/workflows')) {
+        return jsonResponse(paginated([workflow]));
+      }
+      if (call.url.startsWith('/api/v1/events')) return jsonResponse(paginated([]));
+      return jsonResponse(paginated([]));
+    });
+    render(<AuthProvider><TriggersPage /></AuthProvider>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Paused run' }));
+    const retry = await screen.findByRole('button', { name: 'Retry' });
+    expect((retry as HTMLButtonElement).disabled).toBe(true);
   });
 });
