@@ -1140,6 +1140,32 @@ describe('hardening PR3 trigger/event permissions', () => {
     expect(back.body.data.sourceWorkflowId).toBeUndefined();
   });
 
+  it('legacy source-less workflow.* trigger can be disabled with a pure {enabled:false} patch only', async () => {
+    const { app, deps, a } = await twoMembers();
+    const target = await createWorkflow(app, a.headers);
+    // Pre-PR3 row seeded directly: workflow.* with no sourceWorkflowId.
+    const legacy = await deps.workflowTriggers.create({
+      organizationId: a.organization.id, workflowId: target.id, ownerId: a.user.id,
+      name: 'LegacyUnfiltered', type: 'event', enabled: true, input: '',
+      concurrencyPolicy: 'skip_if_running', maxAttempts: 1,
+      eventType: 'workflow.completed',
+    });
+    // A non-pure patch still hits source validation and changes nothing.
+    await request(app).patch(`/api/v1/triggers/${legacy.id}`).set(a.headers)
+      .send({ enabled: false, name: 'rename' }).expect(422);
+    expect(deps.workflowTriggers.rows.get(legacy.id)!.enabled).toBe(true);
+    expect(deps.workflowTriggers.rows.get(legacy.id)!.name).toBe('LegacyUnfiltered');
+    // Pure disable succeeds.
+    const disabled = await request(app).patch(`/api/v1/triggers/${legacy.id}`)
+      .set(a.headers).send({ enabled: false }).expect(200);
+    expect(disabled.body.data.enabled).toBe(false);
+    expect(deps.workflowTriggers.rows.get(legacy.id)!.enabled).toBe(false);
+    // Re-enabling without a source is still rejected.
+    await request(app).patch(`/api/v1/triggers/${legacy.id}`).set(a.headers)
+      .send({ enabled: true }).expect(422);
+    expect(deps.workflowTriggers.rows.get(legacy.id)!.enabled).toBe(false);
+  });
+
   it('legacy event retry is bound to its original actor; actorless or mismatched rows are neither returned nor resumed', async () => {
     const { app, deps, a, b, bHeaders } = await twoMembers();
     const wfA = await createWorkflow(app, a.headers);

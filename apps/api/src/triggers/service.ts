@@ -457,12 +457,15 @@ export class TriggerService {
     // Validate the effective type/source after the patch, so an update
     // cannot convert a source-less trigger into workflow.* (which would
     // be treated as legacy unfiltered) or clear the source of one.
+    // A pure disable is exempt: a legacy source-less workflow.* trigger
+    // must remain disable-able ({ enabled: false } only) even though it
+    // could not be created or otherwise modified in that state.
     const effectiveEventType = input.eventType ?? existing.eventType;
     const effectiveSourceId = input.sourceWorkflowId === undefined
       ? existing.sourceWorkflowId : input.sourceWorkflowId ?? undefined;
     const isWorkflowEvent = existing.type === 'event'
       && !!effectiveEventType?.startsWith('workflow.');
-    if (isWorkflowEvent && !effectiveSourceId) {
+    if (!disableOnly && isWorkflowEvent && !effectiveSourceId) {
       throw new ApiError(422, API_ERROR_CODES.VALIDATION_ERROR,
         'workflow.* event triggers require an explicit sourceWorkflowId');
     }
