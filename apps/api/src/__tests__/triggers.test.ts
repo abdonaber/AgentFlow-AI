@@ -1436,4 +1436,48 @@ describe('hardening PR3 trigger/event permissions', () => {
       .send({ enabled: true }).expect(409);
     expect(deps.workflowTriggers.rows.get(legacy.id)!.enabled).toBe(false);
   });
+
+  it('authorized retry adopts an event job whose original actor lost permission', async () => {
+    const { app, deps, triggers, a, b, bHeaders } = await twoMembers();
+    const wf = await createWorkflow(app, a.headers);
+    const created = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: wf.id, name: 'Evt', type: 'event', eventType: 'user.signed_up',
+    }).expect(201);
+    const id = created.body.data.trigger.id;
+    // Dead-lettered event job whose original actor B is now only a
+    // member (not trigger owner, not admin): dispatch would reject it.
+    const { job } = await deps.triggerJobs.createIdempotent({
+      organizationId: a.organization.id, triggerId: id, workflowId: wf.id,
+      ownerId: a.user.id, actorId: b.user.id, status: 'dead_letter',
+      source: 'event', input: 'go', attempts: 3, maxAttempts: 3,
+      runAt: new Date(Date.now() - 1000), idempotencyKey: 'retry-adopt-1',
+    });
+    // B cannot retry (not owner/admin) and the actor is untouched.
+    await request(app).post(`/api/v1/trigger-jobs/${job.id}/retry`)
+      .set(bHeaders).send({}).expect(403);
+    expect(deps.triggerJobs.rows.get(job.id)!.actorId).toBe(b.user.id);
+    expect(deps.triggerJobs.rows.get(job.id)!.status).toBe('dead_letter');
+    // Owner A retries: the job is adopted by A at re-queue time, so it
+    // dispatches instead of dead-lettering on the stale actor.
+    const retried = await request(app)
+      .post(`/api/v1/trigger-jobs/${job.id}/retry`)
+      .set(a.headers).send({}).expect(202);
+    expect(retried.body.data.status).toBe('queued');
+    expect(deps.triggerJobs.rows.get(job.id)!.actorId).toBe(a.user.id);
+    await triggers.tick();
+    expect(deps.triggerJobs.rows.get(job.id)!.status).toBe('succeeded');
+    expect([...deps.workflowExecutions.rows.values()]).toHaveLength(1);
+    // A legacy actorless event job is not adoptable: retry is rejected
+    // before any success, and the job stays dead-lettered.
+    const { job: legacyJob } = await deps.triggerJobs.createIdempotent({
+      organizationId: a.organization.id, triggerId: id, workflowId: wf.id,
+      ownerId: a.user.id, status: 'dead_letter', source: 'event',
+      input: 'go', attempts: 3, maxAttempts: 3,
+      runAt: new Date(Date.now() - 1000), idempotencyKey: 'retry-legacy-1',
+    });
+    await request(app).post(`/api/v1/trigger-jobs/${legacyJob.id}/retry`)
+      .set(a.headers).send({}).expect(409);
+    expect(deps.triggerJobs.rows.get(legacyJob.id)!.status).toBe('dead_letter');
+    expect(deps.triggerJobs.rows.get(legacyJob.id)!.actorId).toBeUndefined();
+  });
 });

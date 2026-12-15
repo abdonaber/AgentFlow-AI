@@ -1411,7 +1411,7 @@ export interface TriggerJobRecord {
   finishedAt?: Date; createdAt: Date; updatedAt: Date;
 }
 export type TriggerJobPatch = Partial<Pick<TriggerJobRecord,
-  'status' | 'attempts' | 'runAt' | 'leaseUntil' | 'executionId' | 'lastError' | 'finishedAt'>>;
+  'status' | 'attempts' | 'runAt' | 'leaseUntil' | 'executionId' | 'lastError' | 'finishedAt' | 'actorId'>>;
 export interface TriggerJobRepository {
   /** Idempotent create: an existing (org, idempotencyKey) returns the
    *  existing job with created=false instead of duplicating. */

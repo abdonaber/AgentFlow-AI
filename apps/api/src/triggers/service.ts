@@ -1036,9 +1036,25 @@ export class TriggerService {
       throw new ApiError(409, API_ERROR_CODES.CONFLICT,
         'Only a finished unsuccessful job can be retried.');
     }
+    // A pre-PR3 event job has no verifiable actor; an authorized retry
+    // must not adopt it into dispatchability. Reject before re-queueing
+    // instead of returning success for a job that would dead-letter.
+    if (job.source === 'event' && !job.actorId) {
+      throw new ApiError(409, API_ERROR_CODES.CONFLICT,
+        'Legacy event job has no verifiable actor and cannot be retried.');
+    }
     const updated = await this.deps.jobs.update(organizationId, jobId, {
       status: 'queued', attempts: 0, runAt: this.now(),
       leaseUntil: undefined, lastError: undefined, finishedAt: undefined,
+      // An authorized retry (trigger owner/admin, checked above) adopts
+      // an event job whose original actor may since have lost the
+      // permission that made it dispatchable. Without this the retry
+      // would return success and then dead-letter at the execution
+      // point on the stale actor. The new actor is still revalidated
+      // at dispatch, so a later revocation still fails closed. System
+      // (internal workflow.*) jobs keep their system actor.
+      ...(job.source === 'event' && job.actorId !== 'system'
+        ? { actorId: userId } : {}),
     });
     return toJobSummary(updated ?? job);
   }

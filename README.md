@@ -239,7 +239,11 @@ disabled instead of executed, and trigger input/jobs/event payloads are
 visible only to the trigger owner, the actor, or an admin (including
 disable-only PATCH responses). Manual fire and job retry on a disabled
 trigger are rejected before enqueueing/re-queueing instead of queueing
-a job that would only dead-letter. A workflow.* trigger whose source is
+a job that would only dead-letter. An authorized retry (trigger
+owner/admin) adopts an event job whose original actor has since lost
+permission — the actor is updated to the retrying user at re-queue time
+and revalidated at dispatch — while a legacy actorless event job cannot
+be retried at all. A workflow.* trigger whose source is
 its own target is rejected at create/update (fan-out skips self-events,
 so it could never fire; the source selector omits the target), and a
 legacy self-sourced row is disabled instead of executed.
