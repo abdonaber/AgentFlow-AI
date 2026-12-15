@@ -139,4 +139,27 @@ describe('TriggersPage', () => {
       expect((post!.body as Record<string, unknown>).sourceWorkflowId).toBeUndefined();
     });
   });
+
+  it('disables Fire now for a disabled trigger', async () => {
+    seedSession();
+    mockFetch((call) => {
+      if (call.url.startsWith('/api/v1/triggers') && call.method === 'GET') {
+        return jsonResponse(paginated([
+          scheduleTrigger,
+          { ...scheduleTrigger, id: 'tr-2', name: 'Paused run', enabled: false },
+        ]));
+      }
+      if (call.url.startsWith('/api/v1/workflows')) {
+        return jsonResponse(paginated([workflow]));
+      }
+      if (call.url.startsWith('/api/v1/events')) return jsonResponse(paginated([]));
+      return jsonResponse(paginated([]));
+    });
+    render(<AuthProvider><TriggersPage /></AuthProvider>);
+    expect(await screen.findByText('Paused run')).toBeTruthy();
+    const fireButtons = screen.getAllByRole('button', { name: /Fire now/ });
+    expect(fireButtons).toHaveLength(2);
+    expect((fireButtons[0] as HTMLButtonElement).disabled).toBe(false);
+    expect((fireButtons[1] as HTMLButtonElement).disabled).toBe(true);
+  });
 });

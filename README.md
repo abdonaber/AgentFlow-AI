@@ -236,7 +236,10 @@ authority is the trigger itself, are unaffected), and an unauthorized
 event never disables a valid trigger. Job execution revalidates membership, role
 and ownership at the dispatch point; legacy non-compliant triggers are
 disabled instead of executed, and trigger input/jobs/event payloads are
-visible only to the trigger owner, the actor, or an admin.
+visible only to the trigger owner, the actor, or an admin (including
+disable-only PATCH responses). Manual fire on a disabled trigger is
+rejected before enqueueing instead of queueing a job that would only
+dead-letter.
 
 ### Triggers & scheduling (Phase 6)
 
@@ -590,7 +593,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-303 tests pass locally (vitest, 21 files).
+306 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

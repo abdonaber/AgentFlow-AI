@@ -317,7 +317,8 @@ export function TriggersPage() {
                   <div className="mt-1 text-xs text-destructive">{trigger.lastError}</div>
                 )}
                 <div className="mt-2 flex flex-wrap gap-2">
-                  <Button size="sm" variant="outline" disabled={busy}
+                  <Button size="sm" variant="outline" disabled={busy || !trigger.enabled}
+                    title={trigger.enabled ? undefined : 'Enable the trigger before firing'}
                     onClick={() => act(async () => {
                       await fireTrigger(trigger.id);
                     }, 'Firing queued.')}>

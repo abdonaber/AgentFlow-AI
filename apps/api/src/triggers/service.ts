@@ -494,7 +494,11 @@ export class TriggerService {
       }
     }
     const updated = await this.deps.triggers.update(organizationId, id, patch);
-    return toTriggerSummary(updated ?? existing);
+    // Same masking as GET/list: a target/source owner doing a
+    // disable-only PATCH is neither trigger owner nor admin, so the
+    // response must not leak input/lastError.
+    const result = updated ?? existing;
+    return toTriggerSummary(result, this.canReadSensitive(result, userId, role));
   }
 
   async delete(
@@ -623,6 +627,14 @@ export class TriggerService {
   ): Promise<TriggerJob> {
     const trigger = await this.requireTrigger(organizationId, id);
     this.assertCanModify(trigger, userId, role);
+    // Reject before enqueueing: a queued manual job on a disabled
+    // trigger would only dead-letter at claim time, so a 202 would
+    // promise a run that can never happen. (Jobs enqueued while
+    // enabled and claimed after a disable still dead-letter there.)
+    if (!trigger.enabled) {
+      throw new ApiError(409, API_ERROR_CODES.CONFLICT,
+        'Trigger is disabled; enable it before firing.');
+    }
     await this.assertCompliant(trigger);
     const { job } = await this.enqueue(trigger, {
       source: 'manual', actorId: userId,

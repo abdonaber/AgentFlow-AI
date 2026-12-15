@@ -1263,4 +1263,57 @@ describe('hardening PR3 trigger/event permissions', () => {
     expect(deps.triggerJobs.rows.get(hookJob.id)!.status).toBe('succeeded');
     expect([...deps.workflowExecutions.rows.values()]).toHaveLength(2);
   });
+
+  it('disable-only PATCH response masks input/lastError for non-owner target/source owners', async () => {
+    const { app, deps, a, bHeaders } = await twoMembers();
+    const targetA = await createWorkflow(app, a.headers);
+    const sourceB = await createWorkflow(app, bHeaders);
+    const created = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: targetA.id, name: 'Link', type: 'event', input: 'secret-input',
+      eventType: 'workflow.completed', sourceWorkflowId: sourceB.id,
+    }).expect(201);
+    const id = created.body.data.trigger.id;
+    deps.workflowTriggers.rows.get(id)!.lastError = 'secret-error-detail';
+    // B (source owner, neither trigger owner nor admin) disables: the
+    // PATCH response is masked exactly like GET/list.
+    const disabled = await request(app).patch(`/api/v1/triggers/${id}`)
+      .set(bHeaders).send({ enabled: false }).expect(200);
+    expect(disabled.body.data.enabled).toBe(false);
+    expect(disabled.body.data.input).toBe('');
+    expect(disabled.body.data.lastError).toBeUndefined();
+    expect(JSON.stringify(disabled.body)).not.toContain('secret-input');
+    expect(JSON.stringify(disabled.body)).not.toContain('secret-error-detail');
+    // The stored values are untouched, and the owner still sees them.
+    const ownerView = await request(app).get(`/api/v1/triggers/${id}`)
+      .set(a.headers).expect(200);
+    expect(ownerView.body.data.input).toBe('secret-input');
+    expect(ownerView.body.data.lastError).toBe('secret-error-detail');
+    // An owner PATCH response stays unmasked.
+    const ownerPatch = await request(app).patch(`/api/v1/triggers/${id}`)
+      .set(a.headers).send({ enabled: false }).expect(200);
+    expect(ownerPatch.body.data.input).toBe('secret-input');
+    expect(ownerPatch.body.data.lastError).toBe('secret-error-detail');
+  });
+
+  it('manual fire on a disabled trigger is rejected before enqueueing', async () => {
+    const { app, deps, a } = await twoMembers();
+    const wf = await createWorkflow(app, a.headers);
+    const created = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: wf.id, name: 'Manual', type: 'manual', enabled: false,
+    }).expect(201);
+    const id = created.body.data.trigger.id;
+    // No 202 and no queued job that would only dead-letter at claim.
+    const rejected = await request(app).post(`/api/v1/triggers/${id}/fire`)
+      .set(a.headers).send({ idempotencyKey: 'fire-key-1' }).expect(409);
+    expect(rejected.body.error.message).toContain('disabled');
+    expect(deps.triggerJobs.rows.size).toBe(0);
+    // After enabling, the same idempotency key fires normally (the
+    // rejection consumed nothing).
+    await request(app).patch(`/api/v1/triggers/${id}`).set(a.headers)
+      .send({ enabled: true }).expect(200);
+    const fired = await request(app).post(`/api/v1/triggers/${id}/fire`)
+      .set(a.headers).send({ idempotencyKey: 'fire-key-1' }).expect(202);
+    expect(fired.body.data.status).toBe('queued');
+    expect(deps.triggerJobs.rows.size).toBe(1);
+  });
 });
