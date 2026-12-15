@@ -1229,6 +1229,44 @@ describe('hardening PR3 trigger/event permissions', () => {
       .filter((j) => j.triggerId === trigA.body.data.trigger.id)).toHaveLength(1);
   });
 
+  it('actor-scoped key colliding with a planted legacy row never returns or resumes it', async () => {
+    const { app, deps, a, b, bHeaders } = await twoMembers();
+    const wfA = await createWorkflow(app, a.headers);
+    const trigA = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: wfA.id, name: 'EvtA', type: 'event', eventType: 'user.signed_up',
+    }).expect(201);
+    const wfB = await createWorkflow(app, bHeaders);
+    const trigB = await request(app).post('/api/v1/triggers').set(bHeaders).send({
+      workflowId: wfB.id, name: 'EvtB', type: 'event', eventType: 'user.signed_up',
+    }).expect(201);
+    // Pre-PR3 row planted under a client key `<bUserId>:planted-key`,
+    // stored as `event:<bUserId>:planted-key` — exactly B's new
+    // actor-scoped key for `planted-key`. Actorless, pending, secret.
+    const { event: planted } = await deps.triggerEvents.createIdempotent({
+      organizationId: a.organization.id, type: 'user.signed_up',
+      payload: { secret: 'planted' }, status: 'pending',
+      matchedTriggerIds: [], jobIds: [],
+      idempotencyKey: `event:${b.user.id}:planted-key`,
+    });
+    const first = await request(app).post('/api/v1/events').set(bHeaders).send({
+      type: 'user.signed_up', payload: { n: 1 }, idempotencyKey: 'planted-key',
+    }).expect(202);
+    expect(first.body.data.id).not.toBe(planted.id);
+    expect(first.body.data.payload).toEqual({ n: 1 });
+    expect(first.body.data.actorId).toBe(b.user.id);
+    expect(first.body.data.matchedTriggerIds).toEqual([trigB.body.data.trigger.id]);
+    expect(deps.triggerEvents.rows.get(planted.id)!.status).toBe('pending');
+    expect([...deps.triggerJobs.rows.values()]
+      .filter((j) => j.triggerId === trigA.body.data.trigger.id)).toHaveLength(0);
+    // Retry deterministically reaches B's own row, no duplicate jobs.
+    const retry = await request(app).post('/api/v1/events').set(bHeaders).send({
+      type: 'user.signed_up', payload: { n: 1 }, idempotencyKey: 'planted-key',
+    }).expect(202);
+    expect(retry.body.data.id).toBe(first.body.data.id);
+    expect([...deps.triggerJobs.rows.values()]
+      .filter((j) => j.triggerId === trigB.body.data.trigger.id)).toHaveLength(1);
+  });
+
   it('actorless legacy event job dead-letters unverifiable; schedule/webhook jobs without actor still run', async () => {
     const { app, deps, triggers, a } = await twoMembers();
     const wf = await createWorkflow(app, a.headers);

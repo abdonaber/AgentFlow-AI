@@ -812,21 +812,41 @@ export class TriggerService {
         return this.fanOutEvent(legacy, input.actorRole);
       }
     }
-    const { event, created } = await this.deps.events.createIdempotent({
-      organizationId, type: input.type,
-      payload: boundPayload(input.payload),
-      sourceWorkflowId: input.sourceWorkflowId, actorId,
-      // Pending until fan-out completes: if the process dies or the
-      // fan-out fails partway, an idempotent retry resumes it instead
-      // of returning a half-dispatched event as final.
-      status: 'pending', matchedTriggerIds: [], jobIds: [],
-      idempotencyKey: input.idempotencyKey
-        ? `event:${actorId}:${input.idempotencyKey}` : undefined,
-    });
-    if (!created && event.status !== 'pending' && event.status !== 'failed') {
-      return toEventSummary(event);
+    // The actor-scoped key can still collide with a pre-PR3 row: a
+    // legacy client key of `<userId>:<key>` was stored as
+    // `event:<userId>:<key>`, exactly the actor-scoped form for that
+    // user. Never return or resume a row whose recorded actor is not
+    // the caller (actorless rows included) — that would leak its
+    // payload/job ids. On such a collision, fall through to a
+    // versioned namespace; planted legacy rows persist, so retries
+    // deterministically reach the same namespace.
+    for (let version = 1; ; version += 1) {
+      const { event, created } = await this.deps.events.createIdempotent({
+        organizationId, type: input.type,
+        payload: boundPayload(input.payload),
+        sourceWorkflowId: input.sourceWorkflowId, actorId,
+        // Pending until fan-out completes: if the process dies or the
+        // fan-out fails partway, an idempotent retry resumes it instead
+        // of returning a half-dispatched event as final.
+        status: 'pending', matchedTriggerIds: [], jobIds: [],
+        idempotencyKey: input.idempotencyKey
+          ? (version === 1
+            ? `event:${actorId}:${input.idempotencyKey}`
+            : `event:v${version}:${actorId}:${input.idempotencyKey}`)
+          : undefined,
+      });
+      if (!created && event.actorId !== actorId) {
+        if (version >= 9) {
+          throw new ApiError(409, API_ERROR_CODES.CONFLICT,
+            'Idempotency key collides with existing events; use a new key');
+        }
+        continue;
+      }
+      if (!created && event.status !== 'pending' && event.status !== 'failed') {
+        return toEventSummary(event);
+      }
+      return this.fanOutEvent(event, input.actorRole);
     }
-    return this.fanOutEvent(event, input.actorRole);
   }
 
   /**
