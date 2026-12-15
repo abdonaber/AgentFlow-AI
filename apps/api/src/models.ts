@@ -440,7 +440,7 @@ export interface WorkflowTriggerDoc {
 }
 export interface TriggerJobDoc {
   _id: Types.ObjectId; organizationId: Types.ObjectId; triggerId: Types.ObjectId;
-  workflowId: Types.ObjectId; ownerId: Types.ObjectId;
+  workflowId: Types.ObjectId; ownerId: Types.ObjectId; actorId?: string;
   status: TriggerJobStatus; source: TriggerType;
   input: string; attempts: number; maxAttempts: number;
   runAt: Date; leaseUntil?: Date; executionId?: Types.ObjectId; eventId?: Types.ObjectId;
@@ -449,7 +449,7 @@ export interface TriggerJobDoc {
 }
 export interface TriggerEventDoc {
   _id: Types.ObjectId; organizationId: Types.ObjectId; type: string;
-  payload: Record<string, unknown>; sourceWorkflowId?: Types.ObjectId;
+  payload: Record<string, unknown>; sourceWorkflowId?: Types.ObjectId; actorId?: string;
   status: 'pending' | 'processed' | 'no_matching_triggers' | 'failed';
   matchedTriggerIds: Types.ObjectId[]; jobIds: Types.ObjectId[];
   idempotencyKey?: string; error?: string;
@@ -493,6 +493,7 @@ const triggerJobSchema = new Schema<TriggerJobDoc>({
   triggerId: { type: Schema.Types.ObjectId, ref: 'WorkflowTrigger', required: true },
   workflowId: { type: Schema.Types.ObjectId, ref: 'Workflow', required: true },
   ownerId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+  actorId: { type: String, maxlength: 64 },
   status: {
     type: String,
     enum: ['queued', 'running', 'succeeded', 'failed', 'dead_letter', 'skipped', 'cancelled'],
@@ -520,6 +521,7 @@ const triggerEventSchema = new Schema<TriggerEventDoc>({
   type: { type: String, required: true, maxlength: 120 },
   payload: { type: Schema.Types.Mixed, default: {} },
   sourceWorkflowId: { type: Schema.Types.ObjectId, ref: 'Workflow' },
+  actorId: { type: String, maxlength: 64 },
   status: { type: String, enum: ['pending', 'processed', 'no_matching_triggers', 'failed'], required: true },
   matchedTriggerIds: { type: [Schema.Types.ObjectId], default: [] },
   jobIds: { type: [Schema.Types.ObjectId], default: [] },

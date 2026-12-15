@@ -338,12 +338,13 @@ describe('event triggers and dispatcher', () => {
     const { app, deps, triggers } = makeApp();
     const user = await registerUser(app, 'selfloop@example.com', 'Loop Org');
     const workflow = await createWorkflow(app, user.headers);
-    // No sourceWorkflowId — exactly what the UI creates by default.
-    await request(app).post('/api/v1/triggers').set(user.headers)
-      .send({
-        workflowId: workflow.id, name: 'Self', type: 'event',
-        eventType: 'workflow.completed',
-      }).expect(201);
+    // Legacy unfiltered trigger seeded directly (new API requires source).
+    await deps.workflowTriggers.create({
+      organizationId: user.organization.id, workflowId: workflow.id,
+      ownerId: user.user.id, name: 'Self', type: 'event', enabled: true,
+      input: '', concurrencyPolicy: 'skip_if_running', maxAttempts: 3,
+      eventType: 'workflow.completed',
+    });
     const run = await request(app).post(`/api/v1/workflows/${workflow.id}/run`)
       .set(user.headers).send({ input: 'go' }).expect(202);
     await waitExecution(app, user.headers, run.body.data.id);
@@ -364,11 +365,12 @@ describe('event triggers and dispatcher', () => {
       edges: [edge('start', 'calc'), edge('calc', 'end')],
     };
     const workflow = await createWorkflow(app, user.headers, failing);
-    await request(app).post('/api/v1/triggers').set(user.headers)
-      .send({
-        workflowId: workflow.id, name: 'SelfFail', type: 'event',
-        eventType: 'workflow.failed',
-      }).expect(201);
+    await deps.workflowTriggers.create({
+      organizationId: user.organization.id, workflowId: workflow.id,
+      ownerId: user.user.id, name: 'SelfFail', type: 'event', enabled: true,
+      input: '', concurrencyPolicy: 'skip_if_running', maxAttempts: 3,
+      eventType: 'workflow.failed',
+    });
     const run = await request(app).post(`/api/v1/workflows/${workflow.id}/run`)
       .set(user.headers).send({ input: 'go' }).expect(202);
     const execution = await waitExecution(app, user.headers, run.body.data.id);
@@ -634,7 +636,7 @@ describe('trigger concurrency, fan-out recovery and deletion regressions', () =>
       organizationId: user.organization.id, type: 'user.signed_up',
       payload: { input: 'welcome' }, status: 'pending',
       matchedTriggerIds: [res.body.data.trigger.id], jobIds: [],
-      idempotencyKey: 'event:crash-key-1',
+      idempotencyKey: 'event:system:crash-key-1', actorId: 'system',
       fanoutToken: 'dead-process',
       fanoutLeaseUntil: new Date(Date.now() - 1000),
     });
@@ -991,4 +993,124 @@ describe('webhook secret keyring, v2 ciphers and lazy re-wrap', () => {
     }
   });
 
+});
+
+describe('hardening PR3 trigger/event permissions', () => {
+  async function twoMembers() {
+    const ctx = makeApp();
+    const a = await registerUser(ctx.app, 'a@pr3.example.com', 'PR3 Org');
+    const b = await registerUser(ctx.app, 'b@pr3.example.com', 'Other Org');
+    await ctx.deps.memberships.create({
+      organizationId: a.organization.id, userId: b.user.id, role: 'member',
+    });
+    const bHeaders = {
+      authorization: `Bearer ${b.tokens.accessToken}`,
+      'x-organization-id': a.organization.id,
+    } as Headers;
+    return { ...ctx, a, b, bHeaders };
+  }
+
+  it('ownership rule: source owner cannot create on another target; admin can link cross-owner', async () => {
+    const { app, deps, a, b, bHeaders } = await twoMembers();
+    const targetA = await createWorkflow(app, a.headers);
+    const sourceB = await createWorkflow(app, bHeaders);
+    // B owns source only -> 403, no trigger/secret issued.
+    await request(app).post('/api/v1/triggers').set(bHeaders).send({
+      workflowId: targetA.id, name: 'X', type: 'event',
+      eventType: 'workflow.completed', sourceWorkflowId: sourceB.id,
+    }).expect(403);
+    // Regular user owning target only -> 403 (must own source too).
+    const sourceA = await createWorkflow(app, a.headers);
+    await request(app).post('/api/v1/triggers').set(bHeaders).send({
+      workflowId: sourceB.id, name: 'X', type: 'event',
+      eventType: 'workflow.completed', sourceWorkflowId: sourceA.id,
+    }).expect(403);
+    expect(deps.workflowTriggers.rows.size).toBe(0);
+    // A is org owner (admin-level): explicit cross-owner link succeeds.
+    await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: targetA.id, name: 'Admin link', type: 'event',
+      eventType: 'workflow.completed', sourceWorkflowId: sourceB.id,
+    }).expect(201);
+    // workflow.* without explicit source -> 422.
+    await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: targetA.id, name: 'NoSource', type: 'event',
+      eventType: 'workflow.completed',
+    }).expect(422);
+    void b;
+  });
+
+  it('matrix: target/source owners disable only; jobs and input redacted', async () => {
+    const { app, deps, a, bHeaders } = await twoMembers();
+    const targetA = await createWorkflow(app, a.headers);
+    const sourceB = await createWorkflow(app, bHeaders);
+    const created = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: targetA.id, name: 'Link', type: 'event', input: 'secret-input',
+      eventType: 'workflow.completed', sourceWorkflowId: sourceB.id,
+    }).expect(201);
+    const id = created.body.data.trigger.id;
+    // B (source owner) cannot read jobs or input, cannot delete/fire.
+    await request(app).get(`/api/v1/triggers/${id}/jobs`).set(bHeaders).expect(403);
+    const got = await request(app).get(`/api/v1/triggers/${id}`).set(bHeaders).expect(200);
+    expect(got.body.data.input).toBe('');
+    await request(app).delete(`/api/v1/triggers/${id}`).set(bHeaders).expect(403);
+    await request(app).post(`/api/v1/triggers/${id}/fire`).set(bHeaders).send({}).expect(403);
+    // B can disable only.
+    await request(app).patch(`/api/v1/triggers/${id}`).set(bHeaders)
+      .send({ name: 'rename' }).expect(403);
+    await request(app).patch(`/api/v1/triggers/${id}`).set(bHeaders)
+      .send({ enabled: false }).expect(200);
+    expect(deps.workflowTriggers.rows.get(id)!.enabled).toBe(false);
+  });
+
+  it('trusted actor: payload impersonation ignored; unauthorized event does not disable valid trigger', async () => {
+    const { app, deps, triggers, a, b, bHeaders } = await twoMembers();
+    const wf = await createWorkflow(app, a.headers);
+    const created = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: wf.id, name: 'Evt', type: 'event', eventType: 'user.signed_up',
+    }).expect(201);
+    const id = created.body.data.trigger.id;
+    // B emits with forged actor fields in payload: no match, trigger stays enabled.
+    const ev = await request(app).post('/api/v1/events').set(bHeaders).send({
+      type: 'user.signed_up',
+      payload: { actorId: a.user.id, userId: a.user.id, role: 'admin' },
+      idempotencyKey: 'forge-key-1',
+    }).expect(202);
+    expect(ev.body.data.actorId).toBe(b.user.id);
+    expect(ev.body.data.matchedTriggerIds).toEqual([]);
+    expect(deps.workflowTriggers.rows.get(id)!.enabled).toBe(true);
+    await triggers.tick();
+    expect(deps.triggerJobs.rows.size).toBe(0);
+    // workflow.* external forgery rejected.
+    await request(app).post('/api/v1/events').set(bHeaders).send({
+      type: 'workflow.completed', payload: {},
+    }).expect(403);
+  });
+
+  it('legacy non-compliant trigger is disabled instead of executed; membership revoked before execution blocks job', async () => {
+    const { app, deps, triggers, a, b, bHeaders } = await twoMembers();
+    const targetA = await createWorkflow(app, a.headers);
+    // Legacy: B owns trigger on A's target.
+    const legacy = await deps.workflowTriggers.create({
+      organizationId: a.organization.id, workflowId: targetA.id, ownerId: b.user.id,
+      name: 'Legacy', type: 'manual', enabled: true, input: '',
+      concurrencyPolicy: 'allow', maxAttempts: 1,
+    });
+    await request(app).post(`/api/v1/triggers/${legacy.id}/fire`)
+      .set(bHeaders).send({}).expect(409);
+    expect(deps.workflowTriggers.rows.get(legacy.id)!.enabled).toBe(false);
+    // Race: valid job queued, membership revoked before tick executes it.
+    const wfB = await createWorkflow(app, bHeaders);
+    const created = await request(app).post('/api/v1/triggers').set(bHeaders).send({
+      workflowId: wfB.id, name: 'ManualB', type: 'manual',
+    }).expect(201);
+    await request(app).post(`/api/v1/triggers/${created.body.data.trigger.id}/fire`)
+      .set(bHeaders).send({}).expect(202);
+    deps.memberships.rows = deps.memberships.rows.filter(
+      (m) => !(m.organizationId === a.organization.id && m.userId === b.user.id));
+    await triggers.tick();
+    const job = [...deps.triggerJobs.rows.values()][0]!;
+    expect(job.status).toBe('dead_letter');
+    expect(job.executionId).toBeUndefined();
+    expect(deps.workflowTriggers.rows.get(created.body.data.trigger.id)!.enabled).toBe(false);
+  });
 });

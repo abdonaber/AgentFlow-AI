@@ -314,6 +314,7 @@ export function createApp(deps: AppDeps): Express {
         jobs: deps.triggerJobs,
         events: deps.triggerEvents,
         workflows: deps.workflows,
+        memberships: deps.memberships,
         executions: deps.workflowExecutions,
         workflowService,
         secretKeyMaterials: config.triggers.secretKeyMaterials,

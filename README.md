@@ -222,6 +222,17 @@ simulated-instance-restart unit tests.
 Known limits: no loops/cycles (by design), and the builder is a
 structured step/connection editor rather than a drag-and-drop canvas.
 Scheduled/webhook/event triggers arrived in Phase 6 (below).
+Trigger/event permissions (Hardening PR3): a regular user creates a
+trigger only on a target workflow they own, and must own the source
+workflow too when one is named — owning the source alone never grants a
+trigger on another's target; cross-owner links require explicit admin
+intervention. workflow.* triggers require an explicit source. External
+event actors come only from server auth (system actor is internal-only),
+idempotency is scoped per actor, and an unauthorized event never
+disables a valid trigger. Job execution revalidates membership, role
+and ownership at the dispatch point; legacy non-compliant triggers are
+disabled instead of executed, and trigger input/jobs/event payloads are
+visible only to the trigger owner, the actor, or an admin.
 
 ### Triggers & scheduling (Phase 6)
 
@@ -575,7 +586,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-294 tests pass locally (vitest, 21 files).
+298 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

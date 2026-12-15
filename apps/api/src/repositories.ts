@@ -1404,7 +1404,7 @@ export interface WorkflowTriggerRepository {
 
 export interface TriggerJobRecord {
   id: string; organizationId: string; triggerId: string; workflowId: string;
-  ownerId: string; status: TriggerJobStatus; source: TriggerType;
+  ownerId: string; actorId?: string; status: TriggerJobStatus; source: TriggerType;
   input: string; attempts: number; maxAttempts: number;
   runAt: Date; leaseUntil?: Date; executionId?: string; eventId?: string;
   idempotencyKey: string; lastError?: string;
@@ -1435,7 +1435,7 @@ export interface TriggerJobRepository {
 
 export interface TriggerEventRecordInternal {
   id: string; organizationId: string; type: string;
-  payload: Record<string, unknown>; sourceWorkflowId?: string;
+  payload: Record<string, unknown>; sourceWorkflowId?: string; actorId?: string;
   status: 'pending' | 'processed' | 'no_matching_triggers' | 'failed';
   matchedTriggerIds: string[]; jobIds: string[];
   idempotencyKey?: string; error?: string;
@@ -1485,7 +1485,7 @@ const toTrigger = (t: WorkflowTriggerDoc): WorkflowTriggerRecord => ({
 const toJob = (j: TriggerJobDoc): TriggerJobRecord => ({
   id: String(j._id), organizationId: String(j.organizationId),
   triggerId: String(j.triggerId), workflowId: String(j.workflowId),
-  ownerId: String(j.ownerId), status: j.status, source: j.source,
+  ownerId: String(j.ownerId), actorId: j.actorId, status: j.status, source: j.source,
   input: j.input ?? '', attempts: j.attempts, maxAttempts: j.maxAttempts,
   runAt: j.runAt, leaseUntil: j.leaseUntil,
   executionId: j.executionId ? String(j.executionId) : undefined,
@@ -1496,7 +1496,7 @@ const toJob = (j: TriggerJobDoc): TriggerJobRecord => ({
 const toEvent = (e: TriggerEventDoc): TriggerEventRecordInternal => ({
   id: String(e._id), organizationId: String(e.organizationId), type: e.type,
   payload: e.payload ?? {},
-  sourceWorkflowId: e.sourceWorkflowId ? String(e.sourceWorkflowId) : undefined,
+  sourceWorkflowId: e.sourceWorkflowId ? String(e.sourceWorkflowId) : undefined, actorId: e.actorId,
   status: e.status,
   matchedTriggerIds: (e.matchedTriggerIds ?? []).map(String),
   jobIds: (e.jobIds ?? []).map(String),

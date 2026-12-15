@@ -60,6 +60,7 @@ export function TriggersPage() {
   const [cronExpression, setCronExpression] = useState('0 9 * * *');
   const [timeZone, setTimeZone] = useState('Asia/Dubai');
   const [eventType, setEventType] = useState('workflow.completed');
+  const [sourceWorkflowId, setSourceWorkflowId] = useState('');
   const [input, setInput] = useState('');
   const [concurrencyPolicy, setConcurrencyPolicy] =
     useState<WorkflowTrigger['concurrencyPolicy']>('skip_if_running');
@@ -119,6 +120,7 @@ export function TriggersPage() {
       cronExpression: type === 'schedule' ? cronExpression.trim() : undefined,
       timeZone: type === 'schedule' ? timeZone : undefined,
       eventType: type === 'event' ? eventType.trim() : undefined,
+      sourceWorkflowId: type === 'event' && sourceWorkflowId ? sourceWorkflowId : undefined,
     });
     setIssuedSecret(result.webhook ?? null);
     setSelectedId(result.trigger.id);
@@ -234,6 +236,12 @@ export function TriggersPage() {
                   Internal: workflow.completed / workflow.failed, or an external
                   integration event posted to /api/v1/events.
                 </p>
+                <Label htmlFor="trigger-source">Source workflow (required for workflow.*)</Label>
+                <Select id="trigger-source" value={sourceWorkflowId}
+                  onChange={(e) => setSourceWorkflowId(e.target.value)}>
+                  <option value="">Select source workflow…</option>
+                  {workflows.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+                </Select>
               </div>
             )}
             <div className="grid gap-4 sm:grid-cols-2">
