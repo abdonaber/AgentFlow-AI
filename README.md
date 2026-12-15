@@ -228,8 +228,12 @@ workflow too when one is named — owning the source alone never grants a
 trigger on another's target; cross-owner links require explicit admin
 intervention. workflow.* triggers require an explicit source. External
 event actors come only from server auth (system actor is internal-only),
-idempotency is scoped per actor, and an unauthorized event never
-disables a valid trigger. Job execution revalidates membership, role
+idempotency is scoped per actor (a pre-PR3 `event:<key>` row is honoured
+only for its recorded original actor — actorless legacy rows are neither
+returned nor resumed, and actorless legacy event jobs dead-letter as
+unverifiable instead of dispatching, while schedule/webhook jobs, whose
+authority is the trigger itself, are unaffected), and an unauthorized
+event never disables a valid trigger. Job execution revalidates membership, role
 and ownership at the dispatch point; legacy non-compliant triggers are
 disabled instead of executed, and trigger input/jobs/event payloads are
 visible only to the trigger owner, the actor, or an admin.
@@ -586,7 +590,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-301 tests pass locally (vitest, 21 files).
+302 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

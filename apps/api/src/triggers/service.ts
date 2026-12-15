@@ -750,12 +750,25 @@ export class TriggerService {
     },
   ): Promise<TriggerEventRecord> {
     const actorId = input.actorId ?? 'system';
-    // Pre-PR3 events were keyed `event:<key>` (org-scoped, no actor).
-    // A retry of such an event must find it, not create a duplicate.
+    // Pre-PR3 events were keyed `event:<key>` (org-scoped, no actor in
+    // the key). Honour such a row only for its original actor: returning
+    // or resuming it for anyone else would leak its payload/job ids and
+    // could fan it out as 'system' to other users' triggers. Rows from
+    // before actorId existed are unverifiable for external events, so
+    // they are neither returned nor resumed — the caller proceeds as a
+    // fresh actor-scoped event under their own authorization. The one
+    // exception is an actorless workflow.* row with a source workflow:
+    // external callers can never create those, so its original actor
+    // can only be the internal system actor.
     if (input.idempotencyKey) {
       const legacy = await this.deps.events.findByIdempotencyKey(
         organizationId, `event:${input.idempotencyKey}`);
-      if (legacy) {
+      const legacyActorMatches = legacy !== null && (
+        legacy.actorId === actorId
+        || (legacy.actorId === undefined && actorId === 'system'
+          && legacy.type.startsWith('workflow.')
+          && legacy.sourceWorkflowId !== undefined));
+      if (legacy && legacyActorMatches) {
         if (legacy.status !== 'pending' && legacy.status !== 'failed') {
           return toEventSummary(legacy);
         }
@@ -800,6 +813,18 @@ export class TriggerService {
     // Another worker is fanning this event out right now; report the
     // current durable state rather than racing it.
     if (!claimed) return toEventSummary(event);
+    // Never treat an actorless row as 'system' unless it is an internal
+    // workflow.* event (the only kind external callers cannot create).
+    // An unverifiable legacy external event fails closed: no matching,
+    // no jobs, and it is not resumable into other users' triggers.
+    if (claimed.actorId === undefined
+      && !(claimed.type.startsWith('workflow.')
+        && claimed.sourceWorkflowId !== undefined)) {
+      const done = await this.deps.events.finishFanout(
+        organizationId, event.id, token, 'failed',
+        'Legacy event has no verifiable actor; not dispatched');
+      return toEventSummary(done ?? claimed);
+    }
     try {
       let matchedIds = claimed.matchedTriggerIds;
       if (matchedIds.length === 0) {
@@ -1063,6 +1088,17 @@ export class TriggerService {
       }
       if (!trigger.enabled) {
         await this.finishJob(job, 'dead_letter', 'Trigger is disabled');
+        return;
+      }
+      // A pre-PR3 event job carries no actorId, so the sender who caused
+      // it can no longer be verified against this trigger. Dead-letter
+      // it instead of dispatching as the trigger owner. Schedule and
+      // webhook jobs legitimately have no actor (their authority is the
+      // trigger itself / its signed secret) and are unaffected; the
+      // valid trigger is never disabled by this.
+      if (job.source === 'event' && !job.actorId) {
+        await this.finishJob(job, 'dead_letter',
+          'Legacy event job has no verifiable actor; not dispatched');
         return;
       }
       await this.deps.onBeforeDispatch?.(job);

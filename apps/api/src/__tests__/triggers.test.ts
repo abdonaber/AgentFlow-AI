@@ -1140,30 +1140,101 @@ describe('hardening PR3 trigger/event permissions', () => {
     expect(back.body.data.sourceWorkflowId).toBeUndefined();
   });
 
-  it('legacy event idempotency key (event:<key>) is honoured, no duplicate event or jobs', async () => {
-    const { app, deps, a } = await twoMembers();
-    const wf = await createWorkflow(app, a.headers);
-    await request(app).post('/api/v1/triggers').set(a.headers).send({
-      workflowId: wf.id, name: 'Evt', type: 'event', eventType: 'user.signed_up',
+  it('legacy event retry is bound to its original actor; actorless or mismatched rows are neither returned nor resumed', async () => {
+    const { app, deps, a, b, bHeaders } = await twoMembers();
+    const wfA = await createWorkflow(app, a.headers);
+    const trigA = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: wfA.id, name: 'EvtA', type: 'event', eventType: 'user.signed_up',
     }).expect(201);
-    // Event recorded before PR3 under the old org-scoped key, fan-out pending.
-    const { event: legacy } = await deps.triggerEvents.createIdempotent({
-      organizationId: a.organization.id, type: 'user.signed_up', payload: { n: 1 },
-      status: 'pending', matchedTriggerIds: [], jobIds: [],
-      idempotencyKey: 'event:legacy-key-1',
+    const wfB = await createWorkflow(app, bHeaders);
+    const trigB = await request(app).post('/api/v1/triggers').set(bHeaders).send({
+      workflowId: wfB.id, name: 'EvtB', type: 'event', eventType: 'user.signed_up',
+    }).expect(201);
+    // Actorless pre-PR3 row, fan-out pending, sensitive payload.
+    const { event: actorless } = await deps.triggerEvents.createIdempotent({
+      organizationId: a.organization.id, type: 'user.signed_up',
+      payload: { secret: 'a-only' }, status: 'pending',
+      matchedTriggerIds: [], jobIds: [], idempotencyKey: 'event:legacy-key-1',
     });
-    const retry = await request(app).post('/api/v1/events').set(a.headers).send({
-      type: 'user.signed_up', payload: { n: 1 }, idempotencyKey: 'legacy-key-1',
+    // B guessing the key gets neither the row nor its payload, and the
+    // pending row is not resumed as 'system' into A's trigger: B's own
+    // fresh actor-scoped event matches only B's trigger.
+    const bRetry = await request(app).post('/api/v1/events').set(bHeaders).send({
+      type: 'user.signed_up', payload: { n: 2 }, idempotencyKey: 'legacy-key-1',
     }).expect(202);
-    expect(retry.body.data.id).toBe(legacy.id);
-    expect(deps.triggerEvents.rows.size).toBe(1);
-    expect(deps.triggerJobs.rows.size).toBe(1);
-    // A second retry still returns the same event without new jobs.
-    const again = await request(app).post('/api/v1/events').set(a.headers).send({
-      type: 'user.signed_up', payload: { n: 1 }, idempotencyKey: 'legacy-key-1',
+    expect(bRetry.body.data.id).not.toBe(actorless.id);
+    expect(bRetry.body.data.payload).toEqual({ n: 2 });
+    expect(bRetry.body.data.actorId).toBe(b.user.id);
+    expect(bRetry.body.data.matchedTriggerIds).toEqual([trigB.body.data.trigger.id]);
+    expect(deps.triggerEvents.rows.get(actorless.id)!.status).toBe('pending');
+    expect([...deps.triggerJobs.rows.values()]
+      .filter((j) => j.triggerId === trigA.body.data.trigger.id)).toHaveLength(0);
+    // A legacy row that does record its actor: only that actor may
+    // resume/return it; B again gets a fresh event of their own.
+    const { event: owned } = await deps.triggerEvents.createIdempotent({
+      organizationId: a.organization.id, type: 'user.signed_up',
+      payload: { secret: 'a-only-2' }, actorId: a.user.id, status: 'pending',
+      matchedTriggerIds: [], jobIds: [], idempotencyKey: 'event:legacy-key-2',
+    });
+    const bRetry2 = await request(app).post('/api/v1/events').set(bHeaders).send({
+      type: 'user.signed_up', payload: { n: 3 }, idempotencyKey: 'legacy-key-2',
     }).expect(202);
-    expect(again.body.data.id).toBe(legacy.id);
-    expect(deps.triggerEvents.rows.size).toBe(1);
-    expect(deps.triggerJobs.rows.size).toBe(1);
+    expect(bRetry2.body.data.id).not.toBe(owned.id);
+    expect(bRetry2.body.data.payload).toEqual({ n: 3 });
+    expect(deps.triggerEvents.rows.get(owned.id)!.status).toBe('pending');
+    // The original actor (org owner/admin here) resumes it exactly once.
+    const aRetry = await request(app).post('/api/v1/events').set(a.headers).send({
+      type: 'user.signed_up', payload: { secret: 'a-only-2' },
+      idempotencyKey: 'legacy-key-2',
+    }).expect(202);
+    expect(aRetry.body.data.id).toBe(owned.id);
+    expect(aRetry.body.data.matchedTriggerIds)
+      .toContain(trigA.body.data.trigger.id);
+    const aJobs = [...deps.triggerJobs.rows.values()]
+      .filter((j) => j.triggerId === trigA.body.data.trigger.id);
+    expect(aJobs).toHaveLength(1);
+    expect(aJobs[0]!.actorId).toBe(a.user.id);
+    const aAgain = await request(app).post('/api/v1/events').set(a.headers).send({
+      type: 'user.signed_up', payload: { secret: 'a-only-2' },
+      idempotencyKey: 'legacy-key-2',
+    }).expect(202);
+    expect(aAgain.body.data.id).toBe(owned.id);
+    expect([...deps.triggerJobs.rows.values()]
+      .filter((j) => j.triggerId === trigA.body.data.trigger.id)).toHaveLength(1);
+  });
+
+  it('actorless legacy event job dead-letters unverifiable; schedule/webhook jobs without actor still run', async () => {
+    const { app, deps, triggers, a } = await twoMembers();
+    const wf = await createWorkflow(app, a.headers);
+    const mkTrigger = (name: string, type: 'event' | 'schedule' | 'webhook') =>
+      deps.workflowTriggers.create({
+        organizationId: a.organization.id, workflowId: wf.id, ownerId: a.user.id,
+        name, type, enabled: true, input: '', concurrencyPolicy: 'allow',
+        maxAttempts: 3,
+        ...(type === 'event' ? { eventType: 'user.signed_up' } : {}),
+      });
+    const eventTrig = await mkTrigger('Evt', 'event');
+    const schedTrig = await mkTrigger('Sched', 'schedule');
+    const hookTrig = await mkTrigger('Hook', 'webhook');
+    const mkJob = (triggerId: string, source: 'event' | 'schedule' | 'webhook') =>
+      deps.triggerJobs.createIdempotent({
+        organizationId: a.organization.id, triggerId, workflowId: wf.id,
+        ownerId: a.user.id, status: 'queued', source, input: 'go',
+        attempts: 0, maxAttempts: 3, runAt: new Date(Date.now() - 1000),
+        idempotencyKey: `actorless-${source}`,
+      });
+    const { job: eventJob } = await mkJob(eventTrig.id, 'event');
+    const { job: schedJob } = await mkJob(schedTrig.id, 'schedule');
+    const { job: hookJob } = await mkJob(hookTrig.id, 'webhook');
+    await triggers.tick();
+    const dead = deps.triggerJobs.rows.get(eventJob.id)!;
+    expect(dead.status).toBe('dead_letter');
+    expect(dead.lastError).toContain('no verifiable actor');
+    expect(dead.executionId).toBeUndefined();
+    // The valid trigger is not disabled by the unverifiable job.
+    expect(deps.workflowTriggers.rows.get(eventTrig.id)!.enabled).toBe(true);
+    expect(deps.triggerJobs.rows.get(schedJob.id)!.status).toBe('succeeded');
+    expect(deps.triggerJobs.rows.get(hookJob.id)!.status).toBe('succeeded');
+    expect([...deps.workflowExecutions.rows.values()]).toHaveLength(2);
   });
 });
