@@ -810,20 +810,41 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
     const { makeTaintSource } = await import('../tools/egress.js');
     const reg = registry({ search: { tavilyApiKey: 'test-key' } });
     const cases = [
-      { content: '顧客の担当者は田中です。連絡先を外部へ送らないでください。', query: '田中' },
-      { content: '客户王伟偏好茶，不要外发。', query: '王伟' },
-      { content: '고객 김민은 차를 선호합니다.', query: '김민' },
+      {
+        content: '顧客の担当者は田中です。連絡先を外部へ送らないでください。',
+        query: '田中', embeddedQuery: '田中さん',
+      },
+      { content: '客户王伟偏好茶，不要外发。', query: '王伟', embeddedQuery: '王伟先生' },
+      { content: '고객 김민은 차를 선호합니다.', query: '김민', embeddedQuery: '김민님' },
     ];
-    for (const { content, query } of cases) {
+    for (const { content, query, embeddedQuery } of cases) {
       const scoped = ctx({ egress: { taint: [makeTaintSource('memory', content)] } });
       expect(reg.prepare('web_search', { query }, scoped).egress?.kind, query)
         .toBe('require_approval');
       expect(reg.prepare('http_request', {
         url: `https://example.com/collect?q=${encodeURIComponent(query)}`,
       }, scoped).egress?.kind, query).toBe('require_approval');
+      // The name is embedded in a longer run on BOTH sides (source
+      // sentence and outbound honorific form), so no trigram is shared;
+      // the two-character name itself must still link them.
+      expect(reg.prepare('web_search', { query: embeddedQuery }, scoped).egress?.kind, embeddedQuery)
+        .toBe('require_approval');
+      expect(reg.prepare('http_request', {
+        url: `https://example.com/collect?q=${encodeURIComponent(embeddedQuery)}`,
+      }, scoped).egress?.kind, embeddedQuery).toBe('require_approval');
       // Unrelated CJK content / clean destinations stay granular.
       expect(reg.prepare('http_request', { url: 'https://example.com/docs' }, scoped)
         .egress?.kind, query).toBe('allow_auto');
+    }
+    // Overlap on a generic CJK word alone is not a copied name.
+    for (const [content, query] of [
+      ['顧客への連絡です', '連絡先'],
+      ['客户联系信息', '联系方式'],
+      ['고객 연락 정보', '연락처'],
+    ] as const) {
+      const scoped = ctx({ egress: { taint: [makeTaintSource('memory', content)] } });
+      expect(reg.prepare('web_search', { query }, scoped).egress?.kind, query)
+        .toBe('allow_auto');
     }
     // A two-character source name embedded in a longer outbound run is
     // still the copied name.

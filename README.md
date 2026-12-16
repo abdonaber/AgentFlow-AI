@@ -162,7 +162,8 @@ context carries its taint with it; including multiline `{{input}}`
 templates; taint overlap checks
 are Unicode-preserving across scripts — including Japanese, Cyrillic and
 Hebrew names/phrases, with CJK character-fragment matching (including
-two-character names) where word
+two-character names embedded in longer unspaced runs on both the source
+and outbound sides) where word
 spaces are absent — and run on the payload percent-decoded until stable,
 so exact short-name copies such as `John%20Doe` and deeply encoded secrets still escalate
 or are denied, residual excessive encoding is denied outright, and a

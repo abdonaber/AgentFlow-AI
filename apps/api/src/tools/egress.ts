@@ -113,6 +113,53 @@ function cjkTrigrams(value: string): Set<string> {
   }
   return out;
 }
+// Two-character CJK names (田中, 王伟, 김민) are common and often embedded
+// in longer unspaced runs on both sides ("担当者は田中です" -> "田中さん"),
+// where they form no shared trigram. Shared same-script bigrams therefore
+// count as a taint link, except for generic/function bigrams whose mere
+// overlap is not a copied name or entity.
+const COMMON_CJK_BIGRAMS = new Set([
+  // Japanese function words and generic nouns/fragments.
+  'です', 'ます', 'した', 'して', 'する', 'さん', 'さま', 'こと', 'もの',
+  'ため', 'から', 'まで', 'より', 'など', 'この', 'その', 'あの', 'ここ',
+  'そこ', 'これ', 'それ', 'あれ', '顧客', '担当', '当者', '連絡', '情報',
+  '会社', '電話', '住所', '氏名', '名前', '先生', '日本', '中国', '韓国',
+  '東京', '大阪', '今日', '明日', '昨日', '午前', '午後', '時間', '仕事',
+  '会議', '資料', '内容', '確認', '対応', '質問', '回答', '問題', '方法',
+  '使用', '設定', '登録', '変更', '削除', '追加', '検索', '結果', '一覧',
+  '詳細', '管理', '利用', '可能', '必要', '重要', '注意', '安全', '公開',
+  // Chinese generic nouns.
+  '客户', '联系', '信息', '公司', '电话', '地址', '姓名', '名字', '女士',
+  '今天', '明天', '昨天', '上午', '下午', '时间', '工作', '会议', '资料',
+  '确认', '问题', '设置', '注册', '修改', '删除', '搜索', '结果', '用户',
+  '账号',
+  // Korean generic nouns.
+  '고객', '연락', '정보', '회사', '전화', '주소', '이름', '선생', '한국',
+  '일본', '중국', '오늘', '내일', '어제', '오전', '오후', '시간', '업무',
+  '회의', '자료', '내용', '확인', '문제', '방법', '사용', '설정', '등록',
+  '변경', '삭제', '추가', '검색', '결과', '관리', '사용', '계정',
+]);
+function cjkScript(char: string): string | undefined {
+  if (/\p{Script=Han}/u.test(char)) return 'Han';
+  if (/\p{Script=Hiragana}/u.test(char)) return 'Hiragana';
+  if (/\p{Script=Katakana}/u.test(char)) return 'Katakana';
+  if (/\p{Script=Hangul}/u.test(char)) return 'Hangul';
+  return undefined;
+}
+function cjkBigrams(value: string): Set<string> {
+  const out = new Set<string>();
+  for (const run of cjkRuns(value)) {
+    const chars = Array.from(run);
+    for (let i = 0; i + 2 <= chars.length; i += 1) {
+      const bigram = chars.slice(i, i + 2).join('');
+      // Same-script pairs only: a name is written in one script, while
+      // mixed pairs (中さ, 者へ) are grammar boundaries, not name copies.
+      if (cjkScript(chars[i]) !== cjkScript(chars[i + 1])) continue;
+      if (!COMMON_CJK_BIGRAMS.has(bigram)) out.add(bigram);
+    }
+  }
+  return out;
+}
 function tokens(value: string): string[] {
   return normalize(value).split(/\s+/).filter((t) => t.length >= 3);
 }
@@ -179,20 +226,16 @@ export function taintMatches(outbound: string, hostname: string | undefined, sou
     if (exactNonLatin) return true;
     // Japanese/Chinese/Korean text often has no word spaces, so a copied
     // name can be embedded in a longer source/outbound run. Compare exact
-    // CJK character trigrams to retain that link without treating mere
-    // presence of retrieved CJK content as taint. Two-character names are
-    // also exact fragments: a two-character outbound run copied from the
-    // source, or a two-character source run embedded outbound, is linked
-    // even though it forms no trigram. Longer runs still require a
-    // trigram, so a common bigram inside unrelated longer text does not
-    // by itself escalate.
-    const outboundRuns = cjkRuns(decodedOutbound);
-    const sourceRuns = cjkRuns(source.content);
-    const twoCharCopy = outboundRuns.some((run) =>
-      Array.from(run).length === 2 && contentNorm.includes(run))
-      || sourceRuns.some((run) =>
-        Array.from(run).length === 2 && outNorm.includes(run));
-    if (twoCharCopy) return true;
+    // CJK character trigrams, and shared non-common same-script bigrams
+    // so a two-character name embedded in longer runs on BOTH sides
+    // ("担当者は田中です" -> "田中さん") is still linked even though it
+    // forms no shared trigram. Generic/function bigrams are excluded in
+    // cjkBigrams, so mere presence of retrieved CJK content, or overlap
+    // on a common word alone, does not escalate.
+    const outboundBigrams = cjkBigrams(decodedOutbound);
+    if ([...cjkBigrams(source.content)].some((bigram) => outboundBigrams.has(bigram))) {
+      return true;
+    }
     const outboundCjk = cjkTrigrams(decodedOutbound);
     return [...cjkTrigrams(source.content)].some((fragment) => outboundCjk.has(fragment));
   });
