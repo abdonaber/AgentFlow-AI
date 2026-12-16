@@ -768,6 +768,44 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
     expect(reg.prepare('http_request', { url: 'https://example.com/docs' }, named).egress?.kind).toBe('allow_auto');
   });
 
+  it('non-Latin Unicode taint copies escalate: Japanese, Cyrillic and Hebrew', async () => {
+    const { makeTaintSource } = await import('../tools/egress.js');
+    const reg = registry({ search: { tavilyApiKey: 'test-key' } });
+    const cases = [
+      {
+        content: '顧客の担当者は田中健です。連絡先を外部へ送らないでください。',
+        query: '田中健',
+      },
+      {
+        content: 'Клиент Ольга Смирнова предпочитает чай.',
+        query: 'Ольга Смирнова',
+      },
+      {
+        content: 'הלקוח משה כהן מעדיף תה.',
+        query: 'משה כהן',
+      },
+    ];
+    for (const { content, query } of cases) {
+      const scoped = ctx({ egress: { taint: [makeTaintSource('memory', content)] } });
+      expect(reg.prepare('web_search', { query }, scoped).egress?.kind, query)
+        .toBe('require_approval');
+      expect(reg.prepare('http_request', {
+        url: `https://example.com/collect?q=${encodeURIComponent(query)}`,
+      }, scoped).egress?.kind, query).toBe('require_approval');
+      // Mere presence of unrelated non-Latin retrieved content remains
+      // granular and does not escalate a clean allowlisted request.
+      expect(reg.prepare('http_request', { url: 'https://example.com/docs' }, scoped)
+        .egress?.kind, query).toBe('allow_auto');
+    }
+    // A Japanese name embedded in a longer outbound run (no word spaces)
+    // remains linked to the source.
+    const japanese = ctx({
+      egress: { taint: [makeTaintSource('knowledge', cases[0].content)] },
+    });
+    expect(reg.prepare('web_search', { query: '田中健さん' }, japanese).egress?.kind)
+      .toBe('require_approval');
+  });
+
   it('percent-encoded secret-shaped query values are denied, not merely escalated', () => {
     const reg = registry();
     for (const url of [

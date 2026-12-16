@@ -158,8 +158,10 @@ are permanently denied before approval. Retrieved memory/knowledge, web
 content and tool outputs are untrusted data framed outside the system
 role, with granular taint tracking across tool batches and workflow
 steps (including multiline `{{input}}` templates; taint overlap checks
-run on the payload percent-decoded until stable, so exact short-name
-copies such as `John%20Doe` and deeply encoded secrets still escalate
+are Unicode-preserving across scripts — including Japanese, Cyrillic and
+Hebrew names/phrases, with CJK character-fragment matching where word
+spaces are absent — and run on the payload percent-decoded until stable,
+so exact short-name copies such as `John%20Doe` and deeply encoded secrets still escalate
 or are denied, residual excessive encoding is denied outright, and a
 taint source truncated beyond the inspected bound escalates outbound
 requests instead of assuming the unseen remainder is unrelated). Escalated requests pause the run, an
@@ -618,7 +620,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-323 tests pass locally (vitest, 21 files).
+326 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

@@ -91,7 +91,25 @@ export function hostMatchesAllowlist(hostname: string, patterns: string[]): bool
 }
 
 function normalize(value: string): string {
-  return value.toLowerCase().normalize('NFKC').replace(/[^a-z0-9\u0600-\u06ff@._/-]+/g, ' ');
+  // Preserve letters/marks/numbers from every script. Restricting this to
+  // Latin/Arabic silently erased Japanese, Cyrillic, Hebrew, and other
+  // non-Latin taint before overlap checks, allowing copied names or phrases
+  // in those scripts to leave automatically.
+  return value.normalize('NFKC').toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}@._/-]+/gu, ' ');
+}
+function cjkTrigrams(value: string): Set<string> {
+  const out = new Set<string>();
+  const runs = normalize(value).match(
+    /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu,
+  ) ?? [];
+  for (const run of runs) {
+    const chars = Array.from(run);
+    for (let i = 0; i + 3 <= chars.length; i += 1) {
+      out.add(chars.slice(i, i + 3).join(''));
+    }
+  }
+  return out;
 }
 function tokens(value: string): string[] {
   return normalize(value).split(/\s+/).filter((t) => t.length >= 3);
@@ -146,7 +164,23 @@ export function taintMatches(outbound: string, hostname: string | undefined, sou
         || (t.length >= 4 && /[a-z]/.test(t) && /\d/.test(t))
         || /^\d{4,}$/.test(t)
         || (t.length >= 5 && /[-_]/.test(t))));
-    return distinctive.some((t) => outTokens.has(t));
+    if (distinctive.some((t) => outTokens.has(t))) return true;
+    // Exact non-Latin copies are taint-linked even when they are short
+    // names below the Latin distinctive-token thresholds (for example
+    // Cyrillic "Ольга" or Hebrew "משה"). Presence of unrelated non-Latin
+    // retrieved content still does not escalate: an exact outbound token
+    // must occur in this specific source.
+    const exactNonLatin = [...outTokens].some((token) =>
+      Array.from(token).length >= 3
+      && Array.from(token).some((char) => (char.codePointAt(0) ?? 0) > 0x24f)
+      && contentNorm.includes(token));
+    if (exactNonLatin) return true;
+    // Japanese/Chinese/Korean text often has no word spaces, so a copied
+    // name can be embedded in a longer source/outbound run. Compare exact
+    // CJK character trigrams to retain that link without treating mere
+    // presence of retrieved CJK content as taint.
+    const outboundCjk = cjkTrigrams(decodedOutbound);
+    return [...cjkTrigrams(source.content)].some((fragment) => outboundCjk.has(fragment));
   });
 }
 
