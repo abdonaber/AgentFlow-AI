@@ -157,11 +157,11 @@ internal/metadata destinations, URL credentials and secret-shaped data
 are permanently denied before approval. Secret-shaped fields in tool
 results and HTTP response bodies — including quoted JSON keys such as
 `"password":"..."` and compound names like `access_token` — are redacted
-before reaching the model context or persisted logs. Retrieved memory/knowledge, web
-content and tool outputs are untrusted data framed outside the system
-role, with granular taint tracking across tool batches, workflow
-steps and conversation turns (history replayed into a later turn's
-context carries its taint with it; including multiline `{{input}}`
+before reaching the model context or persisted logs. Retrieved memory/knowledge (including knowledge filenames, whose
+frame delimiters are escaped), web content and tool outputs are
+untrusted data framed outside the system role, with granular taint tracking across tool batches, workflow
+steps, the current user message and conversation turns (history replayed
+into a later turn's context carries its taint with it; including multiline `{{input}}`
 templates; taint overlap checks
 are Unicode-preserving across scripts — including Japanese, Cyrillic and
 Hebrew names/phrases, with CJK character-fragment matching (including
@@ -629,7 +629,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-331 tests pass locally (vitest, 21 files).
+332 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

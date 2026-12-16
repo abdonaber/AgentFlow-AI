@@ -11,7 +11,8 @@ import { isPublicIp } from './http.js';
 export type EgressDecisionKind = 'allow_auto' | 'require_approval' | 'deny';
 export type TaintSourceKind =
   | 'knowledge' | 'memory' | 'web' | 'http' | 'tool_output'
-  | 'workflow_input' | 'trigger_input' | 'llm_output' | 'conversation_history';
+  | 'workflow_input' | 'trigger_input' | 'llm_output' | 'conversation_history'
+  | 'user_input';
 
 export interface TaintSource {
   id: string;

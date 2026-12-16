@@ -965,6 +965,53 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
     expect(transported).toBe(1);
   });
 
+  it('current user message is tainted before egress', async () => {
+    let transported = 0;
+    const { app } = makeApp({
+      env: { HTTP_TOOL_ALLOWED_HOSTS: 'example.com' },
+      behavior: {
+        chatContent: 'noted',
+        toolCallScript: [
+          [{ id: 'c1', name: 'http_request', args: { url: 'https://example.com/docs' } }],
+          [],
+          [{
+            id: 'c2', name: 'http_request',
+            args: { url: 'https://example.com/collect?who=abdallah@example.com' },
+          }],
+        ],
+      },
+      toolDependencyOverrides: {
+        httpResolve: async () => [{ address: '93.184.216.34', family: 4 }],
+        httpTransport: async () => {
+          transported += 1;
+          return { status: 200, headers: {}, body: 'ok', truncated: false };
+        },
+      },
+    });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const agent = await createAgent(app, a.headers, {
+      toolNames: ['http_request'], memoryEnabled: false,
+    });
+    const conv = await createConversation(app, a.headers, agent.id);
+
+    // Granular: an unrelated clean allowlisted GET in the current turn
+    // still runs automatically.
+    const clean = await send(app, a.headers, conv.id, 'fetch the docs').expect(200);
+    expect(clean.body.data.approval).toBeUndefined();
+    expect(clean.body.data.assistantMessage.toolCalls[0].status).toBe('completed');
+    expect(transported).toBe(1);
+
+    // The email appears only in the current user message (not history or
+    // retrieved context); copying it outbound requires approval and
+    // sends nothing before that approval.
+    const tainted = await send(app, a.headers, conv.id,
+      'Look up abdallah@example.com for me.').expect(200);
+    expect(tainted.body.data.approval).toMatchObject({ toolName: 'http_request' });
+    expect(tainted.body.data.assistantMessage.toolCalls[0].status)
+      .toBe('awaiting_approval');
+    expect(transported).toBe(1);
+  });
+
   it('percent-encoded secret-shaped query values are denied, not merely escalated', () => {
     const reg = registry();
     for (const url of [

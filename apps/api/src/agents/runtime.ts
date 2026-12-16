@@ -162,7 +162,7 @@ export function buildContext(
   if (retrieved.knowledge.length > 0) {
     let block = 'Knowledge base excerpts:\n';
     for (const excerpt of retrieved.knowledge) {
-      const piece = `\n[${excerpt.filename} #${excerpt.chunkIndex}]\n${escapeDelimiters(excerpt.content)}\n`;
+      const piece = `\n[${escapeDelimiters(excerpt.filename)} #${excerpt.chunkIndex}]\n${escapeDelimiters(excerpt.content)}\n`;
       if (block.length + piece.length > MAX_KNOWLEDGE_CONTEXT_CHARS) break;
       block += piece;
     }
@@ -565,6 +565,11 @@ export class AgentRuntime {
     try {
       const initialTaint: TaintSource[] = [
         ...(options.taint ?? []),
+        // The current user message may contain pasted emails, account IDs
+        // or other data the model must not copy to an external destination
+        // without approval. Matching remains granular, so an unrelated
+        // clean request in the same turn still runs automatically.
+        makeTaintSource('user_input', content, `conversation:${userRecord.id}`),
         ...historyTaintSources(history),
         ...retrieved.memories.map((m, i) => makeTaintSource('memory', m, `memory:retrieved-${i}`)),
         ...retrieved.knowledge.map((k, i) => makeTaintSource('knowledge', k.content, `knowledge:retrieved-${i}`)),
