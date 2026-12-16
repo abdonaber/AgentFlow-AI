@@ -7,6 +7,10 @@ import type {
 } from '../repositories.js';
 import { CalculatorError, evaluateExpression } from './calculator.js';
 import { SafeHttpError, safeHttpRequest } from './http.js';
+import {
+  classifyHttpEgress, classifyWebSearchEgress, redactText, redactUrl, redactValue,
+  type EgressContext, type EgressDecision,
+} from './egress.js';
 
 /**
  * Central tools registry (Phase 4). Every tool is a real implementation
@@ -30,6 +34,7 @@ export interface ToolExecutionContext {
   role: Role;
   agent: AgentRecord;
   signal?: AbortSignal;
+  egress?: EgressContext;
 }
 
 export interface ToolDependencies {
@@ -137,6 +142,24 @@ function assertNoOperators(value: unknown, path = 'args'): void {
 }
 
 /* ------------------------------------------------------------- executions */
+async function readBoundedBody(response: Response, maxBytes: number): Promise<string> {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    received += value.byteLength;
+    if (received > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new ToolError('search_failed', 'The web search provider response exceeded the size limit.');
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 async function executeWebSearch(
   args: Record<string, unknown>, ctx: ToolExecutionContext, deps: ToolDependencies,
 ): Promise<unknown> {
@@ -161,24 +184,28 @@ async function executeWebSearch(
           api_key: deps.search.tavilyApiKey, query, max_results: maxResults,
           search_depth: 'basic', include_answer: false,
         }),
-        signal,
+        signal, redirect: 'manual',
       })
       : await fetchFn(
         `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${maxResults}`,
         {
           headers: { accept: 'application/json', 'x-subscription-token': deps.search.braveApiKey! },
-          signal,
+          signal, redirect: 'manual',
         },
       );
   } catch (err) {
     if (ctx.signal?.aborted) throw err;
     throw new ToolError('search_failed', 'The web search provider could not be reached.');
   }
+  if (response.status >= 300 && response.status < 400) {
+    throw new ToolError('search_failed', 'The web search provider attempted a redirect, which is blocked.');
+  }
   if (!response.ok) {
     // Status only — provider bodies can echo the key or query.
     throw new ToolError('search_failed', `The web search provider returned HTTP ${response.status}.`);
   }
-  const payload = await response.json().catch(() => null) as Record<string, unknown> | null;
+  const rawBody = await readBoundedBody(response, 256 * 1024);
+  const payload = (() => { try { return JSON.parse(rawBody); } catch { return null; } })() as Record<string, unknown> | null;
   const rawResults = provider === 'tavily'
     ? (payload?.results as Array<Record<string, unknown>> | undefined) ?? []
     : ((payload?.web as Record<string, unknown> | undefined)?.results as Array<Record<string, unknown>> | undefined) ?? [];
@@ -205,16 +232,17 @@ async function executeHttpRequest(
       timeoutMs: deps.timeoutMs,
       signal: ctx.signal,
       allowedHosts: deps.httpAllowedHosts,
+      egressEnvelopeHash: ctx.egress?.approvedEnvelopeHash,
       resolve: deps.httpResolve,
       transport: deps.httpTransport,
     });
     return {
       status: result.status,
-      finalUrl: result.finalUrl,
+      finalUrl: redactUrl(result.finalUrl),
       contentType: result.contentType,
       redirects: result.redirects,
       truncated: result.truncated,
-      body: result.body.slice(0, 8000),
+      body: redactText(result.body).slice(0, 8000),
       bodyTruncated: result.truncated || result.body.length > 8000,
     };
   } catch (err) {
@@ -422,7 +450,7 @@ const DEFINITIONS: ToolDefinition[] = [
   {
     name: 'http_request',
     title: 'HTTP Request',
-    description: 'Call an external HTTP/HTTPS API. Private/internal addresses are blocked. Non-GET requests require user approval before execution.',
+    description: 'Call an external HTTP/HTTPS API. Private/internal addresses are always blocked. Only clean allowlisted HTTPS GET/HEAD runs automatically; other egress requires user approval.',
     category: 'External',
     parameters: {
       type: 'object', additionalProperties: false,
@@ -576,6 +604,7 @@ export interface PreparedToolCall {
   name: ToolName;
   args: Record<string, unknown>;
   sensitive: boolean;
+  egress?: EgressDecision;
 }
 
 export class ToolsRegistry {
@@ -642,12 +671,45 @@ export class ToolsRegistry {
       throw new ToolError('invalid_arguments', `Invalid arguments for tool "${name}": ${issues}`);
     }
     const args = parsed.data as Record<string, unknown>;
-    return { name: definition.name, args, sensitive: definition.sensitive(args) };
+    // Permanent egress checks + classification happen in prepare(), before
+    // any approval is requested and long before transport.
+    let egress: EgressDecision | undefined;
+    if (definition.name === 'http_request') {
+      egress = classifyHttpEgress({
+        url: String(args.url), method: String(args.method ?? 'GET'),
+        headers: args.headers as Record<string, string> | undefined,
+        body: args.body as string | undefined,
+      }, { allowedHosts: this.deps.httpAllowedHosts, taint: ctx.egress?.taint });
+    } else if (definition.name === 'web_search') {
+      egress = classifyWebSearchEgress(String(args.query), { taint: ctx.egress?.taint });
+    }
+    if (egress?.kind === 'deny') {
+      throw new ToolError('egress_denied',
+        `Outbound request denied by egress policy (${egress.reasons.join(', ')}). Approval cannot override this.`);
+    }
+    return {
+      name: definition.name, args, egress,
+      sensitive: egress ? egress.kind === 'require_approval' : definition.sensitive(args),
+    };
   }
 
   /** Execute a prepared call with a hard deadline linked to the caller signal. */
   async execute(prepared: PreparedToolCall, ctx: ToolExecutionContext): Promise<unknown> {
     const definition = BY_NAME.get(prepared.name)!;
+    if (prepared.egress) {
+      // Re-run permanent checks + classification immediately before
+      // transport; the envelope must still match, and escalated egress
+      // needs an approval bound to exactly this envelope.
+      const fresh = this.prepare(prepared.name, prepared.args, ctx);
+      if (!fresh.egress || fresh.egress.envelopeHash !== prepared.egress.envelopeHash) {
+        throw new ToolError('egress_denied', 'Egress envelope changed before execution; refusing to send.');
+      }
+      if (fresh.egress.kind === 'require_approval'
+        && ctx.egress?.approvedEnvelopeHash !== fresh.egress.envelopeHash) {
+        throw new ToolError('egress_approval_required',
+          'This outbound request requires human approval before it can be sent.');
+      }
+    }
     const controller = new AbortController();
     const onCallerAbort = () => controller.abort();
     if (ctx.signal) {
@@ -695,18 +757,7 @@ export function boundResult(result: unknown): unknown {
   };
 }
 
-const SECRET_KEY = /(password|secret|token|api[-_]?key|authorization|cookie)/i;
 /** Redact secret-shaped values before args/results are persisted or shown. */
-export function redactForLog(value: unknown, depth = 0): unknown {
-  if (depth > 6) return '[truncated]';
-  if (typeof value === 'string') return value.length > 2000 ? `${value.slice(0, 2000)}…` : value;
-  if (Array.isArray(value)) return value.slice(0, 50).map((v) => redactForLog(v, depth + 1));
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
-      out[key] = SECRET_KEY.test(key) ? '[redacted]' : redactForLog(v, depth + 1);
-    }
-    return out;
-  }
-  return value;
+export function redactForLog(value: unknown): unknown {
+  return redactValue(value);
 }

@@ -131,6 +131,9 @@ export interface SafeHttpOptions {
   signal?: AbortSignal;
   /** Exact hosts or `*.example.com` patterns; empty = any public host. */
   allowedHosts?: string[];
+  /** PR4: approved/auto envelope; redirects may not leave it. */
+  egressEnvelopeHash?: string;
+  egressAuto?: boolean;
   /** TEST ONLY: injectable DNS resolver. */
   resolve?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
   /** TEST ONLY: injectable single-hop transport (receives validated IP). */
@@ -294,6 +297,7 @@ export async function safeHttpRequest(rawUrl: string, options: SafeHttpOptions):
   let currentUrl = rawUrl;
   let method = options.method.toUpperCase();
   let body = options.body;
+  let headers = { ...options.headers };
   let redirects = 0;
 
   for (;;) {
@@ -308,7 +312,7 @@ export async function safeHttpRequest(rawUrl: string, options: SafeHttpOptions):
     let hop: Awaited<ReturnType<typeof singleHop>>;
     try {
       hop = await transport({
-        url, ip, method, headers: options.headers ?? {}, body,
+        url, ip, method, headers, body,
         timeoutMs: remaining, signal: options.signal,
       });
     } catch (err) {
@@ -323,12 +327,37 @@ export async function safeHttpRequest(rawUrl: string, options: SafeHttpOptions):
       if (redirects > MAX_REDIRECTS) {
         throw new SafeHttpError('too_many_redirects', `More than ${MAX_REDIRECTS} redirects.`);
       }
-      currentUrl = new URL(location, url).toString();
+      const target = new URL(location, url);
+      // Redirect enforcement before any request to the target: manual
+      // handling only, no downgrade, no cross-host hop outside the
+      // approved/auto envelope, and no sensitive headers across hosts.
+      if (url.protocol === 'https:' && target.protocol === 'http:') {
+        throw new SafeHttpError('blocked_redirect', 'HTTPS to HTTP redirects are blocked.');
+      }
+      if (target.hostname.toLowerCase() !== url.hostname.toLowerCase()) {
+        headers = Object.fromEntries(Object.entries(headers).filter(([name]) =>
+          !['authorization', 'cookie', 'x-api-key', 'content-type'].includes(name.toLowerCase())));
+        body = undefined;
+        throw new SafeHttpError('blocked_redirect',
+          'Cross-host redirects are outside the approved egress envelope; submit the final URL as a new request.');
+      }
+      if ((hop.status === 307 || hop.status === 308) && !['GET', 'HEAD'].includes(method)) {
+        throw new SafeHttpError('blocked_redirect',
+          'Redirects that preserve a non-GET request are outside the approved egress envelope.');
+      }
+      if (/(token|secret|password|api[_-]?key|authorization|cookie)\s*[:=]/i.test(target.search)
+        || target.search.length > 200) {
+        throw new SafeHttpError('blocked_redirect',
+          'Redirect target query is outside the approved egress envelope.');
+      }
+      currentUrl = target.toString();
       if (hop.status === 303 || ((hop.status === 301 || hop.status === 302) && method === 'POST')) {
         method = 'GET';
         body = undefined;
+        headers = Object.fromEntries(Object.entries(headers).filter(([name]) =>
+          name.toLowerCase() !== 'content-type'));
       }
-      continue; // full re-validation of the redirect target
+      continue; // full SSRF/DNS/policy re-validation before transport
     }
     const contentType = hop.headers['content-type'];
     return {

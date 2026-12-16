@@ -172,8 +172,10 @@ describe('memory (Phase 3)', () => {
     await chat(app, a.headers, agent.id, 'What is my name and what do I prefer?');
     const lastCall = fake.calls[fake.calls.length - 1]!;
     const systemText = lastCall.messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n');
-    expect(systemText).toMatch(/Long-term memory/);
-    expect(systemText).toMatch(/Abdallah/);
+    expect(systemText).not.toMatch(/Abdallah/);
+    const untrusted = lastCall.messages.find((m) => m.content.includes('<untrusted-data'))!;
+    expect(untrusted.role).toBe('user');
+    expect(untrusted.content).toMatch(/Abdallah/);
   });
 
   it('memoryEnabled=false disables recall and extraction', async () => {
@@ -187,7 +189,7 @@ describe('memory (Phase 3)', () => {
     expect(systemText).not.toMatch(/Long-term memory/);
   });
 
-  it('buildContext merges instructions+memory+knowledge into ONE system message', () => {
+  it('buildContext keeps memory+knowledge out of system role (untrusted data frame)', () => {
     // Regression: Gemini via LangChain rejects multiple system messages
     // (verified live in Phase 3).
     const agent = {
@@ -199,8 +201,12 @@ describe('memory (Phase 3)', () => {
     });
     expect(messages.filter((m) => m.role === 'system')).toHaveLength(1);
     expect(messages[0]!.content).toMatch(/Be brief/);
-    expect(messages[0]!.content).toMatch(/User likes tea/);
-    expect(messages[0]!.content).toMatch(/Tea is hot/);
+    expect(messages[0]!.content).not.toMatch(/User likes tea/);
+    expect(messages[0]!.content).not.toMatch(/Tea is hot/);
+    const untrusted = messages.find((m) => m.content.includes('<untrusted-data'))!;
+    expect(untrusted.role).toBe('user');
+    expect(untrusted.content).toMatch(/User likes tea/);
+    expect(untrusted.content).toMatch(/Tea is hot/);
   });
 
   it('extraction heuristics are documented and secret-filtered', () => {

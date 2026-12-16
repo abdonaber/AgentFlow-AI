@@ -1,0 +1,256 @@
+import { createHash } from 'node:crypto';
+import net from 'node:net';
+import { isPublicIp } from './http.js';
+
+/**
+ * Hardening PR4 egress policy. Permanent security checks run before
+ * classification and approval: human approval can authorize an escalated
+ * public request, but it can never authorize SSRF/internal/metadata
+ * destinations, URL credentials, or secret-shaped outbound data.
+ */
+export type EgressDecisionKind = 'allow_auto' | 'require_approval' | 'deny';
+export type TaintSourceKind =
+  | 'knowledge' | 'memory' | 'web' | 'http' | 'tool_output'
+  | 'workflow_input' | 'trigger_input' | 'llm_output';
+
+export interface TaintSource {
+  id: string;
+  kind: TaintSourceKind;
+  /** Bounded content used only for granular overlap checks. Never logged. */
+  content: string;
+}
+
+export interface EgressContext {
+  taint?: TaintSource[];
+  /** True only after the existing PR2 approval path approved this envelope. */
+  approvedEnvelopeHash?: string;
+}
+
+export interface EgressDecision {
+  kind: EgressDecisionKind;
+  reasons: string[];
+  summary: string;
+  envelopeHash: string;
+  taintSourceIds: string[];
+}
+
+export const EGRESS_POLICY_VERSION = 1;
+
+const SECRET_PATTERNS: RegExp[] = [
+  /\bsk-[A-Za-z0-9_-]{16,}\b/,
+  /\bAIza[A-Za-z0-9_-]{20,}\b/,
+  /\bghp_[A-Za-z0-9]{20,}\b/,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
+  /\bAKIA[A-Z0-9]{16}\b/,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /\b(password|passwd|pwd|api[_-]?key|secret|token|authorization|cookie)\s*[:=]\s*\S+/i,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}\b/i,
+];
+
+export function containsSecretShaped(value: string): boolean {
+  return SECRET_PATTERNS.some((re) => re.test(value));
+}
+
+export function hostMatchesAllowlist(hostname: string, patterns: string[]): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, '');
+  return patterns.some((raw) => {
+    const pattern = raw.trim().toLowerCase().replace(/\.$/, '');
+    if (!pattern) return false;
+    if (pattern.startsWith('*.')) return host === pattern.slice(2) || host.endsWith(pattern.slice(1));
+    return host === pattern;
+  });
+}
+
+function normalize(value: string): string {
+  return value.toLowerCase().normalize('NFKC').replace(/[^a-z0-9\u0600-\u06ff@._/-]+/g, ' ');
+}
+function tokens(value: string): string[] {
+  return normalize(value).split(/\s+/).filter((t) => t.length >= 3);
+}
+function shingles(value: string, size = 3): Set<string> {
+  const t = tokens(value);
+  const out = new Set<string>();
+  for (let i = 0; i + size <= t.length; i += 1) out.add(t.slice(i, i + size).join(' '));
+  return out;
+}
+
+/**
+ * Granular taint: retrieved content being present does not escalate every
+ * request. A request is taint-linked only when its destination or payload
+ * shares a meaningful fragment/entity with a specific untrusted source.
+ * Rephrasing does not clear taint when distinctive tokens/entities remain.
+ */
+export function taintMatches(outbound: string, hostname: string | undefined, sources: TaintSource[] = []): TaintSource[] {
+  const outNorm = ` ${normalize(outbound)} `;
+  const outShingles = shingles(outbound);
+  const outTokens = new Set(tokens(outbound));
+  return sources.filter((source) => {
+    const contentNorm = normalize(source.content);
+    if (hostname && contentNorm.includes(hostname.toLowerCase())) return true;
+    for (const shingle of shingles(source.content)) {
+      if (outShingles.has(shingle)) return true;
+    }
+    // Distinctive entities survive paraphrase: emails, URLs, long numbers,
+    // and uncommon long tokens copied into the outbound payload.
+    const entities = source.content.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+|https?:\/\/[^\s"']+|\b\d{6,}\b|\b[A-Za-z0-9_-]{16,}\b/g) ?? [];
+    if (entities.some((e) => outNorm.includes(normalize(e)))) return true;
+    const distinctive = tokens(source.content).filter((t) => t.length >= 10);
+    return distinctive.some((t) => outTokens.has(t));
+  });
+}
+
+function envelopeHash(value: unknown): string {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+function queryRisk(url: URL): string[] {
+  const reasons: string[] = [];
+  const query = url.search.slice(1);
+  if (query.length > 160) reasons.push('long_query');
+  for (const [key, value] of url.searchParams) {
+    if (/(token|secret|password|api[_-]?key|auth|cookie|session)/i.test(key)) reasons.push('sensitive_query_key');
+    if (value.length > 80 || /^[A-Za-z0-9+/=_-]{40,}$/.test(value)) reasons.push('encoded_or_long_query_value');
+    if (containsSecretShaped(`${key}=${value}`)) reasons.push('secret_shaped_query');
+  }
+  return [...new Set(reasons)];
+}
+
+export interface HttpEgressInput {
+  url: string;
+  method: string;
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+export function classifyHttpEgress(
+  input: HttpEgressInput,
+  options: { allowedHosts: string[]; taint?: TaintSource[] },
+): EgressDecision {
+  const method = input.method.toUpperCase();
+  const headerNames = Object.keys(input.headers ?? {}).map((h) => h.toLowerCase()).sort();
+  let url: URL | null = null;
+  try { url = new URL(input.url); } catch { /* deny below */ }
+  const summaryUrl = url ? redactUrl(url.toString()) : '[invalid url]';
+  const baseEnvelope = {
+    version: EGRESS_POLICY_VERSION, tool: 'http_request', method,
+    url: url?.toString() ?? input.url, headerNames,
+    bodyHash: input.body ? envelopeHash(input.body) : undefined,
+  };
+  const deny = (reasons: string[]): EgressDecision => ({
+    kind: 'deny', reasons, summary: `${method} ${summaryUrl}`,
+    envelopeHash: envelopeHash({ ...baseEnvelope, reasons }), taintSourceIds: [],
+  });
+  if (!url) return deny(['invalid_url']);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return deny(['unsupported_scheme']);
+  if (url.username || url.password) return deny(['url_credentials']);
+  const hostname = url.hostname.toLowerCase().replace(/\.$/, '');
+  if (!hostname || hostname === 'localhost' || hostname.endsWith('.localhost')
+    || hostname === 'metadata' || hostname === 'metadata.google.internal'
+    || hostname === 'instance-data' || hostname.endsWith('.internal') || hostname.endsWith('.local')) {
+    return deny(['internal_or_metadata_host']);
+  }
+  if (net.isIP(hostname) && !isPublicIp(hostname)) return deny(['private_or_reserved_ip']);
+  const defaultPort = url.protocol === 'https:' ? 443 : 80;
+  const port = url.port ? Number(url.port) : defaultPort;
+  // A configured allowlist is a hard ceiling (existing semantics); an
+  // unconfigured allowlist means no automatic execution, not any-host auto.
+  if (options.allowedHosts.length > 0 && !hostMatchesAllowlist(hostname, options.allowedHosts)) {
+    return deny(['host_not_allowlisted']);
+  }
+  if (port !== defaultPort && options.allowedHosts.length === 0) return deny(['nonstandard_port']);
+  if (['GET', 'HEAD'].includes(method) && input.body) return deny(['body_on_get_head']);
+  const outbound = `${url.toString()}\n${input.body ?? ''}\n${Object.values(input.headers ?? {}).join('\n')}`;
+  if (containsSecretShaped(outbound)) return deny(['secret_shaped_outbound_data']);
+  if (headerNames.some((h) => ['authorization', 'cookie', 'x-api-key'].includes(h))) {
+    return deny(['sensitive_header']);
+  }
+
+  const matchedTaint = taintMatches(outbound, hostname, options.taint);
+  const reasons: string[] = [];
+  if (!['GET', 'HEAD'].includes(method)) reasons.push('non_get_head');
+  if (url.protocol !== 'https:' || port !== 443) reasons.push('not_https_443');
+  if (options.allowedHosts.length === 0) reasons.push('no_explicit_allowlist');
+  if (input.body) reasons.push('request_body');
+  reasons.push(...queryRisk(url));
+  if (matchedTaint.length > 0) reasons.push('taint_linked_destination_or_payload');
+  const uniqueReasons = [...new Set(reasons)];
+  return {
+    kind: uniqueReasons.length === 0 ? 'allow_auto' : 'require_approval',
+    reasons: uniqueReasons,
+    summary: `${method} ${summaryUrl}${uniqueReasons.length ? ` (${uniqueReasons.join(', ')})` : ''}`,
+    envelopeHash: envelopeHash({
+      ...baseEnvelope, reasons: uniqueReasons,
+      taintSourceIds: matchedTaint.map((s) => s.id).sort(),
+    }),
+    taintSourceIds: matchedTaint.map((s) => s.id),
+  };
+}
+
+export function classifyWebSearchEgress(
+  query: string,
+  options: { taint?: TaintSource[] } = {},
+): EgressDecision {
+  const matchedTaint = taintMatches(query, undefined, options.taint);
+  const reasons: string[] = [];
+  if (containsSecretShaped(query)) reasons.push('secret_shaped_query');
+  if (query.length > 160) reasons.push('long_query');
+  if (matchedTaint.length > 0) reasons.push('taint_linked_query');
+  const deny = reasons.includes('secret_shaped_query');
+  return {
+    kind: deny ? 'deny' : reasons.length ? 'require_approval' : 'allow_auto',
+    reasons,
+    summary: `web_search ${redactText(query).slice(0, 160)}`,
+    envelopeHash: envelopeHash({
+      version: EGRESS_POLICY_VERSION, tool: 'web_search', query,
+      reasons, taintSourceIds: matchedTaint.map((s) => s.id).sort(),
+    }),
+    taintSourceIds: matchedTaint.map((s) => s.id),
+  };
+}
+
+export function redactText(value: string): string {
+  let out = value;
+  for (const pattern of SECRET_PATTERNS) out = out.replace(new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`), '[redacted]');
+  out = out.replace(/([?&][^=&#\s]+)=([^&#\s]+)/g, '$1=[redacted]');
+  return out;
+}
+
+export function redactUrl(value: string): string {
+  try {
+    const url = new URL(value);
+    url.username = '';
+    url.password = '';
+    for (const key of url.searchParams.keys()) url.searchParams.set(key, '[redacted]');
+    return redactText(url.toString());
+  } catch {
+    return redactText(value);
+  }
+}
+
+/** Value-level redaction for persisted/displayed args, results and errors. */
+export function redactValue(value: unknown, depth = 0): unknown {
+  if (depth > 6) return '[truncated]';
+  if (typeof value === 'string') {
+    const redacted = /^https?:\/\//i.test(value.trim()) ? redactUrl(value.trim()) : redactText(value);
+    return redacted.length > 2000 ? `${redacted.slice(0, 2000)}…` : redacted;
+  }
+  if (Array.isArray(value)) return value.slice(0, 50).map((v) => redactValue(v, depth + 1));
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = /(password|secret|token|api[-_]?key|authorization|cookie)/i.test(key)
+        ? '[redacted]' : redactValue(v, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+export function makeTaintSource(kind: TaintSourceKind, content: unknown, id?: string): TaintSource {
+  const text = typeof content === 'string' ? content : JSON.stringify(content ?? '');
+  return {
+    id: id ?? `${kind}:${envelopeHash(text).slice(0, 12)}`,
+    kind,
+    content: text.slice(0, 8000),
+  };
+}

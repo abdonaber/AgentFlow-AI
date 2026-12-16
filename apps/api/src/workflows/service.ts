@@ -21,6 +21,7 @@ import type {
   WorkflowRecord, WorkflowRepository,
 } from '../repositories.js';
 import { redactForLog, ToolError } from '../tools/registry.js';
+import { makeTaintSource, type TaintSource, type TaintSourceKind } from '../tools/egress.js';
 import type { ToolsService } from '../tools/service.js';
 
 /**
@@ -156,6 +157,28 @@ function renderValue(value: unknown, state: WorkflowGraphState): unknown {
       Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, renderValue(v, state)]));
   }
   return value;
+}
+
+/** Granular workflow taint: only input/predecessor outputs actually
+ *  referenced by this step (template or incoming edge) taint it. */
+function taintForStep(
+  ctx: { execution: WorkflowExecutionRecord }, step: WorkflowStep, state: WorkflowGraphState,
+): TaintSource[] {
+  const configText = JSON.stringify(step.config ?? {});
+  const incoming = new Set(ctx.execution.definition.edges.filter((e) => e.to === step.id).map((e) => e.from));
+  const sources: TaintSource[] = [];
+  if (configText.includes('{{input}}') || configText.includes('{{ input }}')) {
+    sources.push(makeTaintSource('workflow_input', state.input, 'workflow_input'));
+  }
+  for (const [stepId, output] of Object.entries(state.outputs)) {
+    if (!incoming.has(stepId) && !configText.includes(`steps.${stepId}.output`)) continue;
+    const producer = ctx.execution.definition.steps.find((x) => x.id === stepId);
+    const kind: TaintSourceKind = producer?.type === 'knowledge_search' ? 'knowledge'
+      : producer?.type === 'memory' ? 'memory'
+      : producer?.type === 'llm' || producer?.type === 'agent' ? 'llm_output' : 'tool_output';
+    sources.push(makeTaintSource(kind, output, `${kind}:${stepId}`));
+  }
+  return sources;
 }
 
 export function evaluateCondition(step: WorkflowStep, state: WorkflowGraphState): boolean {
@@ -1097,7 +1120,8 @@ export class WorkflowService {
     });
     const prepared = await this.deps.runtime.prepare(
       organizationId, conversation.id, ownerId, ctx.role);
-    const result = await this.deps.runtime.execute(prepared, prompt, { signal });
+    const result = await this.deps.runtime.execute(prepared, prompt,
+      { signal, taint: taintForStep(ctx, step, state) });
     if (result.approval) {
       await this.setAgentApproval(ctx, step.id, conversation.id, result.approval.id);
       const decision = interruptWorkflow<{ decision: 'approve' | 'reject'; approvalId?: string }>({
@@ -1178,7 +1202,10 @@ export class WorkflowService {
       };
     }
     const args = renderValue(step.config.toolArgs ?? {}, state) as Record<string, unknown>;
-    const toolCtx = { organizationId, userId: ownerId, role: ctx.role, agent, signal };
+    const toolCtx = {
+      organizationId, userId: ownerId, role: ctx.role, agent, signal,
+      egress: { taint: taintForStep(ctx, step, state) },
+    };
     let prepared;
     try {
       prepared = this.deps.tools.registry.prepare(toolName, args, toolCtx);
@@ -1188,7 +1215,9 @@ export class WorkflowService {
     if (prepared.sensitive) {
       const decision = interruptWorkflow<{ decision: 'approve' | 'reject' }>({
         stepId: step.id, kind: 'tool_approval',
-        message: `Approve sensitive tool "${toolName}" in step "${step.name}"?`,
+        message: prepared.egress
+          ? `Approve outbound request in step "${step.name}": ${prepared.egress.summary}?`
+          : `Approve sensitive tool "${toolName}" in step "${step.name}"?`,
         toolName, args: redactForLog(prepared.args) as Record<string, unknown>,
       });
       if (decision.decision !== 'approve') {
@@ -1196,7 +1225,13 @@ export class WorkflowService {
       }
     }
     try {
-      const result = await this.deps.tools.registry.execute(prepared, toolCtx);
+      const result = await this.deps.tools.registry.execute(prepared, {
+        ...toolCtx,
+        egress: {
+          ...toolCtx.egress,
+          approvedEnvelopeHash: prepared.sensitive ? prepared.egress?.envelopeHash : undefined,
+        },
+      });
       return { tool: toolName, result, text: stringifyValue(result) };
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') throw err;
