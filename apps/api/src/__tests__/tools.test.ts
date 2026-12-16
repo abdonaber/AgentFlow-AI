@@ -826,6 +826,31 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
     expect(seen).toEqual(['example.com', 'https:']);
   });
 
+  it('same-host redirect with encoded secret/sensitive query is reclassified and never sent', async () => {
+    for (const location of [
+      'https://example.com/final?q=%73k-1234567890abcdefghij',
+      'https://example.com/final?q=%2573k-1234567890abcdefghij',
+      'https://example.com/final?%74oken=abc123',
+      'https://example.com/final?q=password%3Dhunter2secret',
+    ]) {
+      const seen: string[] = [];
+      const reg = registry({
+        httpResolve: async () => [{ address: '93.184.216.34', family: 4 }],
+        httpTransport: async (req) => {
+          seen.push(req.url.toString());
+          return { status: 302, headers: { location }, body: '', truncated: false };
+        },
+      });
+      await expect(
+        reg.execute(reg.prepare('http_request', { url: 'https://example.com/start' }, ctx()), ctx()),
+        location,
+      ).rejects.toThrow(/outside the approved egress envelope/);
+      // Only the original request was transported; the decoded-policy-
+      // blocked redirect target received no request.
+      expect(seen).toEqual(['https://example.com/start']);
+    }
+  });
+
   it('web_search: tainted/long query escalates, secret denied, redirect and oversize blocked', async () => {
     const { makeTaintSource } = await import('../tools/egress.js');
     const reg = registry({ search: { tavilyApiKey: 'test-key' } });

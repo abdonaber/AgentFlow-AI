@@ -134,6 +134,12 @@ export interface SafeHttpOptions {
   /** PR4: approved/auto envelope; redirects may not leave it. */
   egressEnvelopeHash?: string;
   egressAuto?: boolean;
+  /** PR4: reclassify the (decoded-aware) redirect target with the egress
+   *  policy before sending; return false to block the hop. */
+  validateRedirectTarget?: (target: {
+    url: URL; method: string;
+    headers: Record<string, string>; body?: string;
+  }) => boolean;
   /** TEST ONLY: injectable DNS resolver. */
   resolve?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
   /** TEST ONLY: injectable single-hop transport (receives validated IP). */
@@ -351,18 +357,46 @@ export async function safeHttpRequest(rawUrl: string, options: SafeHttpOptions):
         throw new SafeHttpError('blocked_redirect',
           'Redirects that preserve a non-GET request are outside the approved egress envelope.');
       }
-      if (/(token|secret|password|api[_-]?key|authorization|cookie)\s*[:=]/i.test(target.search)
-        || target.search.length > 200) {
-        throw new SafeHttpError('blocked_redirect',
-          'Redirect target query is outside the approved egress envelope.');
-      }
-      currentUrl = target.toString();
+      let nextMethod = method;
+      let nextBody = body;
+      let nextHeaders = headers;
       if (hop.status === 303 || ((hop.status === 301 || hop.status === 302) && method === 'POST')) {
-        method = 'GET';
-        body = undefined;
-        headers = Object.fromEntries(Object.entries(headers).filter(([name]) =>
+        nextMethod = 'GET';
+        nextBody = undefined;
+        nextHeaders = Object.fromEntries(Object.entries(headers).filter(([name]) =>
           name.toLowerCase() !== 'content-type'));
       }
+      // Reclassify the redirect target with the egress policy before any
+      // request is sent to it. The classifier decodes percent-encoding
+      // repeatedly, so an encoded secret/sensitive query on the same host
+      // cannot slip past a raw-text check. Without a policy callback, fall
+      // back to the same check on the decoded query.
+      if (options.validateRedirectTarget) {
+        if (!options.validateRedirectTarget({
+          url: target, method: nextMethod, headers: nextHeaders, body: nextBody,
+        })) {
+          throw new SafeHttpError('blocked_redirect',
+            'Redirect target is outside the approved egress envelope; submit the final URL as a new request.');
+        }
+      } else {
+        let decodedSearch = target.search;
+        for (let i = 0; i < 3; i += 1) {
+          try {
+            const decoded = decodeURIComponent(decodedSearch.replace(/\+/g, ' '));
+            if (decoded === decodedSearch) break;
+            decodedSearch = decoded;
+          } catch { break; }
+        }
+        if (/(token|secret|password|api[_-]?key|authorization|cookie)\s*[:=]/i.test(decodedSearch)
+          || target.search.length > 200) {
+          throw new SafeHttpError('blocked_redirect',
+            'Redirect target query is outside the approved egress envelope.');
+        }
+      }
+      currentUrl = target.toString();
+      method = nextMethod;
+      body = nextBody;
+      headers = nextHeaders;
       continue; // full SSRF/DNS/policy re-validation before transport
     }
     const contentType = hop.headers['content-type'];

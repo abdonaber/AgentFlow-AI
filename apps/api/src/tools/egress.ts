@@ -189,7 +189,7 @@ export function classifyHttpEgress(
   if (port !== defaultPort && options.allowedHosts.length === 0) return deny(['nonstandard_port']);
   if (['GET', 'HEAD'].includes(method) && input.body) return deny(['body_on_get_head']);
   const outbound = `${url.toString()}\n${input.body ?? ''}\n${Object.values(input.headers ?? {}).join('\n')}`;
-  if (containsSecretShaped(outbound) || containsSecretShaped(decodeRepeatedly(url.search))
+  if (containsSecretShaped(outbound) || containsSecretShaped(decodeRepeatedly(url.toString()))
     || queryRisk(url).includes('secret_shaped_query')) {
     return deny(['secret_shaped_outbound_data']);
   }

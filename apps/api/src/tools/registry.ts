@@ -224,6 +224,13 @@ async function executeHttpRequest(
     url: string; method: string;
     headers?: Record<string, string>; body?: string;
   };
+  // Baseline classification of the approved/auto request: a redirect hop
+  // may not introduce a denial, a new escalation reason, or a new taint
+  // source beyond this envelope (no approval exists mid-redirect).
+  const baseline = classifyHttpEgress({
+    url: input.url, method: input.method,
+    headers: input.headers, body: input.body,
+  }, { allowedHosts: deps.httpAllowedHosts, taint: ctx.egress?.taint });
   try {
     const result = await safeHttpRequest(input.url, {
       method: input.method,
@@ -233,6 +240,15 @@ async function executeHttpRequest(
       signal: ctx.signal,
       allowedHosts: deps.httpAllowedHosts,
       egressEnvelopeHash: ctx.egress?.approvedEnvelopeHash,
+      validateRedirectTarget: (target) => {
+        const decision = classifyHttpEgress({
+          url: target.url.toString(), method: target.method,
+          headers: target.headers, body: target.body,
+        }, { allowedHosts: deps.httpAllowedHosts, taint: ctx.egress?.taint });
+        if (decision.kind === 'deny') return false;
+        if (!decision.reasons.every((r) => baseline.reasons.includes(r))) return false;
+        return decision.taintSourceIds.every((id) => baseline.taintSourceIds.includes(id));
+      },
       resolve: deps.httpResolve,
       transport: deps.httpTransport,
     });

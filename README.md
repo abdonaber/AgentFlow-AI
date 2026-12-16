@@ -143,7 +143,10 @@ incl. cloud metadata/CGNAT/reserved blocked for IPv4 and IPv6 incl.
 mapped forms), TCP connected to the validated IP with Host/TLS SNI and
 certificate verification against the hostname (DNS-rebinding resistant),
 redirects handled manually and re-validated per hop (max 3; cross-host
-and HTTPS-downgrade hops are blocked before sending), response size
+and HTTPS-downgrade hops are blocked before sending, and every redirect
+target is reclassified by the egress policy on its decoded form, so an
+encoded secret or sensitive query on the same host is blocked before
+transport and no hop may escalate beyond the approved/auto envelope), response size
 capped, and the model may only set `accept`/`content-type` headers (no
 Authorization or Cookie). Egress classification (Hardening PR4): only a
 clean allowlisted HTTPS GET/HEAD (and a clean short web-search query)
@@ -610,7 +613,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-322 tests pass locally (vitest, 21 files).
+323 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 
