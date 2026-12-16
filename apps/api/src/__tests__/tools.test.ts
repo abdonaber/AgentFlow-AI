@@ -1174,4 +1174,29 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
     expect(redacted).not.toContain('abcdefghijklmnop');
     expect(redacted).toContain('[redacted]');
   });
+
+  it('quoted secret fields in HTTP response bodies are redacted', async () => {
+    const { redactText, containsSecretShaped } = await import('../tools/egress.js');
+    // JSON body as returned by http_request: quoted keys defeated the old
+    // `password\s*[:=]` pattern (closing quote before the colon).
+    const body = '{"user":"sam","password":"hunter2","access_token":"tok-123",'
+      + '"nested":{"client_secret":"shh"},"note":"hello"}';
+    const redacted = redactText(body);
+    expect(redacted).not.toContain('hunter2');
+    expect(redacted).not.toContain('tok-123');
+    expect(redacted).not.toContain('shh');
+    expect(redacted).toContain('"password":"[redacted]"');
+    expect(redacted).toContain('"access_token":"[redacted]"');
+    expect(redacted).toContain('"user":"sam"');
+    expect(redacted).toContain('"note":"hello"');
+    // Single-quoted, escaped (double-encoded), numeric and header forms.
+    expect(redactText("{'api_key': 'key-456'}")).not.toContain('key-456');
+    expect(redactText('{\\"password\\":\\"hunter2\\"}')).not.toContain('hunter2');
+    expect(redactText('{"password": 12345}')).not.toContain('12345');
+    expect(redactText('Authorization: Bearer abcdefghijklmnop'))
+      .not.toContain('abcdefghijklmnop');
+    // Detection (outbound denial) sees the quoted form too.
+    expect(containsSecretShaped(body)).toBe(true);
+    expect(containsSecretShaped('{"user":"sam","note":"hello"}')).toBe(false);
+  });
 });

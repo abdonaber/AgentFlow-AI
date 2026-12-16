@@ -39,15 +39,37 @@ export interface EgressDecision {
 
 export const EGRESS_POLICY_VERSION = 1;
 
-const SECRET_PATTERNS: RegExp[] = [
+// Secret-bearing field names, including compound forms (access_token,
+// client_secret) whose underscore defeats a bare \btoken\b/\bsecret\b.
+const SECRET_FIELD_NAMES =
+  '(?:access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret'
+  + '|private[_-]?key|api[ _-]?key|password|passwd|pwd|secret|token'
+  + '|authorization|cookie)';
+// A secret field as it appears in JSON response bodies and config text:
+// the key may be quoted ({"password":"..."}) or backslash-escaped inside a
+// double-encoded body ({\"password\":\"...\"}), and the value may be a
+// quoted string, a Bearer/Basic credential, or a bare token. Matching only
+// `password\s*[:=]` missed the closing quote before the colon, so quoted
+// secrets in HTTP response bodies reached the model context and the
+// persisted conversation unredacted.
+const SECRET_FIELD_VALUE =
+  '(?:\\\\?"(?:\\\\.|[^"\\\\])*\\\\?"|\\\\?\'(?:\\\\.|[^\'\\\\])*\\\\?\''
+  + '|(?:Bearer|Basic)\\s+\\S+|[^\\s,}\\]&]+)';
+const SECRET_VALUE_PATTERNS: RegExp[] = [
   /\bsk-[A-Za-z0-9_-]{16,}\b/,
   /\bAIza[A-Za-z0-9_-]{20,}\b/,
   /\bghp_[A-Za-z0-9]{20,}\b/,
   /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
   /\bAKIA[A-Z0-9]{16}\b/,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
-  /\b(password|passwd|pwd|api[_-]?key|secret|token|authorization|cookie)\s*[:=]\s*\S+/i,
   /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}\b/i,
+];
+const SECRET_PATTERNS: RegExp[] = [
+  ...SECRET_VALUE_PATTERNS,
+  new RegExp(
+    `(?:\\\\?["'])?\\b${SECRET_FIELD_NAMES}(?:\\\\?["'])?\\s*[:=]\\s*${SECRET_FIELD_VALUE}`,
+    'i',
+  ),
 ];
 
 export function containsSecretShaped(value: string): boolean {
@@ -458,8 +480,19 @@ export function classifyWebSearchEgress(
 }
 
 export function redactText(value: string): string {
-  let out = value;
-  for (const pattern of SECRET_PATTERNS) out = out.replace(new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`), '[redacted]');
+  // Redact secret fields first, preserving the (possibly quoted) key and
+  // the surrounding structure: {"password":"hunter2"} becomes
+  // {"password":"[redacted]"} instead of leaking or mangling the body.
+  let out = value.replace(
+    new RegExp(
+      `((?:\\\\?["'])?\\b${SECRET_FIELD_NAMES}(?:\\\\?["'])?\\s*[:=]\\s*)${SECRET_FIELD_VALUE}`,
+      'gi',
+    ),
+    '$1"[redacted]"',
+  );
+  // Value-shaped secrets only here: re-running the field pattern would
+  // match the just-redacted {"password":"[redacted]"} and erase the key.
+  for (const pattern of SECRET_VALUE_PATTERNS) out = out.replace(new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`), '[redacted]');
   out = out.replace(/([?&][^=&#\s]+)=([^&#\s]+)/g, '$1=[redacted]');
   return out;
 }
