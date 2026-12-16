@@ -163,6 +163,65 @@ function cjkBigrams(value: string): Set<string> {
 function tokens(value: string): string[] {
   return normalize(value).split(/\s+/).filter((t) => t.length >= 3);
 }
+// Exact short-name matching needs the two-character tokens that tokens()
+// drops ("Li" in "Li Wei", "Jo" in "Jo Wu"): without them the name forms
+// no bigram on either side and a copied exact name leaves automatically.
+// Generic/function vocabulary is excluded so an exact generic phrase
+// ("weather today", "customer record", "meeting notes") that merely
+// overlaps retrieved content does not escalate.
+const COMMON_TAINT_TOKENS = new Set([
+  'the', 'and', 'for', 'with', 'from', 'this', 'that', 'customer',
+  'record', 'records', 'account', 'internal', 'document', 'example',
+  'https', 'http', 'www', 'com',
+  // Function words, including two-letter ones exact tokenization keeps.
+  'go', 'to', 'do', 'it', 'up', 'on', 'in', 'of', 'at', 'by', 'an',
+  'as', 'be', 'me', 'my', 'we', 'us', 'so', 'no', 'ok', 'am', 'is',
+  'if', 'or', 'are', 'was', 'were', 'has', 'have', 'had', 'will',
+  'would', 'can', 'could', 'should', 'not', 'but', 'all', 'any',
+  'per', 'via', 'out', 'off', 'over', 'under', 'into', 'about',
+  // Generic phrase vocabulary: overlap on these alone is not a copied
+  // name or distinctive entity.
+  'weather', 'today', 'tomorrow', 'yesterday', 'meeting', 'notes',
+  'note', 'project', 'update', 'status', 'report', 'team', 'user',
+  'users', 'data', 'info', 'information', 'contact', 'details',
+  'general', 'daily', 'weekly', 'monthly', 'summary', 'review',
+  'please', 'thank', 'thanks', 'hello', 'good', 'morning',
+  'afternoon', 'evening', 'new', 'old', 'big', 'day', 'time',
+  'work', 'home', 'page', 'site', 'web', 'app', 'list', 'item',
+  'items', 'name', 'names', 'client', 'clients', 'person', 'people',
+  'company', 'office', 'phone', 'email', 'address', 'city',
+  'country', 'market', 'markets', 'price', 'order', 'orders',
+  'service', 'services', 'support', 'help', 'question', 'answer',
+]);
+function exactTokens(value: string): string[] {
+  return normalize(value).match(/[\p{L}\p{M}]{2,}/gu) ?? [];
+}
+function exactBigrams(value: string): Set<string> {
+  const t = exactTokens(value);
+  const out = new Set<string>();
+  for (let i = 0; i + 2 <= t.length; i += 1) out.add(t.slice(i, i + 2).join(' '));
+  return out;
+}
+// A capitalized two-token sequence in the source ("Li Wei", "Jo Wu") is
+// name-like even when its compact length is only four; lowercase exact
+// overlaps need a compact length of at least five ("li wei") so short
+// generic pairs stay granular.
+function capitalizedNameBigrams(value: string): Set<string> {
+  const out = new Set<string>();
+  const normalized = value.normalize('NFKC');
+  const matches = [...normalized.matchAll(/[\p{L}\p{M}]{2,}/gu)];
+  for (let i = 0; i + 2 <= matches.length; i += 1) {
+    const [a, b] = [matches[i], matches[i + 1]];
+    const between = normalized.slice((a.index ?? 0) + a[0].length, b.index ?? 0);
+    if (!/^\s+$/.test(between)) continue;
+    const nameLike = (token: string) =>
+      /^\p{Lu}/u.test(token) && token !== token.toUpperCase();
+    if (nameLike(a[0]) && nameLike(b[0])) {
+      out.add(`${a[0].toLowerCase()} ${b[0].toLowerCase()}`);
+    }
+  }
+  return out;
+}
 function shingles(value: string, size = 3): Set<string> {
   const t = tokens(value);
   const out = new Set<string>();
@@ -189,10 +248,26 @@ export function taintMatches(outbound: string, hostname: string | undefined, sou
     for (const shingle of shingles(source.content)) {
       if (outShingles.has(shingle)) return true;
     }
+    // Short exact names whose parts fall below the general token floor
+    // ("Li Wei": tokens() drops "Li", so the name forms no bigram above)
+    // are taint-linked when the exact two-token sequence is copied.
+    // Both parts must be non-generic, and a four-character compact name
+    // ("Jo Wu") must be capitalized as a name in the source, so exact
+    // generic phrases do not escalate.
+    const outExactBigrams = exactBigrams(decodedOutbound);
+    const capitalizedNames = capitalizedNameBigrams(source.content);
+    for (const bigram of exactBigrams(source.content)) {
+      if (!outExactBigrams.has(bigram)) continue;
+      const parts = bigram.split(' ');
+      const compactLength = bigram.replace(' ', '').length;
+      if (Math.min(...parts.map((t) => t.length)) > 3) continue;
+      if (parts.some((t) => COMMON_TAINT_TOKENS.has(t))) continue;
+      if (compactLength >= 5 || capitalizedNames.has(bigram)) return true;
+    }
     // Short exact overlaps: a copied two-token phrase or short code is
     // taint-linked even though it forms no 3-token shingle. Common-word
     // pairs alone do not escalate (granular, not presence-based).
-    const common = new Set(['the', 'and', 'for', 'with', 'from', 'this', 'that', 'customer', 'record', 'records', 'account', 'internal', 'document', 'example', 'https', 'http', 'www', 'com']);
+    const common = COMMON_TAINT_TOKENS;
     const outBigrams = shingles(decodedOutbound, 2);
     for (const bigram of shingles(source.content, 2)) {
       const parts = bigram.split(' ');

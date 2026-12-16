@@ -768,6 +768,61 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
     expect(reg.prepare('http_request', { url: 'https://example.com/docs' }, named).egress?.kind).toBe('allow_auto');
   });
 
+  it('short exact names below the token floor escalate; generic phrases do not', async () => {
+    const { makeTaintSource } = await import('../tools/egress.js');
+    const reg = registry({ search: { tavilyApiKey: 'test-key' } });
+    // "Li" is dropped by the general >=3-char tokenization, so the exact
+    // name forms no ordinary bigram; copying it must still escalate in
+    // web_search and HTTP, including URL-encoded forms.
+    const named = ctx({ egress: { taint: [makeTaintSource('memory', 'Customer Li Wei prefers tea.')] } });
+    expect(reg.prepare('web_search', { query: 'Li Wei' }, named).egress?.kind)
+      .toBe('require_approval');
+    for (const url of [
+      'https://example.com/c?q=Li%20Wei',
+      'https://example.com/c?q=Li+Wei',
+      'https://example.com/c?q=Li%2520Wei',
+      'https://example.com/c?q=li-wei',
+    ]) {
+      expect(reg.prepare('http_request', { url }, named).egress?.kind, url)
+        .toBe('require_approval');
+    }
+    // Case in the source does not matter for a five-character compact name,
+    // and a short part beside a longer surname is still the exact name.
+    const lower = ctx({ egress: { taint: [makeTaintSource('memory', 'customer li wei prefers tea.')] } });
+    expect(reg.prepare('web_search', { query: 'Li Wei' }, lower).egress?.kind)
+      .toBe('require_approval');
+    const smith = ctx({ egress: { taint: [makeTaintSource('memory', 'Customer Li Smith prefers tea.')] } });
+    expect(reg.prepare('web_search', { query: 'Li Smith' }, smith).egress?.kind)
+      .toBe('require_approval');
+    // A four-character compact name capitalized in the source is a name.
+    const joWu = ctx({ egress: { taint: [makeTaintSource('memory', 'Customer Jo Wu prefers tea.')] } });
+    expect(reg.prepare('web_search', { query: 'Jo Wu' }, joWu).egress?.kind)
+      .toBe('require_approval');
+    expect(reg.prepare('http_request', { url: 'https://example.com/c?q=Jo%20Wu' }, joWu)
+      .egress?.kind).toBe('require_approval');
+    // One short part alone is not the exact name, and unrelated clean
+    // destinations stay granular.
+    expect(reg.prepare('web_search', { query: 'Li' }, named).egress?.kind).toBe('allow_auto');
+    expect(reg.prepare('web_search', { query: 'Wei' }, named).egress?.kind).toBe('allow_auto');
+    expect(reg.prepare('http_request', { url: 'https://example.com/docs' }, named)
+      .egress?.kind).toBe('allow_auto');
+    // Exact generic phrases overlapping retrieved content do not escalate.
+    const generic = ctx({
+      egress: {
+        taint: [makeTaintSource('knowledge',
+          'Weather today is sunny. The customer record and meeting notes '
+          + 'cover the project update and status report.')],
+      },
+    });
+    for (const query of [
+      'weather today', 'customer record', 'meeting notes',
+      'project update', 'status report',
+    ]) {
+      expect(reg.prepare('web_search', { query }, generic).egress?.kind, query)
+        .toBe('allow_auto');
+    }
+  });
+
   it('non-Latin Unicode taint copies escalate: Japanese, Cyrillic and Hebrew', async () => {
     const { makeTaintSource } = await import('../tools/egress.js');
     const reg = registry({ search: { tavilyApiKey: 'test-key' } });

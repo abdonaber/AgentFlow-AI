@@ -165,7 +165,9 @@ Hebrew names/phrases, with CJK character-fragment matching (including
 two-character names embedded in longer unspaced runs on both the source
 and outbound sides) where word
 spaces are absent — and run on the payload percent-decoded until stable,
-so exact short-name copies such as `John%20Doe` and deeply encoded secrets still escalate
+so exact short-name copies such as `John%20Doe` and `Li%20Wei` (whose
+two-character part falls below the general token floor; exact generic
+phrases alone do not escalate) and deeply encoded secrets still escalate
 or are denied, residual excessive encoding is denied outright, and a
 taint source truncated beyond the inspected bound escalates outbound
 requests instead of assuming the unseen remainder is unrelated). Escalated requests pause the run, an
@@ -624,7 +626,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-328 tests pass locally (vitest, 21 files).
+329 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 
