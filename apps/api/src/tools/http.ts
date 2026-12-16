@@ -380,14 +380,15 @@ export async function safeHttpRequest(rawUrl: string, options: SafeHttpOptions):
         }
       } else {
         let decodedSearch = target.search;
-        for (let i = 0; i < 3; i += 1) {
+        for (let i = 0; i < 32; i += 1) {
           try {
             const decoded = decodeURIComponent(decodedSearch.replace(/\+/g, ' '));
             if (decoded === decodedSearch) break;
             decodedSearch = decoded;
           } catch { break; }
         }
-        if (/(token|secret|password|api[_-]?key|authorization|cookie)\s*[:=]/i.test(decodedSearch)
+        if (/%[0-9a-f]{2}/i.test(decodedSearch)
+          || /(token|secret|password|api[_-]?key|authorization|cookie)\s*[:=]/i.test(decodedSearch)
           || target.search.length > 200) {
           throw new SafeHttpError('blocked_redirect',
             'Redirect target query is outside the approved egress envelope.');

@@ -782,6 +782,62 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
       .toThrow(/denied by egress policy/);
   });
 
+  it('deeply percent-encoded secrets are decoded to stability or denied as residual encoding', () => {
+    const reg = registry({ search: { tavilyApiKey: 'test-key' } });
+    const encodeLayers = (value: string, layers: number) => {
+      let out = value;
+      for (let i = 0; i < layers; i += 1) out = encodeURIComponent(out);
+      return out;
+    };
+    // 10 layers: fully decoded by classification, secret denial applies.
+    const deepSecret = encodeLayers('sk-1234567890abcdefghij', 10);
+    expect(() => reg.prepare('http_request', {
+      url: `https://example.com/?q=${deepSecret}`,
+    }, ctx())).toThrow(/denied by egress policy/);
+    expect(() => reg.prepare('web_search', { query: deepSecret }, ctx()))
+      .toThrow(/denied by egress policy/);
+    // Beyond the decode cap, residual encoding is denied, never waved through.
+    const excessive = `%${'25'.repeat(40)}73k-1234567890abcdefghij`;
+    expect(() => reg.prepare('http_request', {
+      url: `https://example.com/?q=${excessive}`,
+    }, ctx())).toThrow(/excessive_percent_encoding/);
+    expect(() => reg.prepare('web_search', { query: excessive }, ctx()))
+      .toThrow(/excessive_percent_encoding/);
+    // Deeply encoded taint copy still escalates once decoded.
+    const named = ctx({
+      egress: {
+        taint: [{
+          id: 'memory:deep', kind: 'memory' as const,
+          content: 'Customer John Doe prefers tea.',
+        }],
+      },
+    });
+    expect(reg.prepare('http_request', {
+      url: `https://example.com/c?q=${encodeLayers('John Doe', 8)}`,
+    }, named).egress?.kind).toBe('require_approval');
+  });
+
+  it('taint source truncated beyond 8000 chars escalates outbound requests', async () => {
+    const { makeTaintSource } = await import('../tools/egress.js');
+    const reg = registry({ search: { tavilyApiKey: 'test-key' } });
+    // Distinctive entity sits beyond the inspected bound: coverage is
+    // incomplete, so even an otherwise clean request must escalate.
+    const big = makeTaintSource('tool_output',
+      `${'filler '.repeat(1200)}contact abdallah@example.com`);
+    expect(big.truncated).toBe(true);
+    const scoped = ctx({ egress: { taint: [big] } });
+    const decision = reg.prepare('http_request', { url: 'https://example.com/docs' }, scoped).egress;
+    expect(decision?.kind).toBe('require_approval');
+    expect(decision?.reasons).toContain('taint_source_truncated');
+    expect(reg.prepare('web_search', { query: 'weather today' }, scoped).egress?.kind)
+      .toBe('require_approval');
+    // At/under the bound there is no truncation escalation.
+    const exact = makeTaintSource('tool_output', 'x'.repeat(8000));
+    expect(exact.truncated).toBeUndefined();
+    expect(reg.prepare('http_request', { url: 'https://example.com/docs' },
+      ctx({ egress: { taint: [exact] } })).egress?.kind).toBe('allow_auto');
+  });
+
   it('same-host redirect that changes the port is blocked before transport', async () => {
     const seen: string[] = [];
     await expect(safeHttpRequest('https://example.com/start', {

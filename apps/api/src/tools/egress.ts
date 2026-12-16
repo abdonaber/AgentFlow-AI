@@ -18,6 +18,9 @@ export interface TaintSource {
   kind: TaintSourceKind;
   /** Bounded content used only for granular overlap checks. Never logged. */
   content: string;
+  /** True when content exceeded the bound: overlap coverage is incomplete,
+   *  so outbound requests must escalate rather than assume unrelated. */
+  truncated?: boolean;
 }
 
 export interface EgressContext {
@@ -51,11 +54,16 @@ export function containsSecretShaped(value: string): boolean {
   return SECRET_PATTERNS.some((re) => re.test(value));
 }
 
-/** Bounded repeated percent-decoding so encoded secrets cannot evade the
- *  permanent checks (e.g. ?q=%73k-... or double-encoded %2573k-...). */
+/** Repeated percent-decoding until stable so deeply encoded secrets or
+ *  taint cannot evade the permanent checks (e.g. ?q=%73k-... or many
+ *  layers of %252525...). Each successful pass strictly consumes %XX
+ *  triplets, so this terminates; the generous cap only bounds abuse, and
+ *  anything still encoded at the cap is rejected by callers via
+ *  hasResidualPercentEncoding instead of being waved through. */
+export const MAX_DECODE_PASSES = 32;
 export function decodeRepeatedly(value: string): string {
   let out = value;
-  for (let i = 0; i < 3; i += 1) {
+  for (let i = 0; i < MAX_DECODE_PASSES; i += 1) {
     try {
       const decoded = decodeURIComponent(out.replace(/\+/g, ' '));
       if (decoded === out) break;
@@ -63,6 +71,13 @@ export function decodeRepeatedly(value: string): string {
     } catch { break; }
   }
   return out;
+}
+
+/** True when percent-encoding remains after decoding to stability/cap
+ *  (excessive nesting or malformed sequences such as %FF): such payloads
+ *  cannot be fully inspected, so classification denies them outright. */
+export function hasResidualPercentEncoding(value: string): boolean {
+  return /%[0-9a-f]{2}/i.test(decodeRepeatedly(value));
 }
 
 export function hostMatchesAllowlist(hostname: string, patterns: string[]): boolean {
@@ -197,7 +212,10 @@ export function classifyHttpEgress(
   if (port !== defaultPort && options.allowedHosts.length === 0) return deny(['nonstandard_port']);
   if (['GET', 'HEAD'].includes(method) && input.body) return deny(['body_on_get_head']);
   const outbound = `${url.toString()}\n${input.body ?? ''}\n${Object.values(input.headers ?? {}).join('\n')}`;
-  if (containsSecretShaped(outbound) || containsSecretShaped(decodeRepeatedly(url.toString()))
+  if (hasResidualPercentEncoding(outbound)) {
+    return deny(['excessive_percent_encoding']);
+  }
+  if (containsSecretShaped(outbound) || containsSecretShaped(decodeRepeatedly(outbound))
     || queryRisk(url).includes('secret_shaped_query')) {
     return deny(['secret_shaped_outbound_data']);
   }
@@ -206,6 +224,9 @@ export function classifyHttpEgress(
   }
 
   const matchedTaint = taintMatches(outbound, hostname, options.taint);
+  // A truncated taint source cannot prove this request is unrelated to
+  // the unseen remainder, so it escalates like a taint link.
+  const truncatedTaint = (options.taint ?? []).filter((s) => s.truncated);
   const reasons: string[] = [];
   if (!['GET', 'HEAD'].includes(method)) reasons.push('non_get_head');
   if (url.protocol !== 'https:' || port !== 443) reasons.push('not_https_443');
@@ -213,16 +234,18 @@ export function classifyHttpEgress(
   if (input.body) reasons.push('request_body');
   reasons.push(...queryRisk(url));
   if (matchedTaint.length > 0) reasons.push('taint_linked_destination_or_payload');
+  if (truncatedTaint.length > 0) reasons.push('taint_source_truncated');
   const uniqueReasons = [...new Set(reasons)];
+  const taintIds = [...new Set([...matchedTaint, ...truncatedTaint].map((s) => s.id))];
   return {
     kind: uniqueReasons.length === 0 ? 'allow_auto' : 'require_approval',
     reasons: uniqueReasons,
     summary: `${method} ${summaryUrl}${uniqueReasons.length ? ` (${uniqueReasons.join(', ')})` : ''}`,
     envelopeHash: envelopeHash({
       ...baseEnvelope, reasons: uniqueReasons,
-      taintSourceIds: matchedTaint.map((s) => s.id).sort(),
+      taintSourceIds: [...taintIds].sort(),
     }),
-    taintSourceIds: matchedTaint.map((s) => s.id),
+    taintSourceIds: taintIds,
   };
 }
 
@@ -231,20 +254,25 @@ export function classifyWebSearchEgress(
   options: { taint?: TaintSource[] } = {},
 ): EgressDecision {
   const matchedTaint = taintMatches(query, undefined, options.taint);
+  const truncatedTaint = (options.taint ?? []).filter((s) => s.truncated);
+  const taintIds = [...new Set([...matchedTaint, ...truncatedTaint].map((s) => s.id))];
   const reasons: string[] = [];
+  if (hasResidualPercentEncoding(query)) reasons.push('excessive_percent_encoding');
   if (containsSecretShaped(query) || containsSecretShaped(decodeRepeatedly(query))) reasons.push('secret_shaped_query');
   if (query.length > 160) reasons.push('long_query');
   if (matchedTaint.length > 0) reasons.push('taint_linked_query');
-  const deny = reasons.includes('secret_shaped_query');
+  if (truncatedTaint.length > 0) reasons.push('taint_source_truncated');
+  const deny = reasons.includes('secret_shaped_query')
+    || reasons.includes('excessive_percent_encoding');
   return {
     kind: deny ? 'deny' : reasons.length ? 'require_approval' : 'allow_auto',
     reasons,
     summary: `web_search ${redactText(query).slice(0, 160)}`,
     envelopeHash: envelopeHash({
       version: EGRESS_POLICY_VERSION, tool: 'web_search', query,
-      reasons, taintSourceIds: matchedTaint.map((s) => s.id).sort(),
+      reasons, taintSourceIds: [...taintIds].sort(),
     }),
-    taintSourceIds: matchedTaint.map((s) => s.id),
+    taintSourceIds: taintIds,
   };
 }
 
@@ -286,11 +314,16 @@ export function redactValue(value: unknown, depth = 0): unknown {
   return value;
 }
 
+export const MAX_TAINT_CONTENT_CHARS = 8000;
 export function makeTaintSource(kind: TaintSourceKind, content: unknown, id?: string): TaintSource {
   const text = typeof content === 'string' ? content : JSON.stringify(content ?? '');
   return {
     id: id ?? `${kind}:${envelopeHash(text).slice(0, 12)}`,
     kind,
-    content: text.slice(0, 8000),
+    content: text.slice(0, MAX_TAINT_CONTENT_CHARS),
+    // Coverage beyond the bound is not inspected; classification
+    // escalates outbound requests while such a source is in scope
+    // instead of treating the unseen remainder as unrelated.
+    ...(text.length > MAX_TAINT_CONTENT_CHARS ? { truncated: true } : {}),
   };
 }
