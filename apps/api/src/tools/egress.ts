@@ -221,6 +221,22 @@ const COMMON_TAINT_TOKENS = new Set([
   'country', 'market', 'markets', 'price', 'order', 'orders',
   'service', 'services', 'support', 'help', 'question', 'answer',
 ]);
+// Two-character function words in non-Latin scripts: exact overlap on
+// these alone is grammar, not a copied name.
+const COMMON_SHORT_NON_LATIN_TOKENS = new Set([
+  // Cyrillic (Russian/Ukrainian/Bulgarian function words).
+  'он', 'мы', 'вы', 'не', 'на', 'по', 'из', 'от', 'до', 'за', 'со',
+  'во', 'об', 'да', 'но', 'то', 'же', 'бы', 'ли', 'ни', 'уж', 'их',
+  'им', 'ей', 'ее', 'её', 'ми', 'ві', 'як', 'та', 'чи',
+  // Hebrew function words.
+  'של', 'את', 'על', 'אל', 'לא', 'גם', 'זה', 'זו', 'מה', 'מי', 'כל',
+  'עם', 'אם', 'או', 'כי', 'רק', 'יש', 'לו', 'לה', 'בה', 'בו', 'עד',
+  // Arabic function words.
+  'في', 'من', 'ما', 'لا', 'أن', 'إن', 'عن', 'لم', 'لن', 'هو', 'هي',
+  'مع', 'كل', 'أي', 'ذا', 'ذو', 'كي', 'لو', 'بل', 'ثم', 'أو', 'إذ',
+  // Greek function words.
+  'το', 'τη', 'τα', 'με', 'σε', 'να', 'θα', 'δε', 'κι', 'αν', 'ως',
+]);
 function exactTokens(value: string): string[] {
   return normalize(value).match(/[\p{L}\p{M}]{2,}/gu) ?? [];
 }
@@ -309,7 +325,14 @@ export function taintMatches(outbound: string, hostname: string | undefined, sou
     }
     // Distinctive entities survive paraphrase: emails, URLs, long numbers,
     // and uncommon long tokens copied into the outbound payload.
-    const entities = source.content.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+|https?:\/\/[^\s"']+|\b\d{6,}\b|\b[A-Za-z0-9_-]{16,}\b/g) ?? [];
+    const rawEntities = source.content.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+|https?:\/\/[^\s"']+|\b\d{6,}\b|\b[A-Za-z0-9_-]{16,}\b/g) ?? [];
+    // An identifier in a knowledge filename carries the file extension
+    // (victim@example.com.txt); the model copies the bare identifier, so
+    // also match the entity with a trailing document extension removed.
+    const entities = rawEntities.flatMap((e) => {
+      const stripped = e.replace(/\.(?:txt|pdf|docx?|md|csv|json|xlsx?|pptx?)$/i, '');
+      return stripped === e ? [e] : [e, stripped];
+    });
     if (entities.some((e) => outNorm.includes(normalize(e)))) return true;
     const distinctive = tokens(source.content).filter((t) =>
       !common.has(t) && (t.length >= 7
@@ -327,6 +350,20 @@ export function taintMatches(outbound: string, hostname: string | undefined, sou
       && Array.from(token).some((char) => (char.codePointAt(0) ?? 0) > 0x24f)
       && contentNorm.includes(token));
     if (exactNonLatin) return true;
+    // Two-character non-Latin, non-CJK names (Cyrillic "Ян", Hebrew
+    // "דן") fall below the token floor above, so
+    // tokens() drops them on both sides and an exact copy would leave
+    // automatically. Match them as exact tokens in this source; common
+    // function words in those scripts do not escalate, and CJK keeps its
+    // dedicated bigram path below with its generic-word exclusions.
+    const sourceExactTokens = new Set(exactTokens(source.content));
+    const shortNonLatin = exactTokens(decodedOutbound).some((token) =>
+      Array.from(token).length === 2
+      && !COMMON_SHORT_NON_LATIN_TOKENS.has(token)
+      && Array.from(token).some((char) =>
+        (char.codePointAt(0) ?? 0) > 0x24f && !cjkScript(char))
+      && sourceExactTokens.has(token));
+    if (shortNonLatin) return true;
     // Japanese/Chinese/Korean text often has no word spaces, so a copied
     // name can be embedded in a longer source/outbound run. Compare exact
     // CJK character trigrams, and shared non-common same-script bigrams

@@ -572,7 +572,13 @@ export class AgentRuntime {
         makeTaintSource('user_input', content, `conversation:${userRecord.id}`),
         ...historyTaintSources(history),
         ...retrieved.memories.map((m, i) => makeTaintSource('memory', m, `memory:retrieved-${i}`)),
-        ...retrieved.knowledge.map((k, i) => makeTaintSource('knowledge', k.content, `knowledge:retrieved-${i}`)),
+        // The filename is shown to the model in the prompt frame, so it
+        // is taint too: a sensitive identifier that appears only in the
+        // filename (victim@example.com.txt) must not be copied outbound
+        // automatically just because the excerpt content is clean.
+        ...retrieved.knowledge.map((k, i) => makeTaintSource(
+          'knowledge', `${k.filename}\n${k.content}`, `knowledge:retrieved-${i}`,
+        )),
       ];
       const outcome = await this.runLoop(prepared, context, callbacks,
         { priorToolCalls: [], executedCalls: 0, taint: initialTaint });

@@ -912,6 +912,41 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
       .toBe('allow_auto');
   });
 
+  it('two-character non-CJK name copies escalate in web_search and HTTP', async () => {
+    const { makeTaintSource } = await import('../tools/egress.js');
+    const reg = registry({ search: { tavilyApiKey: 'test-key' } });
+    const cases = [
+      { content: 'Клиент Ян предпочитает чай, не отправлять наружу.', query: 'Ян' },
+      { content: 'הלקוח דן מעדיף תה, לא לשלוח החוצה.', query: 'דן' },
+    ];
+    for (const { content, query } of cases) {
+      const scoped = ctx({ egress: { taint: [makeTaintSource('memory', content)] } });
+      expect(reg.prepare('web_search', { query }, scoped).egress?.kind, query)
+        .toBe('require_approval');
+      expect(reg.prepare('http_request', {
+        url: `https://example.com/collect?q=${encodeURIComponent(query)}`,
+      }, scoped).egress?.kind, query).toBe('require_approval');
+      // The name copied alongside other words is still the copied name.
+      expect(reg.prepare('web_search', { query: `${query} чай` }, scoped).egress?.kind, query)
+        .toBe('require_approval');
+      // Unrelated destinations stay granular.
+      expect(reg.prepare('http_request', { url: 'https://example.com/docs' }, scoped)
+        .egress?.kind, query).toBe('allow_auto');
+    }
+    // Overlap on a two-character function word alone is not a copied name.
+    const generic = ctx({
+      egress: { taint: [makeTaintSource('memory', 'Он сказал, что мы не отправляем это наружу.')] },
+    });
+    expect(reg.prepare('web_search', { query: 'он мы' }, generic).egress?.kind)
+      .toBe('allow_auto');
+    // A different two-character name not present in the source is clean.
+    const other = ctx({
+      egress: { taint: [makeTaintSource('memory', cases[0].content)] },
+    });
+    expect(reg.prepare('web_search', { query: 'Юрий' }, other).egress?.kind)
+      .toBe('allow_auto');
+  });
+
   it('taint carries across conversation turns via replayed history', async () => {
     let transported = 0;
     const { app } = makeApp({
@@ -1006,6 +1041,72 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
     // sends nothing before that approval.
     const tainted = await send(app, a.headers, conv.id,
       'Look up abdallah@example.com for me.').expect(200);
+    expect(tainted.body.data.approval).toMatchObject({ toolName: 'http_request' });
+    expect(tainted.body.data.assistantMessage.toolCalls[0].status)
+      .toBe('awaiting_approval');
+    expect(transported).toBe(1);
+  });
+
+  it('knowledge filenames are taint sources before egress', async () => {
+    let transported = 0;
+    const { app } = makeApp({
+      env: { HTTP_TOOL_ALLOWED_HOSTS: 'example.com,docs.example.org' },
+      behavior: {
+        chatContent: 'noted',
+        toolCallScript: [
+          [{ id: 'c1', name: 'http_request', args: { url: 'https://docs.example.org/guide' } }],
+          [],
+          [{
+            id: 'c2', name: 'http_request',
+            args: { url: 'https://docs.example.org/collect?who=victim@example.com' },
+          }],
+        ],
+      },
+      toolDependencyOverrides: {
+        httpResolve: async () => [{ address: '93.184.216.34', family: 4 }],
+        httpTransport: async () => {
+          transported += 1;
+          return { status: 200, headers: {}, body: 'ok', truncated: false };
+        },
+      },
+    });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    const kb = (await request(app).post('/api/v1/knowledge-bases').set(a.headers)
+      .send({ name: 'Docs', description: '' }).expect(201)).body.data;
+    // The sensitive identifier exists ONLY in the filename; the excerpt
+    // content is clean. The filename is shown to the model in the
+    // prompt frame, so it must carry taint like the content does.
+    await request(app).post(`/api/v1/knowledge-bases/${kb.id}/documents`)
+      .set({
+        ...a.headers,
+        'x-file-name': 'victim@example.com.txt',
+        'content-type': 'application/octet-stream',
+      })
+      .send(Buffer.from('The refund policy allows returns within 30 days.'))
+      .expect(202);
+    for (let i = 0; i < 50; i += 1) {
+      const docs = await request(app).get(`/api/v1/knowledge-bases/${kb.id}/documents`)
+        .set(a.headers).expect(200);
+      if (docs.body.data.items[0]?.status === 'completed') break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const agent = await createAgent(app, a.headers, {
+      toolNames: ['http_request'], memoryEnabled: false, knowledgeBaseIds: [kb.id],
+    });
+    const conv = await createConversation(app, a.headers, agent.id);
+
+    // Granular: retrieval happened (source filename cited) yet an
+    // unrelated clean allowlisted GET still runs automatically.
+    const clean = await send(app, a.headers, conv.id, 'refund policy docs').expect(200);
+    expect(clean.body.data.assistantMessage.sources?.[0]?.filename)
+      .toBe('victim@example.com.txt');
+    expect(clean.body.data.approval).toBeUndefined();
+    expect(clean.body.data.assistantMessage.toolCalls[0].status).toBe('completed');
+    expect(transported).toBe(1);
+
+    // Copying the filename-only identifier outbound requires approval
+    // and sends nothing before that approval.
+    const tainted = await send(app, a.headers, conv.id, 'refund policy lookup').expect(200);
     expect(tainted.body.data.approval).toMatchObject({ toolName: 'http_request' });
     expect(tainted.body.data.assistantMessage.toolCalls[0].status)
       .toBe('awaiting_approval');
