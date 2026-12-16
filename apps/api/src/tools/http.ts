@@ -131,6 +131,15 @@ export interface SafeHttpOptions {
   signal?: AbortSignal;
   /** Exact hosts or `*.example.com` patterns; empty = any public host. */
   allowedHosts?: string[];
+  /** PR4: approved/auto envelope; redirects may not leave it. */
+  egressEnvelopeHash?: string;
+  egressAuto?: boolean;
+  /** PR4: reclassify the (decoded-aware) redirect target with the egress
+   *  policy before sending; return false to block the hop. */
+  validateRedirectTarget?: (target: {
+    url: URL; method: string;
+    headers: Record<string, string>; body?: string;
+  }) => boolean;
   /** TEST ONLY: injectable DNS resolver. */
   resolve?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
   /** TEST ONLY: injectable single-hop transport (receives validated IP). */
@@ -294,6 +303,7 @@ export async function safeHttpRequest(rawUrl: string, options: SafeHttpOptions):
   let currentUrl = rawUrl;
   let method = options.method.toUpperCase();
   let body = options.body;
+  let headers = { ...options.headers };
   let redirects = 0;
 
   for (;;) {
@@ -308,7 +318,7 @@ export async function safeHttpRequest(rawUrl: string, options: SafeHttpOptions):
     let hop: Awaited<ReturnType<typeof singleHop>>;
     try {
       hop = await transport({
-        url, ip, method, headers: options.headers ?? {}, body,
+        url, ip, method, headers, body,
         timeoutMs: remaining, signal: options.signal,
       });
     } catch (err) {
@@ -323,12 +333,75 @@ export async function safeHttpRequest(rawUrl: string, options: SafeHttpOptions):
       if (redirects > MAX_REDIRECTS) {
         throw new SafeHttpError('too_many_redirects', `More than ${MAX_REDIRECTS} redirects.`);
       }
-      currentUrl = new URL(location, url).toString();
-      if (hop.status === 303 || ((hop.status === 301 || hop.status === 302) && method === 'POST')) {
-        method = 'GET';
-        body = undefined;
+      const target = new URL(location, url);
+      // Redirect enforcement before any request to the target: manual
+      // handling only, no downgrade, no cross-host hop outside the
+      // approved/auto envelope, and no sensitive headers across hosts.
+      if (url.protocol === 'https:' && target.protocol === 'http:') {
+        throw new SafeHttpError('blocked_redirect', 'HTTPS to HTTP redirects are blocked.');
       }
-      continue; // full re-validation of the redirect target
+      const currentPort = url.port ? Number(url.port) : url.protocol === 'https:' ? 443 : 80;
+      const targetPort = target.port ? Number(target.port) : target.protocol === 'https:' ? 443 : 80;
+      if (targetPort !== currentPort) {
+        throw new SafeHttpError('blocked_redirect',
+          'Redirects that change the port are outside the approved egress envelope; submit the final URL as a new request.');
+      }
+      if (target.hostname.toLowerCase() !== url.hostname.toLowerCase()) {
+        headers = Object.fromEntries(Object.entries(headers).filter(([name]) =>
+          !['authorization', 'cookie', 'x-api-key', 'content-type'].includes(name.toLowerCase())));
+        body = undefined;
+        throw new SafeHttpError('blocked_redirect',
+          'Cross-host redirects are outside the approved egress envelope; submit the final URL as a new request.');
+      }
+      if ((hop.status === 307 || hop.status === 308) && !['GET', 'HEAD'].includes(method)) {
+        throw new SafeHttpError('blocked_redirect',
+          'Redirects that preserve a non-GET request are outside the approved egress envelope.');
+      }
+      let nextMethod = method;
+      let nextBody = body;
+      let nextHeaders = headers;
+      if (hop.status === 303 || ((hop.status === 301 || hop.status === 302) && method === 'POST')) {
+        nextMethod = 'GET';
+        nextBody = undefined;
+        nextHeaders = Object.fromEntries(Object.entries(headers).filter(([name]) =>
+          name.toLowerCase() !== 'content-type'));
+      }
+      // Reclassify the redirect target with the egress policy before any
+      // request is sent to it. The classifier decodes percent-encoding
+      // repeatedly, so an encoded secret/sensitive query on the same host
+      // cannot slip past a raw-text check. Without a policy callback, fall
+      // back to the same check on the decoded query.
+      if (options.validateRedirectTarget) {
+        if (!options.validateRedirectTarget({
+          url: target, method: nextMethod, headers: nextHeaders, body: nextBody,
+        })) {
+          throw new SafeHttpError('blocked_redirect',
+            'Redirect target is outside the approved egress envelope; submit the final URL as a new request.');
+        }
+      } else {
+        let decodedSearch = target.search;
+        for (let i = 0; i < 32; i += 1) {
+          try {
+            // Only a literal '+' in the original query is a space; a '+'
+            // decoded from %2B is data and stays a plus (see egress.ts).
+            const decoded = decodeURIComponent(
+              i === 0 ? decodedSearch.replace(/\+/g, ' ') : decodedSearch);
+            if (decoded === decodedSearch) break;
+            decodedSearch = decoded;
+          } catch { break; }
+        }
+        if (/%[0-9a-f]{2}/i.test(decodedSearch)
+          || /(token|secret|password|api[_-]?key|authorization|cookie)\s*[:=]/i.test(decodedSearch)
+          || target.search.length > 200) {
+          throw new SafeHttpError('blocked_redirect',
+            'Redirect target query is outside the approved egress envelope.');
+        }
+      }
+      currentUrl = target.toString();
+      method = nextMethod;
+      body = nextBody;
+      headers = nextHeaders;
+      continue; // full SSRF/DNS/policy re-validation before transport
     }
     const contentType = hop.headers['content-type'];
     return {

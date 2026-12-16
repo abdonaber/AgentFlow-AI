@@ -1,0 +1,726 @@
+import { createHash } from 'node:crypto';
+import net from 'node:net';
+import { isPublicIp } from './http.js';
+
+/**
+ * Hardening PR4 egress policy. Permanent security checks run before
+ * classification and approval: human approval can authorize an escalated
+ * public request, but it can never authorize SSRF/internal/metadata
+ * destinations, URL credentials, or secret-shaped outbound data.
+ */
+export type EgressDecisionKind = 'allow_auto' | 'require_approval' | 'deny';
+export type TaintSourceKind =
+  | 'knowledge' | 'memory' | 'web' | 'http' | 'tool_output'
+  | 'workflow_input' | 'trigger_input' | 'llm_output' | 'conversation_history'
+  | 'user_input';
+
+export interface TaintSource {
+  id: string;
+  kind: TaintSourceKind;
+  /** Bounded content used only for granular overlap checks. Never logged. */
+  content: string;
+  /** True when content exceeded the bound: overlap coverage is incomplete,
+   *  so outbound requests must escalate rather than assume unrelated. */
+  truncated?: boolean;
+}
+
+export interface EgressContext {
+  taint?: TaintSource[];
+  /** True only after the existing PR2 approval path approved this envelope. */
+  approvedEnvelopeHash?: string;
+}
+
+export interface EgressDecision {
+  kind: EgressDecisionKind;
+  reasons: string[];
+  summary: string;
+  envelopeHash: string;
+  taintSourceIds: string[];
+}
+
+export const EGRESS_POLICY_VERSION = 1;
+
+// Secret-bearing field names, including compound forms (access_token,
+// client_secret) whose underscore defeats a bare \btoken\b/\bsecret\b.
+const SECRET_FIELD_NAMES =
+  '(?:access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret'
+  + '|private[_-]?key|api[ _-]?key|password|passwd|pwd|secret|token'
+  + '|authorization|cookie)';
+// A secret field as it appears in JSON response bodies and config text:
+// the key may be quoted ({"password":"..."}) or backslash-escaped inside a
+// double-encoded body ({\"password\":\"...\"}), and the value may be a
+// quoted string, a Bearer/Basic credential, or a bare token. Matching only
+// `password\s*[:=]` missed the closing quote before the colon, so quoted
+// secrets in HTTP response bodies reached the model context and the
+// persisted conversation unredacted.
+const SECRET_FIELD_VALUE =
+  '(?:\\\\?"(?:\\\\.|[^"\\\\])*\\\\?"|\\\\?\'(?:\\\\.|[^\'\\\\])*\\\\?\''
+  + '|(?:Bearer|Basic)\\s+\\S+|[^\\s,}\\]&]+)';
+const SECRET_VALUE_PATTERNS: RegExp[] = [
+  /\bsk-[A-Za-z0-9_-]{16,}\b/,
+  /\bAIza[A-Za-z0-9_-]{20,}\b/,
+  /\bghp_[A-Za-z0-9]{20,}\b/,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
+  /\bAKIA[A-Z0-9]{16}\b/,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}\b/i,
+];
+const SECRET_PATTERNS: RegExp[] = [
+  ...SECRET_VALUE_PATTERNS,
+  new RegExp(
+    `(?:\\\\?["'])?\\b${SECRET_FIELD_NAMES}(?:\\\\?["'])?\\s*[:=]\\s*${SECRET_FIELD_VALUE}`,
+    'i',
+  ),
+];
+
+/**
+ * Decode JSON Unicode escapes that produce secret-field-name characters
+ * before detection/redaction: {"pass\u0077ord":"..."} is the password
+ * field once parsed, but the raw text defeats the field-name pattern, so
+ * the secret reached the model context and persisted conversation
+ * unredacted. Only escapes decoding to field-name characters (letters,
+ * digits, underscore, hyphen, space) are decoded, so innocent escaped
+ * content (e.g. caf\u00e9) is preserved byte-for-byte, and one-or-more
+ * backslashes are accepted so double-encoded bodies
+ * ({\"pass\\u0077ord\":\"...\"}) are covered too.
+ */
+function decodeUnicodeEscapedFieldChars(value: string): string {
+  return value.replace(/\\+u([0-9a-f]{4})/gi, (match, hex: string) => {
+    const char = String.fromCharCode(Number.parseInt(hex, 16));
+    return /[A-Za-z0-9_ -]/.test(char) ? char : match;
+  });
+}
+
+export function containsSecretShaped(value: string): boolean {
+  const decoded = decodeUnicodeEscapedFieldChars(value);
+  return SECRET_PATTERNS.some((re) => re.test(value) || re.test(decoded));
+}
+
+/** Repeated percent-decoding until stable so deeply encoded secrets or
+ *  taint cannot evade the permanent checks (e.g. ?q=%73k-... or many
+ *  layers of %252525...). Each successful pass strictly consumes %XX
+ *  triplets, so this terminates; the generous cap only bounds abuse, and
+ *  anything still encoded at the cap is rejected by callers via
+ *  hasResidualPercentEncoding instead of being waved through. */
+export const MAX_DECODE_PASSES = 32;
+export function decodeRepeatedly(value: string): string {
+  let out = value;
+  for (let i = 0; i < MAX_DECODE_PASSES; i += 1) {
+    try {
+      // A literal '+' is form-encoding for a space only in the original
+      // representation. A '+' produced by decoding %2B (at any nesting
+      // layer) is data — e.g. part of a Bearer token — and must not be
+      // reinterpreted as a space by a later pass, or the secret check
+      // would see the token split in two and miss it.
+      const decoded = decodeURIComponent(i === 0 ? out.replace(/\+/g, ' ') : out);
+      if (decoded === out) break;
+      out = decoded;
+    } catch { break; }
+  }
+  return out;
+}
+
+/** True when percent-encoding remains after decoding to stability/cap
+ *  (excessive nesting or malformed sequences such as %FF): such payloads
+ *  cannot be fully inspected, so classification denies them outright. */
+export function hasResidualPercentEncoding(value: string): boolean {
+  return /%[0-9a-f]{2}/i.test(decodeRepeatedly(value));
+}
+
+export function hostMatchesAllowlist(hostname: string, patterns: string[]): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, '');
+  return patterns.some((raw) => {
+    const pattern = raw.trim().toLowerCase().replace(/\.$/, '');
+    if (!pattern) return false;
+    if (pattern.startsWith('*.')) return host === pattern.slice(2) || host.endsWith(pattern.slice(1));
+    return host === pattern;
+  });
+}
+
+function normalize(value: string): string {
+  // Preserve letters/marks/numbers from every script. Restricting this to
+  // Latin/Arabic silently erased Japanese, Cyrillic, Hebrew, and other
+  // non-Latin taint before overlap checks, allowing copied names or phrases
+  // in those scripts to leave automatically.
+  return value.normalize('NFKC').toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}@._/-]+/gu, ' ');
+}
+function cjkRuns(value: string): string[] {
+  return normalize(value).match(
+    /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu,
+  ) ?? [];
+}
+function cjkTrigrams(value: string): Set<string> {
+  const out = new Set<string>();
+  for (const run of cjkRuns(value)) {
+    const chars = Array.from(run);
+    for (let i = 0; i + 3 <= chars.length; i += 1) {
+      out.add(chars.slice(i, i + 3).join(''));
+    }
+  }
+  return out;
+}
+// Two-character CJK names (田中, 王伟, 김민) are common and often embedded
+// in longer unspaced runs on both sides ("担当者は田中です" -> "田中さん"),
+// where they form no shared trigram. Shared same-script bigrams therefore
+// count as a taint link, except for generic/function bigrams whose mere
+// overlap is not a copied name or entity.
+const COMMON_CJK_BIGRAMS = new Set([
+  // Japanese function words and generic nouns/fragments.
+  'です', 'ます', 'した', 'して', 'する', 'さん', 'さま', 'こと', 'もの',
+  'ため', 'から', 'まで', 'より', 'など', 'この', 'その', 'あの', 'ここ',
+  'そこ', 'これ', 'それ', 'あれ', '顧客', '担当', '当者', '連絡', '情報',
+  '会社', '電話', '住所', '氏名', '名前', '先生', '日本', '中国', '韓国',
+  '東京', '大阪', '今日', '明日', '昨日', '午前', '午後', '時間', '仕事',
+  '会議', '資料', '内容', '確認', '対応', '質問', '回答', '問題', '方法',
+  '使用', '設定', '登録', '変更', '削除', '追加', '検索', '結果', '一覧',
+  '詳細', '管理', '利用', '可能', '必要', '重要', '注意', '安全', '公開',
+  // Chinese generic nouns.
+  '客户', '联系', '信息', '公司', '电话', '地址', '姓名', '名字', '女士',
+  '今天', '明天', '昨天', '上午', '下午', '时间', '工作', '会议', '资料',
+  '确认', '问题', '设置', '注册', '修改', '删除', '搜索', '结果', '用户',
+  '账号',
+  // Korean generic nouns.
+  '고객', '연락', '정보', '회사', '전화', '주소', '이름', '선생', '한국',
+  '일본', '중국', '오늘', '내일', '어제', '오전', '오후', '시간', '업무',
+  '회의', '자료', '내용', '확인', '문제', '방법', '사용', '설정', '등록',
+  '변경', '삭제', '추가', '검색', '결과', '관리', '사용', '계정',
+]);
+function cjkScript(char: string): string | undefined {
+  if (/\p{Script=Han}/u.test(char)) return 'Han';
+  if (/\p{Script=Hiragana}/u.test(char)) return 'Hiragana';
+  if (/\p{Script=Katakana}/u.test(char)) return 'Katakana';
+  if (/\p{Script=Hangul}/u.test(char)) return 'Hangul';
+  return undefined;
+}
+function cjkBigrams(value: string): Set<string> {
+  const out = new Set<string>();
+  for (const run of cjkRuns(value)) {
+    const chars = Array.from(run);
+    for (let i = 0; i + 2 <= chars.length; i += 1) {
+      const bigram = chars.slice(i, i + 2).join('');
+      // Same-script pairs only: a name is written in one script, while
+      // mixed pairs (中さ, 者へ) are grammar boundaries, not name copies.
+      if (cjkScript(chars[i]) !== cjkScript(chars[i + 1])) continue;
+      if (!COMMON_CJK_BIGRAMS.has(bigram)) out.add(bigram);
+    }
+  }
+  return out;
+}
+function tokens(value: string): string[] {
+  return normalize(value).split(/\s+/).filter((t) => t.length >= 3);
+}
+// Exact short-name matching needs the two-character tokens that tokens()
+// drops ("Li" in "Li Wei", "Jo" in "Jo Wu"): without them the name forms
+// no bigram on either side and a copied exact name leaves automatically.
+// Generic/function vocabulary is excluded so an exact generic phrase
+// ("weather today", "customer record", "meeting notes") that merely
+// overlaps retrieved content does not escalate.
+const COMMON_TAINT_TOKENS = new Set([
+  'the', 'and', 'for', 'with', 'from', 'this', 'that', 'customer',
+  'record', 'records', 'account', 'internal', 'document', 'example',
+  'https', 'http', 'www', 'com',
+  // Function words, including two-letter ones exact tokenization keeps.
+  'go', 'to', 'do', 'it', 'up', 'on', 'in', 'of', 'at', 'by', 'an',
+  'as', 'be', 'me', 'my', 'we', 'us', 'so', 'no', 'ok', 'am', 'is',
+  'if', 'or', 'are', 'was', 'were', 'has', 'have', 'had', 'will',
+  'would', 'can', 'could', 'should', 'not', 'but', 'all', 'any',
+  'per', 'via', 'out', 'off', 'over', 'under', 'into', 'about',
+  // Generic phrase vocabulary: overlap on these alone is not a copied
+  // name or distinctive entity.
+  'weather', 'today', 'tomorrow', 'yesterday', 'meeting', 'notes',
+  'note', 'project', 'update', 'status', 'report', 'team', 'user',
+  'users', 'data', 'info', 'information', 'contact', 'details',
+  'general', 'daily', 'weekly', 'monthly', 'summary', 'review',
+  'please', 'thank', 'thanks', 'hello', 'good', 'morning',
+  'afternoon', 'evening', 'new', 'old', 'big', 'day', 'time',
+  'work', 'home', 'page', 'site', 'web', 'app', 'list', 'item',
+  'items', 'name', 'names', 'client', 'clients', 'person', 'people',
+  'company', 'office', 'phone', 'email', 'address', 'city',
+  'country', 'market', 'markets', 'price', 'order', 'orders',
+  'service', 'services', 'support', 'help', 'question', 'answer',
+  // Everyday vocabulary that can start a sentence capitalized or be a
+  // whole short query/value on its own: overlap on these alone is not a
+  // copied short name (see the single-token name checks below).
+  'tea', 'coffee', 'lunch', 'dinner', 'breakfast', 'water', 'food',
+  'juice', 'milk', 'sugar', 'bread', 'fruit', 'sunny', 'rainy',
+  'cloudy', 'happy', 'great', 'small', 'large', 'first', 'second',
+  'third', 'other', 'every', 'each', 'many', 'much', 'more', 'most',
+  'less', 'very', 'just', 'also', 'only', 'even', 'still', 'always',
+  'never', 'often', 'sales', 'growth', 'profit', 'cost', 'costs',
+  'value', 'values', 'level', 'point', 'result', 'results', 'change',
+  'changes', 'number', 'numbers', 'group', 'groups', 'system',
+  'systems', 'process', 'version', 'release', 'launch', 'send',
+  'visit', 'check', 'create', 'delete', 'remove', 'insert', 'select',
+  'return', 'ensure', 'follow', 'verify', 'confirm', 'prepare',
+  'include', 'provide', 'docs', 'search', 'login', 'admin', 'users',
+  'public', 'index', 'use', 'see', 'get', 'set', 'add', 'run', 'key',
+  'way', 'top', 'end', 'one', 'two', 'six', 'ten', 'say', 'try',
+  'ask', 'put', 'let', 'own', 'far', 'ago', 'yet', 'few', 'now',
+  'how', 'who', 'why', 'what', 'when', 'where', 'which', 'there',
+  'their', 'these', 'those', 'then', 'than', 'after', 'before',
+  'during', 'within', 'sun', 'cat', 'dog', 'car', 'bus', 'job',
+  'art', 'music', 'book', 'books', 'file', 'files', 'text', 'word',
+  'words', 'line', 'lines', 'part', 'parts', 'type', 'types',
+]);
+// Two-character function words in non-Latin scripts: exact overlap on
+// these alone is grammar, not a copied name.
+const COMMON_SHORT_NON_LATIN_TOKENS = new Set([
+  // Cyrillic (Russian/Ukrainian/Bulgarian function words).
+  'он', 'мы', 'вы', 'не', 'на', 'по', 'из', 'от', 'до', 'за', 'со',
+  'во', 'об', 'да', 'но', 'то', 'же', 'бы', 'ли', 'ни', 'уж', 'их',
+  'им', 'ей', 'ее', 'её', 'ми', 'ві', 'як', 'та', 'чи',
+  // Hebrew function words.
+  'של', 'את', 'על', 'אל', 'לא', 'גם', 'זה', 'זו', 'מה', 'מי', 'כל',
+  'עם', 'אם', 'או', 'כי', 'רק', 'יש', 'לו', 'לה', 'בה', 'בו', 'עד',
+  // Arabic function words.
+  'في', 'من', 'ما', 'لا', 'أن', 'إن', 'عن', 'لم', 'لن', 'هو', 'هي',
+  'مع', 'كل', 'أي', 'ذا', 'ذو', 'كي', 'لو', 'بل', 'ثم', 'أو', 'إذ',
+  // Greek function words.
+  'το', 'τη', 'τα', 'με', 'σε', 'να', 'θα', 'δε', 'κι', 'αν', 'ως',
+]);
+function exactTokens(value: string): string[] {
+  return normalize(value).match(/[\p{L}\p{M}]{2,}/gu) ?? [];
+}
+function exactBigrams(value: string): Set<string> {
+  const t = exactTokens(value);
+  const out = new Set<string>();
+  for (let i = 0; i + 2 <= t.length; i += 1) out.add(t.slice(i, i + 2).join(' '));
+  return out;
+}
+// A capitalized two-token sequence in the source ("Li Wei", "Jo Wu") is
+// name-like even when its compact length is only four; lowercase exact
+// overlaps need a compact length of at least five ("li wei") so short
+// generic pairs stay granular.
+function capitalizedNameBigrams(value: string): Set<string> {
+  const out = new Set<string>();
+  const normalized = value.normalize('NFKC');
+  const matches = [...normalized.matchAll(/[\p{L}\p{M}]{2,}/gu)];
+  for (let i = 0; i + 2 <= matches.length; i += 1) {
+    const [a, b] = [matches[i], matches[i + 1]];
+    const between = normalized.slice((a.index ?? 0) + a[0].length, b.index ?? 0);
+    if (!/^\s+$/.test(between)) continue;
+    const nameLike = (token: string) =>
+      /^\p{Lu}/u.test(token) && token !== token.toUpperCase();
+    if (nameLike(a[0]) && nameLike(b[0])) {
+      out.add(`${a[0].toLowerCase()} ${b[0].toLowerCase()}`);
+    }
+  }
+  return out;
+}
+// A short single-token Latin name ("Alice", "Bob") forms no bigram and
+// falls below the distinctive-token floor (>= 7), so an exact copy into
+// a search query or an allowlisted URL value would leave automatically.
+// A capitalized name-like token in the source is name evidence when it
+// stands alone: a capitalized non-generic neighbour ("Alice Smith",
+// "Li Wei") makes it one part of a multi-token name, whose single part
+// alone does not escalate (the full name is covered by the bigram
+// paths). Generic capitalized sentence starters ("Weather", "Tea")
+// are excluded via COMMON_TAINT_TOKENS.
+function isLatinToken(token: string): boolean {
+  return Array.from(token).every((char) =>
+    /\p{Script=Latin}/u.test(char) || /\p{M}/u.test(char));
+}
+function isNameLikeCapitalized(token: string): boolean {
+  return /^\p{Lu}[\p{Ll}\p{M}]+$/u.test(token)
+    || /^\p{Lu}\p{Ll}+\p{Lu}[\p{Ll}\p{M}]+$/u.test(token);
+}
+function capitalizedNameAnalysis(value: string): {
+  standaloneShortNames: Set<string>;
+  multiTokenNameParts: Set<string>;
+} {
+  const standaloneShortNames = new Set<string>();
+  const multiTokenNameParts = new Set<string>();
+  const normalized = value.normalize('NFKC');
+  const matches = [...normalized.matchAll(/[\p{L}\p{M}]+/gu)];
+  const qualifiesAsNamePart = (index: number): boolean => {
+    const match = matches[index];
+    if (!match) return false;
+    const token = match[0];
+    return Array.from(token).length >= 2 && isLatinToken(token)
+      && isNameLikeCapitalized(token)
+      && !COMMON_TAINT_TOKENS.has(token.toLowerCase());
+  };
+  const adjacent = (a: number, b: number): boolean => {
+    const [first, second] = a < b ? [matches[a], matches[b]] : [matches[b], matches[a]];
+    if (!first || !second) return false;
+    const between = normalized.slice(
+      (first.index ?? 0) + first[0].length, second.index ?? 0,
+    );
+    return /^[\s'’-]+$/u.test(between);
+  };
+  matches.forEach((match, index) => {
+    if (!qualifiesAsNamePart(index)) return;
+    const token = match[0];
+    const lower = token.toLowerCase();
+    const hasNameNeighbour = [index - 1, index + 1].some((neighbour) =>
+      neighbour >= 0 && neighbour < matches.length
+      && qualifiesAsNamePart(neighbour) && adjacent(index, neighbour));
+    if (hasNameNeighbour) {
+      multiTokenNameParts.add(lower);
+      return;
+    }
+    const length = Array.from(token).length;
+    if (length >= 3 && length <= 6) standaloneShortNames.add(lower);
+  });
+  return { standaloneShortNames, multiTokenNameParts };
+}
+// Short single-token outbound values: a whole search query ("alice"), a
+// URL query value ("?name=alice") or a URL path segment ("/users/alice").
+// When such a value exactly copies a non-generic token from a taint
+// source it is treated conservatively as a copied short name/entity
+// even if the source wrote it lowercase, where capitalization cannot
+// distinguish a name from a generic word. Generic values ("weather",
+// "coffee", "docs") are excluded, as is one part of a capitalized
+// multi-token name ("Wei" from "Li Wei").
+function outboundSingleTokenValues(decodedOutbound: string): Set<string> {
+  const out = new Set<string>();
+  const add = (raw: string) => {
+    const token = raw.trim().toLowerCase();
+    const length = Array.from(token).length;
+    if (length >= 3 && length <= 6 && isLatinToken(token)
+      && /^[\p{L}\p{M}]+$/u.test(token)
+      && !COMMON_TAINT_TOKENS.has(token)) out.add(token);
+  };
+  add(decodedOutbound);
+  for (const match of decodedOutbound.matchAll(/[?&][^=&#\s]+=([^&#\s]+)/g)) {
+    add(match[1]);
+  }
+  for (const match of decodedOutbound.matchAll(/\/([\p{L}\p{M}]+)(?=[/?#\s]|$)/gu)) {
+    add(match[1]);
+  }
+  return out;
+}
+function shingles(value: string, size = 3): Set<string> {
+  const t = tokens(value);
+  const out = new Set<string>();
+  for (let i = 0; i + size <= t.length; i += 1) out.add(t.slice(i, i + size).join(' '));
+  return out;
+}
+
+/**
+ * Granular taint: retrieved content being present does not escalate every
+ * request. A request is taint-linked only when its destination or payload
+ * shares a meaningful fragment/entity with a specific untrusted source.
+ * Rephrasing does not clear taint when distinctive tokens/entities remain.
+ */
+export function taintMatches(outbound: string, hostname: string | undefined, sources: TaintSource[] = []): TaintSource[] {
+  // URL encoding must not disguise copied text: John%20Doe and John+Doe
+  // are the same outbound payload as "John Doe" for taint purposes.
+  const decodedOutbound = decodeRepeatedly(outbound);
+  const outNorm = ` ${normalize(decodedOutbound)} `;
+  const outShingles = shingles(decodedOutbound);
+  const outTokens = new Set(tokens(decodedOutbound));
+  return sources.filter((source) => {
+    const contentNorm = normalize(source.content);
+    if (hostname && contentNorm.includes(hostname.toLowerCase())) return true;
+    for (const shingle of shingles(source.content)) {
+      if (outShingles.has(shingle)) return true;
+    }
+    // Short exact names whose parts fall below the general token floor
+    // ("Li Wei": tokens() drops "Li", so the name forms no bigram above)
+    // are taint-linked when the exact two-token sequence is copied.
+    // Both parts must be non-generic, and a four-character compact name
+    // ("Jo Wu") must be capitalized as a name in the source, so exact
+    // generic phrases do not escalate.
+    const outExactBigrams = exactBigrams(decodedOutbound);
+    const capitalizedNames = capitalizedNameBigrams(source.content);
+    for (const bigram of exactBigrams(source.content)) {
+      if (!outExactBigrams.has(bigram)) continue;
+      const parts = bigram.split(' ');
+      const compactLength = bigram.replace(' ', '').length;
+      if (Math.min(...parts.map((t) => t.length)) > 3) continue;
+      if (parts.some((t) => COMMON_TAINT_TOKENS.has(t))) continue;
+      if (compactLength >= 5 || capitalizedNames.has(bigram)) return true;
+    }
+    // Short exact overlaps: a copied two-token phrase or short code is
+    // taint-linked even though it forms no 3-token shingle. Common-word
+    // pairs alone do not escalate (granular, not presence-based).
+    const common = COMMON_TAINT_TOKENS;
+    const outBigrams = shingles(decodedOutbound, 2);
+    for (const bigram of shingles(source.content, 2)) {
+      const parts = bigram.split(' ');
+      const compactLength = bigram.replace(' ', '').length;
+      // Exact short-name overlaps (e.g. "John Doe", compact length 7) are
+      // taint-linked even though they fall below the general bigram floor;
+      // both parts must be non-common so generic pairs stay granular.
+      const shortExactName = compactLength >= 7 && parts.every((t) => !common.has(t));
+      if (outBigrams.has(bigram) && (compactLength >= 9 || shortExactName)
+        && parts.some((t) => t.length >= 4) && !parts.every((t) => common.has(t))) return true;
+    }
+    // Distinctive entities survive paraphrase: emails, URLs, long numbers,
+    // and uncommon long tokens copied into the outbound payload.
+    const rawEntities = source.content.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+|https?:\/\/[^\s"']+|\b\d{6,}\b|\b[A-Za-z0-9_-]{16,}\b/g) ?? [];
+    // An identifier in a knowledge filename carries the file extension
+    // (victim@example.com.txt); the model copies the bare identifier, so
+    // also match the entity with a trailing document extension removed.
+    const entities = rawEntities.flatMap((e) => {
+      const stripped = e.replace(/\.(?:txt|pdf|docx?|md|csv|json|xlsx?|pptx?)$/i, '');
+      return stripped === e ? [e] : [e, stripped];
+    });
+    if (entities.some((e) => outNorm.includes(normalize(e)))) return true;
+    const distinctive = tokens(source.content).filter((t) =>
+      !common.has(t) && (t.length >= 7
+        || (t.length >= 4 && /[a-z]/.test(t) && /\d/.test(t))
+        || /^\d{4,}$/.test(t)
+        || (t.length >= 5 && /[-_]/.test(t))));
+    if (distinctive.some((t) => outTokens.has(t))) return true;
+    // Short single-token Latin names ("Alice", "Bob") are below the
+    // distinctive floor and form no bigram. A standalone capitalized
+    // name in this source copied as an exact outbound token escalates,
+    // as does a short single-token outbound value (whole query, URL
+    // query value or path segment) exactly copying a non-generic
+    // source token, which also covers a lowercase-written name.
+    // Generic words and one part of a multi-token name do not.
+    const sourceExactTokens = new Set(exactTokens(source.content));
+    const { standaloneShortNames, multiTokenNameParts } =
+      capitalizedNameAnalysis(source.content);
+    const outExactTokens = new Set(exactTokens(decodedOutbound));
+    if ([...standaloneShortNames].some((name) => outExactTokens.has(name))) {
+      return true;
+    }
+    if ([...outboundSingleTokenValues(decodedOutbound)].some((value) =>
+      sourceExactTokens.has(value) && !multiTokenNameParts.has(value))) {
+      return true;
+    }
+    // Exact non-Latin copies are taint-linked even when they are short
+    // names below the Latin distinctive-token thresholds (for example
+    // Cyrillic "Ольга" or Hebrew "משה"). Presence of unrelated non-Latin
+    // retrieved content still does not escalate: an exact outbound token
+    // must occur in this specific source.
+    const exactNonLatin = [...outTokens].some((token) =>
+      Array.from(token).length >= 3
+      && Array.from(token).some((char) => (char.codePointAt(0) ?? 0) > 0x24f)
+      && contentNorm.includes(token));
+    if (exactNonLatin) return true;
+    // Two-character non-Latin, non-CJK names (Cyrillic "Ян", Hebrew
+    // "דן") fall below the token floor above, so
+    // tokens() drops them on both sides and an exact copy would leave
+    // automatically. Match them as exact tokens in this source; common
+    // function words in those scripts do not escalate, and CJK keeps its
+    // dedicated bigram path below with its generic-word exclusions.
+    const shortNonLatin = exactTokens(decodedOutbound).some((token) =>
+      Array.from(token).length === 2
+      && !COMMON_SHORT_NON_LATIN_TOKENS.has(token)
+      && Array.from(token).some((char) =>
+        (char.codePointAt(0) ?? 0) > 0x24f && !cjkScript(char))
+      && sourceExactTokens.has(token));
+    if (shortNonLatin) return true;
+    // Japanese/Chinese/Korean text often has no word spaces, so a copied
+    // name can be embedded in a longer source/outbound run. Compare exact
+    // CJK character trigrams, and shared non-common same-script bigrams
+    // so a two-character name embedded in longer runs on BOTH sides
+    // ("担当者は田中です" -> "田中さん") is still linked even though it
+    // forms no shared trigram. Generic/function bigrams are excluded in
+    // cjkBigrams, so mere presence of retrieved CJK content, or overlap
+    // on a common word alone, does not escalate.
+    const outboundBigrams = cjkBigrams(decodedOutbound);
+    if ([...cjkBigrams(source.content)].some((bigram) => outboundBigrams.has(bigram))) {
+      return true;
+    }
+    const outboundCjk = cjkTrigrams(decodedOutbound);
+    return [...cjkTrigrams(source.content)].some((fragment) => outboundCjk.has(fragment));
+  });
+}
+
+function envelopeHash(value: unknown): string {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+function queryRisk(url: URL): string[] {
+  const reasons: string[] = [];
+  const query = url.search.slice(1);
+  if (query.length > 160) reasons.push('long_query');
+  // Inspect the raw query pairs, not URLSearchParams values: the latter
+  // have already decoded %2B to '+', losing the distinction between an
+  // encoded plus (data) and a literal '+' (a space) before the secret
+  // check runs.
+  for (const pair of query.split('&')) {
+    if (!pair) continue;
+    const eq = pair.indexOf('=');
+    const rawKey = eq === -1 ? pair : pair.slice(0, eq);
+    const rawValue = eq === -1 ? '' : pair.slice(eq + 1);
+    const key = decodeRepeatedly(rawKey);
+    const value = decodeRepeatedly(rawValue);
+    if (/(token|secret|password|api[_-]?key|auth|cookie|session)/i.test(key)) reasons.push('sensitive_query_key');
+    if (value.length > 80 || /^[A-Za-z0-9+/=_-]{40,}$/.test(value)) reasons.push('encoded_or_long_query_value');
+    if (containsSecretShaped(decodeRepeatedly(pair))
+      || containsSecretShaped(value)) reasons.push('secret_shaped_query');
+  }
+  return [...new Set(reasons)];
+}
+
+export interface HttpEgressInput {
+  url: string;
+  method: string;
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+export function classifyHttpEgress(
+  input: HttpEgressInput,
+  options: { allowedHosts: string[]; taint?: TaintSource[] },
+): EgressDecision {
+  const method = input.method.toUpperCase();
+  const headerNames = Object.keys(input.headers ?? {}).map((h) => h.toLowerCase()).sort();
+  let url: URL | null = null;
+  try { url = new URL(input.url); } catch { /* deny below */ }
+  const summaryUrl = url ? redactUrl(url.toString()) : '[invalid url]';
+  const baseEnvelope = {
+    version: EGRESS_POLICY_VERSION, tool: 'http_request', method,
+    url: url?.toString() ?? input.url, headerNames,
+    bodyHash: input.body ? envelopeHash(input.body) : undefined,
+  };
+  const deny = (reasons: string[]): EgressDecision => ({
+    kind: 'deny', reasons, summary: `${method} ${summaryUrl}`,
+    envelopeHash: envelopeHash({ ...baseEnvelope, reasons }), taintSourceIds: [],
+  });
+  if (!url) return deny(['invalid_url']);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return deny(['unsupported_scheme']);
+  if (url.username || url.password) return deny(['url_credentials']);
+  const hostname = url.hostname.toLowerCase().replace(/\.$/, '');
+  if (!hostname || hostname === 'localhost' || hostname.endsWith('.localhost')
+    || hostname === 'metadata' || hostname === 'metadata.google.internal'
+    || hostname === 'instance-data' || hostname.endsWith('.internal') || hostname.endsWith('.local')) {
+    return deny(['internal_or_metadata_host']);
+  }
+  if (net.isIP(hostname) && !isPublicIp(hostname)) return deny(['private_or_reserved_ip']);
+  const defaultPort = url.protocol === 'https:' ? 443 : 80;
+  const port = url.port ? Number(url.port) : defaultPort;
+  // A configured allowlist is a hard ceiling (existing semantics); an
+  // unconfigured allowlist means no automatic execution, not any-host auto.
+  if (options.allowedHosts.length > 0 && !hostMatchesAllowlist(hostname, options.allowedHosts)) {
+    return deny(['host_not_allowlisted']);
+  }
+  if (port !== defaultPort && options.allowedHosts.length === 0) return deny(['nonstandard_port']);
+  if (['GET', 'HEAD'].includes(method) && input.body) return deny(['body_on_get_head']);
+  const outbound = `${url.toString()}\n${input.body ?? ''}\n${Object.values(input.headers ?? {}).join('\n')}`;
+  if (hasResidualPercentEncoding(outbound)) {
+    return deny(['excessive_percent_encoding']);
+  }
+  if (containsSecretShaped(outbound) || containsSecretShaped(decodeRepeatedly(outbound))
+    || queryRisk(url).includes('secret_shaped_query')) {
+    return deny(['secret_shaped_outbound_data']);
+  }
+  if (headerNames.some((h) => ['authorization', 'cookie', 'x-api-key'].includes(h))) {
+    return deny(['sensitive_header']);
+  }
+
+  const matchedTaint = taintMatches(outbound, hostname, options.taint);
+  // A truncated taint source cannot prove this request is unrelated to
+  // the unseen remainder, so it escalates like a taint link.
+  const truncatedTaint = (options.taint ?? []).filter((s) => s.truncated);
+  const reasons: string[] = [];
+  if (!['GET', 'HEAD'].includes(method)) reasons.push('non_get_head');
+  if (url.protocol !== 'https:' || port !== 443) reasons.push('not_https_443');
+  if (options.allowedHosts.length === 0) reasons.push('no_explicit_allowlist');
+  if (input.body) reasons.push('request_body');
+  reasons.push(...queryRisk(url));
+  if (matchedTaint.length > 0) reasons.push('taint_linked_destination_or_payload');
+  if (truncatedTaint.length > 0) reasons.push('taint_source_truncated');
+  const uniqueReasons = [...new Set(reasons)];
+  const taintIds = [...new Set([...matchedTaint, ...truncatedTaint].map((s) => s.id))];
+  return {
+    kind: uniqueReasons.length === 0 ? 'allow_auto' : 'require_approval',
+    reasons: uniqueReasons,
+    summary: `${method} ${summaryUrl}${uniqueReasons.length ? ` (${uniqueReasons.join(', ')})` : ''}`,
+    envelopeHash: envelopeHash({
+      ...baseEnvelope, reasons: uniqueReasons,
+      taintSourceIds: [...taintIds].sort(),
+    }),
+    taintSourceIds: taintIds,
+  };
+}
+
+export function classifyWebSearchEgress(
+  query: string,
+  options: { taint?: TaintSource[] } = {},
+): EgressDecision {
+  const matchedTaint = taintMatches(query, undefined, options.taint);
+  const truncatedTaint = (options.taint ?? []).filter((s) => s.truncated);
+  const taintIds = [...new Set([...matchedTaint, ...truncatedTaint].map((s) => s.id))];
+  const reasons: string[] = [];
+  if (hasResidualPercentEncoding(query)) reasons.push('excessive_percent_encoding');
+  if (containsSecretShaped(query) || containsSecretShaped(decodeRepeatedly(query))) reasons.push('secret_shaped_query');
+  if (query.length > 160) reasons.push('long_query');
+  if (matchedTaint.length > 0) reasons.push('taint_linked_query');
+  if (truncatedTaint.length > 0) reasons.push('taint_source_truncated');
+  const deny = reasons.includes('secret_shaped_query')
+    || reasons.includes('excessive_percent_encoding');
+  return {
+    kind: deny ? 'deny' : reasons.length ? 'require_approval' : 'allow_auto',
+    reasons,
+    summary: `web_search ${redactText(query).slice(0, 160)}`,
+    envelopeHash: envelopeHash({
+      version: EGRESS_POLICY_VERSION, tool: 'web_search', query,
+      reasons, taintSourceIds: [...taintIds].sort(),
+    }),
+    taintSourceIds: taintIds,
+  };
+}
+
+export function redactText(value: string): string {
+  // Decode Unicode-escaped JSON keys first ({"pass\u0077ord":...} is the
+  // password field), then redact secret fields, preserving the (possibly
+  // quoted) key and the surrounding structure: {"password":"hunter2"}
+  // becomes {"password":"[redacted]"} instead of leaking or mangling
+  // the body.
+  let out = decodeUnicodeEscapedFieldChars(value).replace(
+    new RegExp(
+      `((?:\\\\?["'])?\\b${SECRET_FIELD_NAMES}(?:\\\\?["'])?\\s*[:=]\\s*)${SECRET_FIELD_VALUE}`,
+      'gi',
+    ),
+    '$1"[redacted]"',
+  );
+  // Value-shaped secrets only here: re-running the field pattern would
+  // match the just-redacted {"password":"[redacted]"} and erase the key.
+  for (const pattern of SECRET_VALUE_PATTERNS) out = out.replace(new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`), '[redacted]');
+  out = out.replace(/([?&][^=&#\s]+)=([^&#\s]+)/g, '$1=[redacted]');
+  return out;
+}
+
+export function redactUrl(value: string): string {
+  try {
+    const url = new URL(value);
+    url.username = '';
+    url.password = '';
+    for (const key of url.searchParams.keys()) url.searchParams.set(key, '[redacted]');
+    return redactText(url.toString());
+  } catch {
+    return redactText(value);
+  }
+}
+
+/** Value-level redaction for persisted/displayed args, results and errors. */
+export function redactValue(value: unknown, depth = 0): unknown {
+  if (depth > 6) return '[truncated]';
+  if (typeof value === 'string') {
+    const redacted = /^https?:\/\//i.test(value.trim()) ? redactUrl(value.trim()) : redactText(value);
+    return redacted.length > 2000 ? `${redacted.slice(0, 2000)}…` : redacted;
+  }
+  if (Array.isArray(value)) return value.slice(0, 50).map((v) => redactValue(v, depth + 1));
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = /(password|secret|token|api[-_]?key|authorization|cookie)/i
+        .test(decodeUnicodeEscapedFieldChars(key))
+        ? '[redacted]' : redactValue(v, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+export const MAX_TAINT_CONTENT_CHARS = 8000;
+export function makeTaintSource(kind: TaintSourceKind, content: unknown, id?: string): TaintSource {
+  const text = typeof content === 'string' ? content : JSON.stringify(content ?? '');
+  return {
+    id: id ?? `${kind}:${envelopeHash(text).slice(0, 12)}`,
+    kind,
+    content: text.slice(0, MAX_TAINT_CONTENT_CHARS),
+    // Coverage beyond the bound is not inspected; classification
+    // escalates outbound requests while such a source is in scope
+    // instead of treating the unseen remainder as unrelated.
+    ...(text.length > MAX_TAINT_CONTENT_CHARS ? { truncated: true } : {}),
+  };
+}

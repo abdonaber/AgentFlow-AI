@@ -238,6 +238,8 @@ export interface ToolApprovalDoc {
   pendingToolCalls: Array<{ id: string; name: string; args: Record<string, unknown> }>;
   status: 'pending' | 'approved' | 'rejected' | 'expired';
   expiresAt: Date;
+  egressEnvelopeHash?: string;
+  taintSources?: Array<{ id: string; kind: string; content: string }>;
   createdAt: Date; updatedAt: Date;
 }
 
@@ -263,6 +265,8 @@ const toolApprovalSchema = new Schema<ToolApprovalDoc>({
   pendingToolCalls: { type: Schema.Types.Mixed, default: [] },
   status: { type: String, enum: ['pending', 'approved', 'rejected', 'expired'], required: true, default: 'pending' },
   expiresAt: { type: Date, required: true },
+  egressEnvelopeHash: { type: String, maxlength: 128 },
+  taintSources: { type: Schema.Types.Mixed, default: undefined },
 }, { timestamps: true });
 toolApprovalSchema.index({ organizationId: 1, conversationId: 1, status: 1 });
 toolApprovalSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
