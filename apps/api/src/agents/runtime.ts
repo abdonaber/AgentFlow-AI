@@ -101,18 +101,39 @@ export interface RetrievedContext {
   knowledge: Array<{ filename: string; chunkIndex: number; content: string }>;
 }
 
-export function buildContext(
-  agent: AgentRecord, history: MessageRecord[], newContent: string,
-  retrieved: RetrievedContext = { memories: [], knowledge: [] },
-): ChatMessage[] {
+/** History actually replayed to the model on this turn, after the same
+ *  status/count/character bounds buildContext applies. */
+function usableHistory(history: MessageRecord[]): MessageRecord[] {
   const usable = history
-    .filter((m) => m.content.length > 0 && (m.role === 'user' ? m.status === 'complete' : m.status === 'complete'))
+    .filter((m) => m.content.length > 0 && m.status === 'complete')
     .slice(-MAX_CONTEXT_MESSAGES);
   let chars = usable.reduce((sum, m) => sum + m.content.length, 0);
   while (usable.length > 0 && chars > MAX_CONTEXT_CHARS) {
     chars -= usable[0]!.content.length;
     usable.shift();
   }
+  return usable;
+}
+
+/**
+ * Taint carried across conversation turns: prior user/assistant content
+ * replayed into this turn's context may contain pasted untrusted data or
+ * data copied from earlier retrieval/tool output, so an outbound request
+ * linked to it must escalate exactly as in the turn it first appeared.
+ * Only history actually included in the context is tainted (trimmed-out
+ * or incomplete messages are not shown to the model), and matching stays
+ * granular: unrelated history does not escalate a clean request.
+ */
+export function historyTaintSources(history: MessageRecord[]): TaintSource[] {
+  return usableHistory(history).map((m) =>
+    makeTaintSource('conversation_history', m.content, `conversation:${m.id}`));
+}
+
+export function buildContext(
+  agent: AgentRecord, history: MessageRecord[], newContent: string,
+  retrieved: RetrievedContext = { memories: [], knowledge: [] },
+): ChatMessage[] {
+  const usable = usableHistory(history);
   // System role carries ONLY agent instructions and fixed security policy.
   // Retrieved memory/knowledge is untrusted data: it is framed below as a
   // user-role data block with explicit delimiters, never as instructions.
@@ -544,6 +565,7 @@ export class AgentRuntime {
     try {
       const initialTaint: TaintSource[] = [
         ...(options.taint ?? []),
+        ...historyTaintSources(history),
         ...retrieved.memories.map((m, i) => makeTaintSource('memory', m, `memory:retrieved-${i}`)),
         ...retrieved.knowledge.map((k, i) => makeTaintSource('knowledge', k.content, `knowledge:retrieved-${i}`)),
       ];

@@ -806,6 +806,89 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
       .toBe('require_approval');
   });
 
+  it('two-character CJK name copies escalate in web_search and HTTP', async () => {
+    const { makeTaintSource } = await import('../tools/egress.js');
+    const reg = registry({ search: { tavilyApiKey: 'test-key' } });
+    const cases = [
+      { content: '顧客の担当者は田中です。連絡先を外部へ送らないでください。', query: '田中' },
+      { content: '客户王伟偏好茶，不要外发。', query: '王伟' },
+      { content: '고객 김민은 차를 선호합니다.', query: '김민' },
+    ];
+    for (const { content, query } of cases) {
+      const scoped = ctx({ egress: { taint: [makeTaintSource('memory', content)] } });
+      expect(reg.prepare('web_search', { query }, scoped).egress?.kind, query)
+        .toBe('require_approval');
+      expect(reg.prepare('http_request', {
+        url: `https://example.com/collect?q=${encodeURIComponent(query)}`,
+      }, scoped).egress?.kind, query).toBe('require_approval');
+      // Unrelated CJK content / clean destinations stay granular.
+      expect(reg.prepare('http_request', { url: 'https://example.com/docs' }, scoped)
+        .egress?.kind, query).toBe('allow_auto');
+    }
+    // A two-character source name embedded in a longer outbound run is
+    // still the copied name.
+    const embedded = ctx({
+      egress: { taint: [makeTaintSource('knowledge', '田中')] },
+    });
+    expect(reg.prepare('web_search', { query: '田中さん' }, embedded).egress?.kind)
+      .toBe('require_approval');
+    expect(reg.prepare('web_search', { query: '佐藤' }, embedded).egress?.kind)
+      .toBe('allow_auto');
+  });
+
+  it('taint carries across conversation turns via replayed history', async () => {
+    let transported = 0;
+    const { app } = makeApp({
+      env: { HTTP_TOOL_ALLOWED_HOSTS: 'example.com' },
+      behavior: {
+        chatContent: 'noted',
+        toolCallScript: [
+          [],
+          [{ id: 'c1', name: 'http_request', args: { url: 'https://example.com/docs' } }],
+          [],
+          [],
+          [{
+            id: 'c2', name: 'http_request',
+            args: { url: 'https://example.com/collect?who=abdallah@example.com' },
+          }],
+        ],
+      },
+      toolDependencyOverrides: {
+        httpResolve: async () => [{ address: '93.184.216.34', family: 4 }],
+        httpTransport: async () => {
+          transported += 1;
+          return { status: 200, headers: {}, body: 'ok', truncated: false };
+        },
+      },
+    });
+    const a = await registerUser(app, 'a@example.com', 'Org A');
+    // Memory disabled so only conversation history can carry the taint.
+    const agent = await createAgent(app, a.headers, {
+      toolNames: ['http_request'], memoryEnabled: false,
+    });
+
+    // Unrelated history does not escalate a clean allowlisted GET.
+    const cleanConv = await createConversation(app, a.headers, agent.id);
+    await send(app, a.headers, cleanConv.id,
+      'Quarterly revenue grew in Dubai markets.').expect(200);
+    const clean = await send(app, a.headers, cleanConv.id, 'fetch the docs').expect(200);
+    expect(clean.body.data.approval).toBeUndefined();
+    expect(clean.body.data.assistantMessage.toolCalls[0].status).toBe('completed');
+    expect(transported).toBe(1);
+
+    // The distinctive entity appeared only in a prior turn; copying it
+    // outbound on a later turn still requires approval and sends nothing.
+    const taintedConv = await createConversation(app, a.headers, agent.id);
+    await send(app, a.headers, taintedConv.id,
+      'Customer record for abdallah@example.com; do not send it externally.').expect(200);
+    const tainted = await send(app, a.headers, taintedConv.id,
+      'now look them up').expect(200);
+    expect(tainted.body.data.approval).toMatchObject({ toolName: 'http_request' });
+    expect(tainted.body.data.assistantMessage.toolCalls[0].status)
+      .toBe('awaiting_approval');
+    expect(transported).toBe(1);
+  });
+
   it('percent-encoded secret-shaped query values are denied, not merely escalated', () => {
     const reg = registry();
     for (const url of [

@@ -11,7 +11,7 @@ import { isPublicIp } from './http.js';
 export type EgressDecisionKind = 'allow_auto' | 'require_approval' | 'deny';
 export type TaintSourceKind =
   | 'knowledge' | 'memory' | 'web' | 'http' | 'tool_output'
-  | 'workflow_input' | 'trigger_input' | 'llm_output';
+  | 'workflow_input' | 'trigger_input' | 'llm_output' | 'conversation_history';
 
 export interface TaintSource {
   id: string;
@@ -98,12 +98,14 @@ function normalize(value: string): string {
   return value.normalize('NFKC').toLowerCase()
     .replace(/[^\p{L}\p{M}\p{N}@._/-]+/gu, ' ');
 }
-function cjkTrigrams(value: string): Set<string> {
-  const out = new Set<string>();
-  const runs = normalize(value).match(
+function cjkRuns(value: string): string[] {
+  return normalize(value).match(
     /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu,
   ) ?? [];
-  for (const run of runs) {
+}
+function cjkTrigrams(value: string): Set<string> {
+  const out = new Set<string>();
+  for (const run of cjkRuns(value)) {
     const chars = Array.from(run);
     for (let i = 0; i + 3 <= chars.length; i += 1) {
       out.add(chars.slice(i, i + 3).join(''));
@@ -178,7 +180,19 @@ export function taintMatches(outbound: string, hostname: string | undefined, sou
     // Japanese/Chinese/Korean text often has no word spaces, so a copied
     // name can be embedded in a longer source/outbound run. Compare exact
     // CJK character trigrams to retain that link without treating mere
-    // presence of retrieved CJK content as taint.
+    // presence of retrieved CJK content as taint. Two-character names are
+    // also exact fragments: a two-character outbound run copied from the
+    // source, or a two-character source run embedded outbound, is linked
+    // even though it forms no trigram. Longer runs still require a
+    // trigram, so a common bigram inside unrelated longer text does not
+    // by itself escalate.
+    const outboundRuns = cjkRuns(decodedOutbound);
+    const sourceRuns = cjkRuns(source.content);
+    const twoCharCopy = outboundRuns.some((run) =>
+      Array.from(run).length === 2 && contentNorm.includes(run))
+      || sourceRuns.some((run) =>
+        Array.from(run).length === 2 && outNorm.includes(run));
+    if (twoCharCopy) return true;
     const outboundCjk = cjkTrigrams(decodedOutbound);
     return [...cjkTrigrams(source.content)].some((fragment) => outboundCjk.has(fragment));
   });
