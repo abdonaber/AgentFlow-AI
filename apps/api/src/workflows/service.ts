@@ -167,7 +167,7 @@ function taintForStep(
   const configText = JSON.stringify(step.config ?? {});
   const incoming = new Set(ctx.execution.definition.edges.filter((e) => e.to === step.id).map((e) => e.from));
   const sources: TaintSource[] = [];
-  if (configText.includes('{{input}}') || configText.includes('{{ input }}')) {
+  if (/\{\{\s*input\s*\}\}/.test(configText)) {
     sources.push(makeTaintSource('workflow_input', state.input, 'workflow_input'));
   }
   for (const [stepId, output] of Object.entries(state.outputs)) {

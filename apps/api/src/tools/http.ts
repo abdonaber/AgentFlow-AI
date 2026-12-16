@@ -334,6 +334,12 @@ export async function safeHttpRequest(rawUrl: string, options: SafeHttpOptions):
       if (url.protocol === 'https:' && target.protocol === 'http:') {
         throw new SafeHttpError('blocked_redirect', 'HTTPS to HTTP redirects are blocked.');
       }
+      const currentPort = url.port ? Number(url.port) : url.protocol === 'https:' ? 443 : 80;
+      const targetPort = target.port ? Number(target.port) : target.protocol === 'https:' ? 443 : 80;
+      if (targetPort !== currentPort) {
+        throw new SafeHttpError('blocked_redirect',
+          'Redirects that change the port are outside the approved egress envelope; submit the final URL as a new request.');
+      }
       if (target.hostname.toLowerCase() !== url.hostname.toLowerCase()) {
         headers = Object.fromEntries(Object.entries(headers).filter(([name]) =>
           !['authorization', 'cookie', 'x-api-key', 'content-type'].includes(name.toLowerCase())));

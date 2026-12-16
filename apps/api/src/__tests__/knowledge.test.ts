@@ -207,6 +207,11 @@ describe('memory (Phase 3)', () => {
     expect(untrusted.role).toBe('user');
     expect(untrusted.content).toMatch(/User likes tea/);
     expect(untrusted.content).toMatch(/Tea is hot/);
+    // Grounding rules are trusted instructions: system role only, never
+    // inside the untrusted-data frame.
+    expect(messages[0]!.content).toMatch(/cite source filenames/);
+    expect(messages[0]!.content).toMatch(/never invent facts/);
+    expect(untrusted.content).not.toMatch(/cite source filenames|never invent facts/);
   });
 
   it('extraction heuristics are documented and secret-filtered', () => {

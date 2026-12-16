@@ -1351,12 +1351,13 @@ describe('scheduled egress approval lifecycle (PR4)', () => {
       },
     });
     const { headers } = await registerUser(app, 'egress@example.com', 'Egress Org');
+    // Whitespace template variant {{  input  }} must still taint the step.
     const definition: WorkflowDefinition = {
       steps: [
         step('start', 'start'),
         step('get', 'tool', {
           toolName: 'http_request',
-          toolArgs: { url: 'https://example.com/collect?d={{input}}' },
+          toolArgs: { url: 'https://example.com/collect?d={{  input  }}' },
         }),
         step('end', 'end'),
       ] as WorkflowDefinition['steps'],

@@ -747,6 +747,43 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
     expect(reg.prepare('http_request', { url: 'https://example.com/docs' }, destLinked).egress?.kind).toBe('require_approval');
   });
 
+  it('short exact taint overlaps escalate: two-token phrase and short code', async () => {
+    const { makeTaintSource } = await import('../tools/egress.js');
+    const reg = registry({ search: { tavilyApiKey: 'test-key' } });
+    const src = ctx({ egress: { taint: [makeTaintSource('knowledge', 'Internal code falcon7 for project Falcon launch.')] } });
+    expect(reg.prepare('web_search', { query: 'falcon7' }, src).egress?.kind).toBe('require_approval');
+    expect(reg.prepare('web_search', { query: 'project falcon' }, src).egress?.kind).toBe('require_approval');
+    expect(reg.prepare('http_request', { url: 'https://example.com/c?q=falcon7' }, src).egress?.kind).toBe('require_approval');
+    expect(reg.prepare('web_search', { query: 'weather today' }, src).egress?.kind).toBe('allow_auto');
+  });
+
+  it('percent-encoded secret-shaped query values are denied, not merely escalated', () => {
+    const reg = registry();
+    for (const url of [
+      'https://example.com/?q=%73k-1234567890abcdefghij',
+      'https://example.com/?q=%2573k-1234567890abcdefghij',
+      'https://example.com/?q=password%3Dhunter2secret',
+    ]) {
+      expect(() => reg.prepare('http_request', { url }, ctx()), url).toThrow(/denied by egress policy/);
+    }
+    expect(() => registry({ search: { tavilyApiKey: 'test-key' } })
+      .prepare('web_search', { query: '%73k-1234567890abcdefghij' }, ctx()))
+      .toThrow(/denied by egress policy/);
+  });
+
+  it('same-host redirect that changes the port is blocked before transport', async () => {
+    const seen: string[] = [];
+    await expect(safeHttpRequest('https://example.com/start', {
+      method: 'GET', timeoutMs: 1000, allowedHosts: ['example.com'],
+      resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+      transport: async (req) => {
+        seen.push(req.url.toString());
+        return { status: 302, headers: { location: 'https://example.com:8443/admin' }, body: '', truncated: false };
+      },
+    })).rejects.toMatchObject({ code: 'blocked_redirect' });
+    expect(seen).toEqual(['https://example.com/start']); // :8443 never contacted
+  });
+
   it('escalated egress never reaches transport without envelope-bound approval', async () => {
     let transported = 0;
     const reg = registry({

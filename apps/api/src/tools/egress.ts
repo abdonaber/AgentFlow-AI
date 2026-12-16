@@ -51,6 +51,20 @@ export function containsSecretShaped(value: string): boolean {
   return SECRET_PATTERNS.some((re) => re.test(value));
 }
 
+/** Bounded repeated percent-decoding so encoded secrets cannot evade the
+ *  permanent checks (e.g. ?q=%73k-... or double-encoded %2573k-...). */
+export function decodeRepeatedly(value: string): string {
+  let out = value;
+  for (let i = 0; i < 3; i += 1) {
+    try {
+      const decoded = decodeURIComponent(out.replace(/\+/g, ' '));
+      if (decoded === out) break;
+      out = decoded;
+    } catch { break; }
+  }
+  return out;
+}
+
 export function hostMatchesAllowlist(hostname: string, patterns: string[]): boolean {
   const host = hostname.toLowerCase().replace(/\.$/, '');
   return patterns.some((raw) => {
@@ -90,11 +104,25 @@ export function taintMatches(outbound: string, hostname: string | undefined, sou
     for (const shingle of shingles(source.content)) {
       if (outShingles.has(shingle)) return true;
     }
+    // Short exact overlaps: a copied two-token phrase or short code is
+    // taint-linked even though it forms no 3-token shingle. Common-word
+    // pairs alone do not escalate (granular, not presence-based).
+    const common = new Set(['the', 'and', 'for', 'with', 'from', 'this', 'that', 'customer', 'record', 'records', 'account', 'internal', 'document', 'example', 'https', 'http', 'www', 'com']);
+    const outBigrams = shingles(outbound, 2);
+    for (const bigram of shingles(source.content, 2)) {
+      const parts = bigram.split(' ');
+      if (outBigrams.has(bigram) && bigram.replace(' ', '').length >= 9
+        && parts.some((t) => t.length >= 4) && !parts.every((t) => common.has(t))) return true;
+    }
     // Distinctive entities survive paraphrase: emails, URLs, long numbers,
     // and uncommon long tokens copied into the outbound payload.
     const entities = source.content.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+|https?:\/\/[^\s"']+|\b\d{6,}\b|\b[A-Za-z0-9_-]{16,}\b/g) ?? [];
     if (entities.some((e) => outNorm.includes(normalize(e)))) return true;
-    const distinctive = tokens(source.content).filter((t) => t.length >= 10);
+    const distinctive = tokens(source.content).filter((t) =>
+      !common.has(t) && (t.length >= 7
+        || (t.length >= 4 && /[a-z]/.test(t) && /\d/.test(t))
+        || /^\d{4,}$/.test(t)
+        || (t.length >= 5 && /[-_]/.test(t))));
     return distinctive.some((t) => outTokens.has(t));
   });
 }
@@ -110,7 +138,8 @@ function queryRisk(url: URL): string[] {
   for (const [key, value] of url.searchParams) {
     if (/(token|secret|password|api[_-]?key|auth|cookie|session)/i.test(key)) reasons.push('sensitive_query_key');
     if (value.length > 80 || /^[A-Za-z0-9+/=_-]{40,}$/.test(value)) reasons.push('encoded_or_long_query_value');
-    if (containsSecretShaped(`${key}=${value}`)) reasons.push('secret_shaped_query');
+    if (containsSecretShaped(decodeRepeatedly(`${key}=${value}`))
+      || containsSecretShaped(decodeRepeatedly(value))) reasons.push('secret_shaped_query');
   }
   return [...new Set(reasons)];
 }
@@ -160,7 +189,10 @@ export function classifyHttpEgress(
   if (port !== defaultPort && options.allowedHosts.length === 0) return deny(['nonstandard_port']);
   if (['GET', 'HEAD'].includes(method) && input.body) return deny(['body_on_get_head']);
   const outbound = `${url.toString()}\n${input.body ?? ''}\n${Object.values(input.headers ?? {}).join('\n')}`;
-  if (containsSecretShaped(outbound)) return deny(['secret_shaped_outbound_data']);
+  if (containsSecretShaped(outbound) || containsSecretShaped(decodeRepeatedly(url.search))
+    || queryRisk(url).includes('secret_shaped_query')) {
+    return deny(['secret_shaped_outbound_data']);
+  }
   if (headerNames.some((h) => ['authorization', 'cookie', 'x-api-key'].includes(h))) {
     return deny(['sensitive_header']);
   }
@@ -192,7 +224,7 @@ export function classifyWebSearchEgress(
 ): EgressDecision {
   const matchedTaint = taintMatches(query, undefined, options.taint);
   const reasons: string[] = [];
-  if (containsSecretShaped(query)) reasons.push('secret_shaped_query');
+  if (containsSecretShaped(query) || containsSecretShaped(decodeRepeatedly(query))) reasons.push('secret_shaped_query');
   if (query.length > 160) reasons.push('long_query');
   if (matchedTaint.length > 0) reasons.push('taint_linked_query');
   const deny = reasons.includes('secret_shaped_query');
