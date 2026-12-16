@@ -1420,4 +1420,38 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
     expect(containsSecretShaped(body)).toBe(true);
     expect(containsSecretShaped('{"user":"sam","note":"hello"}')).toBe(false);
   });
+
+  it('unicode-escaped JSON secret keys are decoded before redaction', async () => {
+    const { redactText, redactValue, containsSecretShaped } =
+      await import('../tools/egress.js');
+    // {"pass\u0077ord":...} is the password field once JSON-parsed, but
+    // the raw escape defeated the field-name pattern. (Backslashes are
+    // doubled in these literals so the runtime strings really contain
+    // the \uXXXX escape text.)
+    const body = '{"user":"sam","pass\\u0077ord":"hunter2"}';
+    const redacted = redactText(body);
+    expect(redacted).not.toContain('hunter2');
+    expect(redacted).toContain('"password":"[redacted]"');
+    expect(redacted).toContain('"user":"sam"');
+    // Escaped first letter, underscore, space and hyphen in field names.
+    expect(redactText('{"\\u0070assword":"hunter2"}')).not.toContain('hunter2');
+    expect(redactText('{"access\\u005ftoken":"tok-123"}')).not.toContain('tok-123');
+    expect(redactText('{"api\\u0020key":"key-456"}')).not.toContain('key-456');
+    expect(redactText('{"api\\u002dkey":"key-456"}')).not.toContain('key-456');
+    expect(redactText('{"client\\u005fsecret":"shh"}')).not.toContain('shh');
+    // Single-quoted, double-encoded and unquoted forms.
+    expect(redactText("{'pass\\u0077ord':'hunter2'}")).not.toContain('hunter2');
+    expect(redactText('{\\"pass\\\\u0077ord\\":\\"hunter2\\"}'))
+      .not.toContain('hunter2');
+    expect(redactText('pass\\u0077ord=hunter2')).not.toContain('hunter2');
+    // Object keys carrying the literal escape are redacted by value too.
+    expect(JSON.stringify(redactValue({ 'pass\\u0077ord': 'hunter2' })))
+      .not.toContain('hunter2');
+    // Detection (outbound denial) sees the escaped form too.
+    expect(containsSecretShaped(body)).toBe(true);
+    // Innocent escaped keys/content are neither flagged nor mangled.
+    expect(containsSecretShaped('{"us\\u0065r":"sam"}')).toBe(false);
+    expect(redactText('{"note":"caf\\u00e9","user":"sam"}'))
+      .toBe('{"note":"caf\\u00e9","user":"sam"}');
+  });
 });

@@ -73,8 +73,27 @@ const SECRET_PATTERNS: RegExp[] = [
   ),
 ];
 
+/**
+ * Decode JSON Unicode escapes that produce secret-field-name characters
+ * before detection/redaction: {"pass\u0077ord":"..."} is the password
+ * field once parsed, but the raw text defeats the field-name pattern, so
+ * the secret reached the model context and persisted conversation
+ * unredacted. Only escapes decoding to field-name characters (letters,
+ * digits, underscore, hyphen, space) are decoded, so innocent escaped
+ * content (e.g. caf\u00e9) is preserved byte-for-byte, and one-or-more
+ * backslashes are accepted so double-encoded bodies
+ * ({\"pass\\u0077ord\":\"...\"}) are covered too.
+ */
+function decodeUnicodeEscapedFieldChars(value: string): string {
+  return value.replace(/\\+u([0-9a-f]{4})/gi, (match, hex: string) => {
+    const char = String.fromCharCode(Number.parseInt(hex, 16));
+    return /[A-Za-z0-9_ -]/.test(char) ? char : match;
+  });
+}
+
 export function containsSecretShaped(value: string): boolean {
-  return SECRET_PATTERNS.some((re) => re.test(value));
+  const decoded = decodeUnicodeEscapedFieldChars(value);
+  return SECRET_PATTERNS.some((re) => re.test(value) || re.test(decoded));
 }
 
 /** Repeated percent-decoding until stable so deeply encoded secrets or
@@ -641,10 +660,12 @@ export function classifyWebSearchEgress(
 }
 
 export function redactText(value: string): string {
-  // Redact secret fields first, preserving the (possibly quoted) key and
-  // the surrounding structure: {"password":"hunter2"} becomes
-  // {"password":"[redacted]"} instead of leaking or mangling the body.
-  let out = value.replace(
+  // Decode Unicode-escaped JSON keys first ({"pass\u0077ord":...} is the
+  // password field), then redact secret fields, preserving the (possibly
+  // quoted) key and the surrounding structure: {"password":"hunter2"}
+  // becomes {"password":"[redacted]"} instead of leaking or mangling
+  // the body.
+  let out = decodeUnicodeEscapedFieldChars(value).replace(
     new RegExp(
       `((?:\\\\?["'])?\\b${SECRET_FIELD_NAMES}(?:\\\\?["'])?\\s*[:=]\\s*)${SECRET_FIELD_VALUE}`,
       'gi',
@@ -681,7 +702,8 @@ export function redactValue(value: unknown, depth = 0): unknown {
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
-      out[key] = /(password|secret|token|api[-_]?key|authorization|cookie)/i.test(key)
+      out[key] = /(password|secret|token|api[-_]?key|authorization|cookie)/i
+        .test(decodeUnicodeEscapedFieldChars(key))
         ? '[redacted]' : redactValue(v, depth + 1);
     }
     return out;

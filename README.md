@@ -156,7 +156,9 @@ allowlist require human approval bound to the exact envelope, while
 internal/metadata destinations, URL credentials and secret-shaped data
 are permanently denied before approval. Secret-shaped fields in tool
 results and HTTP response bodies — including quoted JSON keys such as
-`"password":"..."` and compound names like `access_token` — are redacted
+`"password":"..."`, compound names like `access_token`, and
+Unicode-escaped JSON keys such as `"pass\u0077ord":"..."` (decoded
+before redaction) — are redacted
 before reaching the model context or persisted logs. Retrieved memory/knowledge (including knowledge filenames, whose
 frame delimiters are escaped and which are taint sources themselves, so
 an identifier that appears only in a filename still escalates when
@@ -635,7 +637,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-335 tests pass locally (vitest, 21 files).
+336 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 
