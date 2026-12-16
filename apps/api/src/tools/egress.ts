@@ -95,9 +95,12 @@ function shingles(value: string, size = 3): Set<string> {
  * Rephrasing does not clear taint when distinctive tokens/entities remain.
  */
 export function taintMatches(outbound: string, hostname: string | undefined, sources: TaintSource[] = []): TaintSource[] {
-  const outNorm = ` ${normalize(outbound)} `;
-  const outShingles = shingles(outbound);
-  const outTokens = new Set(tokens(outbound));
+  // URL encoding must not disguise copied text: John%20Doe and John+Doe
+  // are the same outbound payload as "John Doe" for taint purposes.
+  const decodedOutbound = decodeRepeatedly(outbound);
+  const outNorm = ` ${normalize(decodedOutbound)} `;
+  const outShingles = shingles(decodedOutbound);
+  const outTokens = new Set(tokens(decodedOutbound));
   return sources.filter((source) => {
     const contentNorm = normalize(source.content);
     if (hostname && contentNorm.includes(hostname.toLowerCase())) return true;
@@ -108,10 +111,15 @@ export function taintMatches(outbound: string, hostname: string | undefined, sou
     // taint-linked even though it forms no 3-token shingle. Common-word
     // pairs alone do not escalate (granular, not presence-based).
     const common = new Set(['the', 'and', 'for', 'with', 'from', 'this', 'that', 'customer', 'record', 'records', 'account', 'internal', 'document', 'example', 'https', 'http', 'www', 'com']);
-    const outBigrams = shingles(outbound, 2);
+    const outBigrams = shingles(decodedOutbound, 2);
     for (const bigram of shingles(source.content, 2)) {
       const parts = bigram.split(' ');
-      if (outBigrams.has(bigram) && bigram.replace(' ', '').length >= 9
+      const compactLength = bigram.replace(' ', '').length;
+      // Exact short-name overlaps (e.g. "John Doe", compact length 7) are
+      // taint-linked even though they fall below the general bigram floor;
+      // both parts must be non-common so generic pairs stay granular.
+      const shortExactName = compactLength >= 7 && parts.every((t) => !common.has(t));
+      if (outBigrams.has(bigram) && (compactLength >= 9 || shortExactName)
         && parts.some((t) => t.length >= 4) && !parts.every((t) => common.has(t))) return true;
     }
     // Distinctive entities survive paraphrase: emails, URLs, long numbers,

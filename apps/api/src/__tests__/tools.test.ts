@@ -755,6 +755,17 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
     expect(reg.prepare('web_search', { query: 'project falcon' }, src).egress?.kind).toBe('require_approval');
     expect(reg.prepare('http_request', { url: 'https://example.com/c?q=falcon7' }, src).egress?.kind).toBe('require_approval');
     expect(reg.prepare('web_search', { query: 'weather today' }, src).egress?.kind).toBe('allow_auto');
+    // Exact short-name overlap: URL space encoding must not disguise it.
+    const named = ctx({ egress: { taint: [makeTaintSource('memory', 'Customer John Doe prefers tea.')] } });
+    for (const url of [
+      'https://example.com/c?q=John%20Doe',
+      'https://example.com/c?q=John+Doe',
+      'https://example.com/c?q=John%2520Doe',
+    ]) {
+      expect(reg.prepare('http_request', { url }, named).egress?.kind, url).toBe('require_approval');
+    }
+    expect(reg.prepare('web_search', { query: 'John Doe' }, named).egress?.kind).toBe('require_approval');
+    expect(reg.prepare('http_request', { url: 'https://example.com/docs' }, named).egress?.kind).toBe('allow_auto');
   });
 
   it('percent-encoded secret-shaped query values are denied, not merely escalated', () => {

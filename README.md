@@ -157,7 +157,9 @@ internal/metadata destinations, URL credentials and secret-shaped data
 are permanently denied before approval. Retrieved memory/knowledge, web
 content and tool outputs are untrusted data framed outside the system
 role, with granular taint tracking across tool batches and workflow
-steps. Escalated requests pause the run, an
+steps (including multiline `{{input}}` templates; taint overlap checks
+run on the URL-decoded payload, so exact short-name copies such as
+`John%20Doe` still escalate). Escalated requests pause the run, an
 `approval_required` SSE event carries the exact call, and only the
 conversation owner can approve/reject (single-use, 15-minute expiry,
 policy re-checked on approval) before execution resumes. There is no

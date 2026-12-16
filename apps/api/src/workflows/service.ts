@@ -161,10 +161,22 @@ function renderValue(value: unknown, state: WorkflowGraphState): unknown {
 
 /** Granular workflow taint: only input/predecessor outputs actually
  *  referenced by this step (template or incoming edge) taint it. */
+function configStrings(value: unknown): string[] {
+  if (typeof value === 'string') return [value];
+  if (Array.isArray(value)) return value.flatMap(configStrings);
+  if (value && typeof value === 'object') {
+    return Object.values(value as Record<string, unknown>).flatMap(configStrings);
+  }
+  return [];
+}
+
 function taintForStep(
   ctx: { execution: WorkflowExecutionRecord }, step: WorkflowStep, state: WorkflowGraphState,
 ): TaintSource[] {
-  const configText = JSON.stringify(step.config ?? {});
+  // Inspect raw config strings, not JSON.stringify output: JSON escapes
+  // newlines as literal \n, which would hide multiline templates such as
+  // "{{\n input \n}}" that renderTemplate accepts, dropping their taint.
+  const configText = configStrings(step.config ?? {}).join('\n');
   const incoming = new Set(ctx.execution.definition.edges.filter((e) => e.to === step.id).map((e) => e.from));
   const sources: TaintSource[] = [];
   if (/\{\{\s*input\s*\}\}/.test(configText)) {
