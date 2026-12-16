@@ -65,7 +65,12 @@ export function decodeRepeatedly(value: string): string {
   let out = value;
   for (let i = 0; i < MAX_DECODE_PASSES; i += 1) {
     try {
-      const decoded = decodeURIComponent(out.replace(/\+/g, ' '));
+      // A literal '+' is form-encoding for a space only in the original
+      // representation. A '+' produced by decoding %2B (at any nesting
+      // layer) is data — e.g. part of a Bearer token — and must not be
+      // reinterpreted as a space by a later pass, or the secret check
+      // would see the token split in two and miss it.
+      const decoded = decodeURIComponent(i === 0 ? out.replace(/\+/g, ' ') : out);
       if (decoded === out) break;
       out = decoded;
     } catch { break; }
@@ -324,11 +329,21 @@ function queryRisk(url: URL): string[] {
   const reasons: string[] = [];
   const query = url.search.slice(1);
   if (query.length > 160) reasons.push('long_query');
-  for (const [key, value] of url.searchParams) {
+  // Inspect the raw query pairs, not URLSearchParams values: the latter
+  // have already decoded %2B to '+', losing the distinction between an
+  // encoded plus (data) and a literal '+' (a space) before the secret
+  // check runs.
+  for (const pair of query.split('&')) {
+    if (!pair) continue;
+    const eq = pair.indexOf('=');
+    const rawKey = eq === -1 ? pair : pair.slice(0, eq);
+    const rawValue = eq === -1 ? '' : pair.slice(eq + 1);
+    const key = decodeRepeatedly(rawKey);
+    const value = decodeRepeatedly(rawValue);
     if (/(token|secret|password|api[_-]?key|auth|cookie|session)/i.test(key)) reasons.push('sensitive_query_key');
     if (value.length > 80 || /^[A-Za-z0-9+/=_-]{40,}$/.test(value)) reasons.push('encoded_or_long_query_value');
-    if (containsSecretShaped(decodeRepeatedly(`${key}=${value}`))
-      || containsSecretShaped(decodeRepeatedly(value))) reasons.push('secret_shaped_query');
+    if (containsSecretShaped(decodeRepeatedly(pair))
+      || containsSecretShaped(value)) reasons.push('secret_shaped_query');
   }
   return [...new Set(reasons)];
 }

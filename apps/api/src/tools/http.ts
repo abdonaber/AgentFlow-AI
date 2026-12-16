@@ -382,7 +382,10 @@ export async function safeHttpRequest(rawUrl: string, options: SafeHttpOptions):
         let decodedSearch = target.search;
         for (let i = 0; i < 32; i += 1) {
           try {
-            const decoded = decodeURIComponent(decodedSearch.replace(/\+/g, ' '));
+            // Only a literal '+' in the original query is a space; a '+'
+            // decoded from %2B is data and stays a plus (see egress.ts).
+            const decoded = decodeURIComponent(
+              i === 0 ? decodedSearch.replace(/\+/g, ' ') : decodedSearch);
             if (decoded === decodedSearch) break;
             decodedSearch = decoded;
           } catch { break; }

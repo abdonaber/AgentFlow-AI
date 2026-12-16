@@ -979,6 +979,26 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
       .toThrow(/denied by egress policy/);
   });
 
+  it('encoded plus signs stay plus signs during secret checks, not spaces', async () => {
+    const { decodeRepeatedly } = await import('../tools/egress.js');
+    // A literal '+' is a space; %2B is a data plus at any nesting layer.
+    expect(decodeRepeatedly('John+Doe%2BJr')).toBe('John Doe+Jr');
+    expect(decodeRepeatedly('a%252Bb')).toBe('a+b');
+    const reg = registry({ search: { tavilyApiKey: 'test-key' } });
+    // The Bearer token's '+' is %2B-encoded: decoding it to a space would
+    // split the token below the pattern floor and wave the secret through.
+    for (const url of [
+      'https://example.com/?q=Bearer%20abcdefghij%2Bklmnopqrst',
+      'https://example.com/?q=Bearer%2520abcdefghij%252Bklmnopqrst',
+    ]) {
+      expect(() => reg.prepare('http_request', { url }, ctx()), url)
+        .toThrow(/denied by egress policy/);
+    }
+    expect(() => reg.prepare('web_search', {
+      query: 'Bearer abcdefghij%2Bklmnopqrst',
+    }, ctx())).toThrow(/denied by egress policy/);
+  });
+
   it('deeply percent-encoded secrets are decoded to stability or denied as residual encoding', () => {
     const reg = registry({ search: { tavilyApiKey: 'test-key' } });
     const encodeLayers = (value: string, layers: number) => {
