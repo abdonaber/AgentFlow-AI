@@ -173,7 +173,10 @@ Cyrillic `Ян`) where word
 spaces are absent — and run on the payload percent-decoded until stable,
 so exact short-name copies such as `John%20Doe` and `Li%20Wei` (whose
 two-character part falls below the general token floor; exact generic
-phrases alone do not escalate) and deeply encoded secrets still escalate
+phrases alone do not escalate), short single-token Latin names such as
+`Alice` or `Bob` copied into a search query or an allowlisted URL value
+(generic words and one part of a multi-token name alone do not
+escalate), and deeply encoded secrets still escalate
 or are denied, residual excessive encoding is denied outright, and a
 taint source truncated beyond the inspected bound escalates outbound
 requests instead of assuming the unseen remainder is unrelated). Escalated requests pause the run, an
@@ -632,7 +635,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-334 tests pass locally (vitest, 21 files).
+335 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

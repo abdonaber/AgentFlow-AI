@@ -220,6 +220,29 @@ const COMMON_TAINT_TOKENS = new Set([
   'company', 'office', 'phone', 'email', 'address', 'city',
   'country', 'market', 'markets', 'price', 'order', 'orders',
   'service', 'services', 'support', 'help', 'question', 'answer',
+  // Everyday vocabulary that can start a sentence capitalized or be a
+  // whole short query/value on its own: overlap on these alone is not a
+  // copied short name (see the single-token name checks below).
+  'tea', 'coffee', 'lunch', 'dinner', 'breakfast', 'water', 'food',
+  'juice', 'milk', 'sugar', 'bread', 'fruit', 'sunny', 'rainy',
+  'cloudy', 'happy', 'great', 'small', 'large', 'first', 'second',
+  'third', 'other', 'every', 'each', 'many', 'much', 'more', 'most',
+  'less', 'very', 'just', 'also', 'only', 'even', 'still', 'always',
+  'never', 'often', 'sales', 'growth', 'profit', 'cost', 'costs',
+  'value', 'values', 'level', 'point', 'result', 'results', 'change',
+  'changes', 'number', 'numbers', 'group', 'groups', 'system',
+  'systems', 'process', 'version', 'release', 'launch', 'send',
+  'visit', 'check', 'create', 'delete', 'remove', 'insert', 'select',
+  'return', 'ensure', 'follow', 'verify', 'confirm', 'prepare',
+  'include', 'provide', 'docs', 'search', 'login', 'admin', 'users',
+  'public', 'index', 'use', 'see', 'get', 'set', 'add', 'run', 'key',
+  'way', 'top', 'end', 'one', 'two', 'six', 'ten', 'say', 'try',
+  'ask', 'put', 'let', 'own', 'far', 'ago', 'yet', 'few', 'now',
+  'how', 'who', 'why', 'what', 'when', 'where', 'which', 'there',
+  'their', 'these', 'those', 'then', 'than', 'after', 'before',
+  'during', 'within', 'sun', 'cat', 'dog', 'car', 'bus', 'job',
+  'art', 'music', 'book', 'books', 'file', 'files', 'text', 'word',
+  'words', 'line', 'lines', 'part', 'parts', 'type', 'types',
 ]);
 // Two-character function words in non-Latin scripts: exact overlap on
 // these alone is grammar, not a copied name.
@@ -263,6 +286,89 @@ function capitalizedNameBigrams(value: string): Set<string> {
     if (nameLike(a[0]) && nameLike(b[0])) {
       out.add(`${a[0].toLowerCase()} ${b[0].toLowerCase()}`);
     }
+  }
+  return out;
+}
+// A short single-token Latin name ("Alice", "Bob") forms no bigram and
+// falls below the distinctive-token floor (>= 7), so an exact copy into
+// a search query or an allowlisted URL value would leave automatically.
+// A capitalized name-like token in the source is name evidence when it
+// stands alone: a capitalized non-generic neighbour ("Alice Smith",
+// "Li Wei") makes it one part of a multi-token name, whose single part
+// alone does not escalate (the full name is covered by the bigram
+// paths). Generic capitalized sentence starters ("Weather", "Tea")
+// are excluded via COMMON_TAINT_TOKENS.
+function isLatinToken(token: string): boolean {
+  return Array.from(token).every((char) =>
+    /\p{Script=Latin}/u.test(char) || /\p{M}/u.test(char));
+}
+function isNameLikeCapitalized(token: string): boolean {
+  return /^\p{Lu}[\p{Ll}\p{M}]+$/u.test(token)
+    || /^\p{Lu}\p{Ll}+\p{Lu}[\p{Ll}\p{M}]+$/u.test(token);
+}
+function capitalizedNameAnalysis(value: string): {
+  standaloneShortNames: Set<string>;
+  multiTokenNameParts: Set<string>;
+} {
+  const standaloneShortNames = new Set<string>();
+  const multiTokenNameParts = new Set<string>();
+  const normalized = value.normalize('NFKC');
+  const matches = [...normalized.matchAll(/[\p{L}\p{M}]+/gu)];
+  const qualifiesAsNamePart = (index: number): boolean => {
+    const match = matches[index];
+    if (!match) return false;
+    const token = match[0];
+    return Array.from(token).length >= 2 && isLatinToken(token)
+      && isNameLikeCapitalized(token)
+      && !COMMON_TAINT_TOKENS.has(token.toLowerCase());
+  };
+  const adjacent = (a: number, b: number): boolean => {
+    const [first, second] = a < b ? [matches[a], matches[b]] : [matches[b], matches[a]];
+    if (!first || !second) return false;
+    const between = normalized.slice(
+      (first.index ?? 0) + first[0].length, second.index ?? 0,
+    );
+    return /^[\s'’-]+$/u.test(between);
+  };
+  matches.forEach((match, index) => {
+    if (!qualifiesAsNamePart(index)) return;
+    const token = match[0];
+    const lower = token.toLowerCase();
+    const hasNameNeighbour = [index - 1, index + 1].some((neighbour) =>
+      neighbour >= 0 && neighbour < matches.length
+      && qualifiesAsNamePart(neighbour) && adjacent(index, neighbour));
+    if (hasNameNeighbour) {
+      multiTokenNameParts.add(lower);
+      return;
+    }
+    const length = Array.from(token).length;
+    if (length >= 3 && length <= 6) standaloneShortNames.add(lower);
+  });
+  return { standaloneShortNames, multiTokenNameParts };
+}
+// Short single-token outbound values: a whole search query ("alice"), a
+// URL query value ("?name=alice") or a URL path segment ("/users/alice").
+// When such a value exactly copies a non-generic token from a taint
+// source it is treated conservatively as a copied short name/entity
+// even if the source wrote it lowercase, where capitalization cannot
+// distinguish a name from a generic word. Generic values ("weather",
+// "coffee", "docs") are excluded, as is one part of a capitalized
+// multi-token name ("Wei" from "Li Wei").
+function outboundSingleTokenValues(decodedOutbound: string): Set<string> {
+  const out = new Set<string>();
+  const add = (raw: string) => {
+    const token = raw.trim().toLowerCase();
+    const length = Array.from(token).length;
+    if (length >= 3 && length <= 6 && isLatinToken(token)
+      && /^[\p{L}\p{M}]+$/u.test(token)
+      && !COMMON_TAINT_TOKENS.has(token)) out.add(token);
+  };
+  add(decodedOutbound);
+  for (const match of decodedOutbound.matchAll(/[?&][^=&#\s]+=([^&#\s]+)/g)) {
+    add(match[1]);
+  }
+  for (const match of decodedOutbound.matchAll(/\/([\p{L}\p{M}]+)(?=[/?#\s]|$)/gu)) {
+    add(match[1]);
   }
   return out;
 }
@@ -340,6 +446,24 @@ export function taintMatches(outbound: string, hostname: string | undefined, sou
         || /^\d{4,}$/.test(t)
         || (t.length >= 5 && /[-_]/.test(t))));
     if (distinctive.some((t) => outTokens.has(t))) return true;
+    // Short single-token Latin names ("Alice", "Bob") are below the
+    // distinctive floor and form no bigram. A standalone capitalized
+    // name in this source copied as an exact outbound token escalates,
+    // as does a short single-token outbound value (whole query, URL
+    // query value or path segment) exactly copying a non-generic
+    // source token, which also covers a lowercase-written name.
+    // Generic words and one part of a multi-token name do not.
+    const sourceExactTokens = new Set(exactTokens(source.content));
+    const { standaloneShortNames, multiTokenNameParts } =
+      capitalizedNameAnalysis(source.content);
+    const outExactTokens = new Set(exactTokens(decodedOutbound));
+    if ([...standaloneShortNames].some((name) => outExactTokens.has(name))) {
+      return true;
+    }
+    if ([...outboundSingleTokenValues(decodedOutbound)].some((value) =>
+      sourceExactTokens.has(value) && !multiTokenNameParts.has(value))) {
+      return true;
+    }
     // Exact non-Latin copies are taint-linked even when they are short
     // names below the Latin distinctive-token thresholds (for example
     // Cyrillic "Ольга" or Hebrew "משה"). Presence of unrelated non-Latin
@@ -356,7 +480,6 @@ export function taintMatches(outbound: string, hostname: string | undefined, sou
     // automatically. Match them as exact tokens in this source; common
     // function words in those scripts do not escalate, and CJK keeps its
     // dedicated bigram path below with its generic-word exclusions.
-    const sourceExactTokens = new Set(exactTokens(source.content));
     const shortNonLatin = exactTokens(decodedOutbound).some((token) =>
       Array.from(token).length === 2
       && !COMMON_SHORT_NON_LATIN_TOKENS.has(token)
