@@ -10,7 +10,7 @@ import {
 } from '@agentflow/shared';
 import { ApiError } from '../errors.js';
 import type {
-  TriggerEventRecordInternal, TriggerEventRepository, TriggerJobRecord,
+  MembershipRepository, TriggerEventRecordInternal, TriggerEventRepository, TriggerJobRecord,
   TriggerJobRepository, WorkflowExecutionRecord, WorkflowExecutionRepository,
   WorkflowRepository, WorkflowTriggerRecord, WorkflowTriggerRepository,
 } from '../repositories.js';
@@ -43,6 +43,9 @@ export interface TriggerServiceDeps {
   jobs: TriggerJobRepository;
   events: TriggerEventRepository;
   workflows: WorkflowRepository;
+  memberships?: MembershipRepository;
+  /** Test seam: runs after job claim, before execution-point revalidation. */
+  onBeforeDispatch?: (job: TriggerJobRecord) => Promise<void>;
   executions: WorkflowExecutionRepository;
   workflowService: WorkflowService;
   /** Keyring encrypting webhook secrets at rest, current first. Only
@@ -97,14 +100,16 @@ class SecretDecryptError extends Error {
   }
 }
 
-export const toTriggerSummary = (t: WorkflowTriggerRecord): WorkflowTrigger => ({
+export const toTriggerSummary = (
+  t: WorkflowTriggerRecord, canReadSensitive = true,
+): WorkflowTrigger => ({
   id: t.id, organizationId: t.organizationId, workflowId: t.workflowId,
   ownerId: t.ownerId, name: t.name, type: t.type, enabled: t.enabled,
-  input: t.input, concurrencyPolicy: t.concurrencyPolicy,
+  input: canReadSensitive ? t.input : '', concurrencyPolicy: t.concurrencyPolicy,
   maxAttempts: t.maxAttempts, cronExpression: t.cronExpression,
   timeZone: t.timeZone, nextRunAt: t.nextRunAt?.toISOString(),
   lastRunAt: t.lastRunAt?.toISOString(), lastStatus: t.lastStatus,
-  lastError: t.lastError, eventType: t.eventType,
+  lastError: canReadSensitive ? t.lastError : undefined, eventType: t.eventType,
   sourceWorkflowId: t.sourceWorkflowId,
   // The token itself is only known at creation/rotation; afterwards the
   // path cannot be reconstructed from its hash (by design).
@@ -121,7 +126,7 @@ export const toJobSummary = (j: TriggerJobRecord): TriggerJob => ({
 });
 export const toEventSummary = (e: TriggerEventRecordInternal): TriggerEventRecord => ({
   id: e.id, organizationId: e.organizationId, type: e.type, payload: e.payload,
-  sourceWorkflowId: e.sourceWorkflowId, status: e.status,
+  sourceWorkflowId: e.sourceWorkflowId, actorId: e.actorId, status: e.status,
   matchedTriggerIds: e.matchedTriggerIds, jobIds: e.jobIds, error: e.error,
   createdAt: e.createdAt.toISOString(),
 });
@@ -352,23 +357,59 @@ export class TriggerService {
   /* ------------------------------------------------------------ CRUD */
   async list(
     organizationId: string, page: number, limit: number, workflowId?: string,
+    userId?: string, role?: Role,
   ): Promise<Paginated<WorkflowTrigger>> {
     const { items, total } = await this.deps.triggers.list(organizationId, page, limit, workflowId);
-    return paginate(items.map(toTriggerSummary), page, limit, total);
+    return paginate(
+      items.map((t) => toTriggerSummary(t, this.canReadSensitive(t, userId, role))),
+      page, limit, total);
   }
 
-  async get(organizationId: string, id: string): Promise<WorkflowTrigger> {
-    return toTriggerSummary(await this.requireTrigger(organizationId, id));
+  async get(
+    organizationId: string, id: string, userId?: string, role?: Role,
+  ): Promise<WorkflowTrigger> {
+    const t = await this.requireTrigger(organizationId, id);
+    return toTriggerSummary(t, this.canReadSensitive(t, userId, role));
   }
 
   async create(
     organizationId: string, userId: string, input: CreateTriggerInput,
+    role: Role = 'member',
   ): Promise<{ trigger: WorkflowTrigger; webhook?: WebhookSecretOnce }> {
     const workflow = await this.deps.workflows.findById(organizationId, input.workflowId);
     if (!workflow) throw ApiError.notFound('Workflow not found');
-    if (input.sourceWorkflowId) {
-      const source = await this.deps.workflows.findById(organizationId, input.sourceWorkflowId);
+    // A source filter only matches internal workflow.* events; external
+    // events carry no source, so keeping one would never match.
+    const sourceWorkflowId = input.type === 'event'
+      && input.eventType?.startsWith('workflow.') ? input.sourceWorkflowId : undefined;
+    let source: Awaited<ReturnType<WorkflowRepository['findById']>> = null;
+    if (sourceWorkflowId) {
+      source = await this.deps.workflows.findById(organizationId, sourceWorkflowId);
       if (!source) throw ApiError.notFound('Source workflow not found');
+    }
+    if (input.type === 'event' && input.eventType?.startsWith('workflow.')
+      && !sourceWorkflowId) {
+      throw new ApiError(422, API_ERROR_CODES.VALIDATION_ERROR,
+        'workflow.* event triggers require an explicit sourceWorkflowId');
+    }
+    // Fan-out skips a trigger whose target is the event source (self-
+    // loop guard), so source === target could never fire: reject the
+    // dead configuration instead of storing it.
+    if (sourceWorkflowId && sourceWorkflowId === input.workflowId) {
+      throw new ApiError(422, API_ERROR_CODES.VALIDATION_ERROR,
+        'workflow.* event trigger source must differ from its target workflow');
+    }
+    // Precise ownership rule: a regular user creates only on a target
+    // they own, and must own the source too when one is named. Owning
+    // the source alone never grants a trigger on another's target;
+    // cross-owner links require explicit admin intervention.
+    if (!hasRoleAtLeast(role, 'admin')) {
+      if (workflow.ownerId !== userId) {
+        throw ApiError.forbidden('Only the target workflow owner or an admin can create this trigger');
+      }
+      if (source && source.ownerId !== userId) {
+        throw ApiError.forbidden('Only the source workflow owner or an admin can subscribe to it');
+      }
     }
     let nextRunAt: Date | undefined;
     if (input.type === 'schedule') {
@@ -392,7 +433,7 @@ export class TriggerService {
       timeZone: input.type === 'schedule' ? input.timeZone : undefined,
       nextRunAt: input.enabled ? nextRunAt : undefined,
       eventType: input.type === 'event' ? input.eventType : undefined,
-      sourceWorkflowId: input.type === 'event' ? input.sourceWorkflowId : undefined,
+      sourceWorkflowId,
       webhookTokenHash, webhookSecretCipher,
     });
     const summary = toTriggerSummary(record);
@@ -405,13 +446,56 @@ export class TriggerService {
     input: UpdateTriggerInput,
   ): Promise<WorkflowTrigger> {
     const existing = await this.requireTrigger(organizationId, id);
-    this.assertCanModify(existing, userId, role);
-    if (input.sourceWorkflowId) {
+    const target = await this.deps.workflows.findById(organizationId, existing.workflowId);
+    const existingSource = existing.sourceWorkflowId
+      ? await this.deps.workflows.findById(organizationId, existing.sourceWorkflowId) : null;
+    const fullModify = existing.ownerId === userId || hasRoleAtLeast(role, 'admin');
+    const disableOnly = input.enabled === false
+      && Object.keys(input).every((k) => k === 'enabled');
+    if (!fullModify) {
+      const mayDisable = disableOnly
+        && (target?.ownerId === userId || existingSource?.ownerId === userId);
+      if (!mayDisable) {
+        throw ApiError.forbidden(
+          'Only the trigger owner or an admin can modify it; target/source owners may only disable it');
+      }
+    }
+    if (input.enabled === true) await this.assertCompliant(existing);
+    // Validate the effective type/source after the patch, so an update
+    // cannot convert a source-less trigger into workflow.* (which would
+    // be treated as legacy unfiltered) or clear the source of one.
+    // A pure disable is exempt: a legacy source-less workflow.* trigger
+    // must remain disable-able ({ enabled: false } only) even though it
+    // could not be created or otherwise modified in that state.
+    const effectiveEventType = input.eventType ?? existing.eventType;
+    const effectiveSourceId = input.sourceWorkflowId === undefined
+      ? existing.sourceWorkflowId : input.sourceWorkflowId ?? undefined;
+    const isWorkflowEvent = existing.type === 'event'
+      && !!effectiveEventType?.startsWith('workflow.');
+    if (!disableOnly && isWorkflowEvent && !effectiveSourceId) {
+      throw new ApiError(422, API_ERROR_CODES.VALIDATION_ERROR,
+        'workflow.* event triggers require an explicit sourceWorkflowId');
+    }
+    // Same dead configuration as at creation (source === target never
+    // matches fan-out); a pure disable of a legacy self-sourced row
+    // stays exempt so it can always be switched off.
+    if (!disableOnly && isWorkflowEvent
+      && effectiveSourceId === existing.workflowId) {
+      throw new ApiError(422, API_ERROR_CODES.VALIDATION_ERROR,
+        'workflow.* event trigger source must differ from its target workflow');
+    }
+    if (input.sourceWorkflowId && isWorkflowEvent) {
       const source = await this.deps.workflows.findById(organizationId, input.sourceWorkflowId);
       if (!source) throw ApiError.notFound('Source workflow not found');
+      if (!hasRoleAtLeast(role, 'admin')
+        && (target?.ownerId !== userId || source.ownerId !== userId)) {
+        throw ApiError.forbidden('Changing the source requires owning target and source, or admin');
+      }
     }
     const patch: Record<string, unknown> = { ...input };
     if (input.sourceWorkflowId === null) patch.sourceWorkflowId = undefined;
+    // External events have no source; drop any filter so it can match.
+    if (existing.type === 'event' && !isWorkflowEvent) patch.sourceWorkflowId = undefined;
     const cronExpression = input.cronExpression ?? existing.cronExpression;
     const timeZone = input.timeZone ?? existing.timeZone;
     const enabled = input.enabled ?? existing.enabled;
@@ -425,14 +509,22 @@ export class TriggerService {
       }
     }
     const updated = await this.deps.triggers.update(organizationId, id, patch);
-    return toTriggerSummary(updated ?? existing);
+    // Same masking as GET/list: a target/source owner doing a
+    // disable-only PATCH is neither trigger owner nor admin, so the
+    // response must not leak input/lastError.
+    const result = updated ?? existing;
+    return toTriggerSummary(result, this.canReadSensitive(result, userId, role));
   }
 
   async delete(
     organizationId: string, id: string, userId: string, role: Role,
   ): Promise<void> {
     const existing = await this.requireTrigger(organizationId, id);
-    this.assertCanModify(existing, userId, role);
+    const target = await this.deps.workflows.findById(organizationId, existing.workflowId);
+    if (existing.ownerId !== userId && target?.ownerId !== userId
+      && !hasRoleAtLeast(role, 'admin')) {
+      throw ApiError.forbidden('Only the trigger owner, target owner or an admin can delete it');
+    }
     await this.deps.jobs.deleteByTrigger(organizationId, id);
     await this.deps.triggers.delete(organizationId, id);
   }
@@ -444,6 +536,7 @@ export class TriggerService {
   ): Promise<WebhookSecretOnce> {
     const existing = await this.requireTrigger(organizationId, id);
     this.assertCanModify(existing, userId, role);
+    await this.assertCompliant(existing);
     if (existing.type !== 'webhook') {
       throw new ApiError(409, API_ERROR_CODES.CONFLICT, 'Only webhook triggers have a secret to rotate.');
     }
@@ -495,6 +588,58 @@ export class TriggerService {
       throw ApiError.forbidden('Only the trigger owner or an organization admin can modify it');
     }
   }
+  private canReadSensitive(t: WorkflowTriggerRecord, userId?: string, role?: Role): boolean {
+    return !userId || t.ownerId === userId || (role ? hasRoleAtLeast(role, 'admin') : false);
+  }
+  /** Current membership of a user; absent repo (unit construction) = member. */
+  private async membershipOf(orgId: string, userId: string) {
+    if (!this.deps.memberships) return { role: 'member' as Role };
+    return this.deps.memberships.find(orgId, userId);
+  }
+  /** A trigger is compliant when its owner is still a member and either
+   *  an admin (explicit cross-owner intermediary) or owner of target
+   *  and of source when set. Legacy triggers failing this are disabled,
+   *  never executed. */
+  private async compliance(trigger: WorkflowTriggerRecord): Promise<
+    { ok: true; ownerRole: Role } | { ok: false; reason: string }> {
+    // Legacy self-sourced workflow.* row: fan-out can never match it,
+    // so it is non-compliant for every owner (admin included) and is
+    // disabled instead of executed through any other path.
+    if (trigger.sourceWorkflowId
+      && trigger.sourceWorkflowId === trigger.workflowId) {
+      return { ok: false, reason: 'Trigger source is its own target workflow' };
+    }
+    const membership = await this.membershipOf(trigger.organizationId, trigger.ownerId);
+    if (!membership) return { ok: false, reason: 'Trigger owner is no longer a member' };
+    if (hasRoleAtLeast(membership.role, 'admin')) return { ok: true, ownerRole: membership.role };
+    const target = await this.deps.workflows.findById(trigger.organizationId, trigger.workflowId);
+    if (!target) return { ok: false, reason: 'Target workflow no longer exists' };
+    if (target.ownerId !== trigger.ownerId) {
+      return { ok: false, reason: 'Trigger owner does not own the target workflow' };
+    }
+    if (trigger.sourceWorkflowId) {
+      const source = await this.deps.workflows.findById(
+        trigger.organizationId, trigger.sourceWorkflowId);
+      if (!source || source.ownerId !== trigger.ownerId) {
+        return { ok: false, reason: 'Trigger owner does not own the source workflow' };
+      }
+    }
+    return { ok: true, ownerRole: membership.role };
+  }
+  private async disableNonCompliant(trigger: WorkflowTriggerRecord, reason: string) {
+    await this.deps.triggers.update(trigger.organizationId, trigger.id, {
+      enabled: false, nextRunAt: undefined, lastStatus: 'dead_letter', lastError: reason,
+    }).catch(() => undefined);
+  }
+  private async assertCompliant(trigger: WorkflowTriggerRecord): Promise<Role> {
+    const c = await this.compliance(trigger);
+    if (!c.ok) {
+      await this.disableNonCompliant(trigger, c.reason);
+      throw new ApiError(409, API_ERROR_CODES.CONFLICT,
+        `Trigger disabled: ${c.reason}. Recreate it under current ownership.`);
+    }
+    return c.ownerRole;
+  }
 
   /* --------------------------------------------------------- firing */
   /** Manual fire (any trigger type may be test-fired by its owner/admin). */
@@ -504,8 +649,17 @@ export class TriggerService {
   ): Promise<TriggerJob> {
     const trigger = await this.requireTrigger(organizationId, id);
     this.assertCanModify(trigger, userId, role);
+    // Reject before enqueueing: a queued manual job on a disabled
+    // trigger would only dead-letter at claim time, so a 202 would
+    // promise a run that can never happen. (Jobs enqueued while
+    // enabled and claimed after a disable still dead-letter there.)
+    if (!trigger.enabled) {
+      throw new ApiError(409, API_ERROR_CODES.CONFLICT,
+        'Trigger is disabled; enable it before firing.');
+    }
+    await this.assertCompliant(trigger);
     const { job } = await this.enqueue(trigger, {
-      source: 'manual',
+      source: 'manual', actorId: userId,
       input: input.input ?? trigger.input,
       idempotencyKey: input.idempotencyKey
         ? `manual:${trigger.id}:${input.idempotencyKey}`
@@ -516,11 +670,11 @@ export class TriggerService {
 
   private async enqueue(
     trigger: WorkflowTriggerRecord,
-    opts: { source: TriggerJobRecord['source']; input: string; idempotencyKey: string; eventId?: string },
+    opts: { source: TriggerJobRecord['source']; input: string; idempotencyKey: string; eventId?: string; actorId?: string },
   ): Promise<{ job: TriggerJobRecord; created: boolean }> {
     return this.deps.jobs.createIdempotent({
       organizationId: trigger.organizationId, triggerId: trigger.id,
-      workflowId: trigger.workflowId, ownerId: trigger.ownerId,
+      workflowId: trigger.workflowId, ownerId: trigger.ownerId, actorId: opts.actorId,
       status: 'queued', source: opts.source,
       input: opts.input.slice(0, 8000),
       attempts: 0, maxAttempts: trigger.maxAttempts,
@@ -594,6 +748,11 @@ export class TriggerService {
     if (!trigger.enabled) {
       throw new ApiError(409, API_ERROR_CODES.CONFLICT, 'Webhook trigger is disabled');
     }
+    const webhookCompliance = await this.compliance(trigger);
+    if (!webhookCompliance.ok) {
+      await this.disableNonCompliant(trigger, webhookCompliance.reason);
+      throw new ApiError(409, API_ERROR_CODES.CONFLICT, 'Webhook trigger is disabled');
+    }
     const record = (body && typeof body === 'object' && !Array.isArray(body))
       ? body as Record<string, unknown> : {};
     const input = typeof record.input === 'string'
@@ -622,23 +781,72 @@ export class TriggerService {
     input: {
       type: string; payload: Record<string, unknown>;
       sourceWorkflowId?: string; idempotencyKey?: string;
+      /** Trusted actor from server auth ('system' internal only); never
+       *  taken from a client payload. */
+      actorId?: string; actorRole?: Role;
     },
   ): Promise<TriggerEventRecord> {
-    const { event, created } = await this.deps.events.createIdempotent({
-      organizationId, type: input.type,
-      payload: boundPayload(input.payload),
-      sourceWorkflowId: input.sourceWorkflowId,
-      // Pending until fan-out completes: if the process dies or the
-      // fan-out fails partway, an idempotent retry resumes it instead
-      // of returning a half-dispatched event as final.
-      status: 'pending', matchedTriggerIds: [], jobIds: [],
-      idempotencyKey: input.idempotencyKey
-        ? `event:${input.idempotencyKey}` : undefined,
-    });
-    if (!created && event.status !== 'pending' && event.status !== 'failed') {
-      return toEventSummary(event);
+    const actorId = input.actorId ?? 'system';
+    // Pre-PR3 events were keyed `event:<key>` (org-scoped, no actor in
+    // the key). Honour such a row only for its original actor: returning
+    // or resuming it for anyone else would leak its payload/job ids and
+    // could fan it out as 'system' to other users' triggers. Rows from
+    // before actorId existed are unverifiable for external events, so
+    // they are neither returned nor resumed — the caller proceeds as a
+    // fresh actor-scoped event under their own authorization. The one
+    // exception is an actorless workflow.* row with a source workflow:
+    // external callers can never create those, so its original actor
+    // can only be the internal system actor.
+    if (input.idempotencyKey) {
+      const legacy = await this.deps.events.findByIdempotencyKey(
+        organizationId, `event:${input.idempotencyKey}`);
+      const legacyActorMatches = legacy !== null && (
+        legacy.actorId === actorId
+        || (legacy.actorId === undefined && actorId === 'system'
+          && legacy.type.startsWith('workflow.')
+          && legacy.sourceWorkflowId !== undefined));
+      if (legacy && legacyActorMatches) {
+        if (legacy.status !== 'pending' && legacy.status !== 'failed') {
+          return toEventSummary(legacy);
+        }
+        return this.fanOutEvent(legacy, input.actorRole);
+      }
     }
-    return this.fanOutEvent(event);
+    // The actor-scoped key can still collide with a pre-PR3 row: a
+    // legacy client key of `<userId>:<key>` was stored as
+    // `event:<userId>:<key>`, exactly the actor-scoped form for that
+    // user. Never return or resume a row whose recorded actor is not
+    // the caller (actorless rows included) — that would leak its
+    // payload/job ids. On such a collision, fall through to a
+    // versioned namespace; planted legacy rows persist, so retries
+    // deterministically reach the same namespace.
+    for (let version = 1; ; version += 1) {
+      const { event, created } = await this.deps.events.createIdempotent({
+        organizationId, type: input.type,
+        payload: boundPayload(input.payload),
+        sourceWorkflowId: input.sourceWorkflowId, actorId,
+        // Pending until fan-out completes: if the process dies or the
+        // fan-out fails partway, an idempotent retry resumes it instead
+        // of returning a half-dispatched event as final.
+        status: 'pending', matchedTriggerIds: [], jobIds: [],
+        idempotencyKey: input.idempotencyKey
+          ? (version === 1
+            ? `event:${actorId}:${input.idempotencyKey}`
+            : `event:v${version}:${actorId}:${input.idempotencyKey}`)
+          : undefined,
+      });
+      if (!created && event.actorId !== actorId) {
+        if (version >= 9) {
+          throw new ApiError(409, API_ERROR_CODES.CONFLICT,
+            'Idempotency key collides with existing events; use a new key');
+        }
+        continue;
+      }
+      if (!created && event.status !== 'pending' && event.status !== 'failed') {
+        return toEventSummary(event);
+      }
+      return this.fanOutEvent(event, input.actorRole);
+    }
   }
 
   /**
@@ -652,7 +860,7 @@ export class TriggerService {
    * authoritative for type/source/payload.
    */
   private async fanOutEvent(
-    event: TriggerEventRecordInternal,
+    event: TriggerEventRecordInternal, actorRole?: Role,
   ): Promise<TriggerEventRecord> {
     const organizationId = event.organizationId;
     const token = randomBytes(16).toString('base64url');
@@ -662,20 +870,51 @@ export class TriggerService {
     // Another worker is fanning this event out right now; report the
     // current durable state rather than racing it.
     if (!claimed) return toEventSummary(event);
+    // Never treat an actorless row as 'system' unless it is an internal
+    // workflow.* event (the only kind external callers cannot create).
+    // An unverifiable legacy external event fails closed: no matching,
+    // no jobs, and it is not resumable into other users' triggers.
+    if (claimed.actorId === undefined
+      && !(claimed.type.startsWith('workflow.')
+        && claimed.sourceWorkflowId !== undefined)) {
+      const done = await this.deps.events.finishFanout(
+        organizationId, event.id, token, 'failed',
+        'Legacy event has no verifiable actor; not dispatched');
+      return toEventSummary(done ?? claimed);
+    }
     try {
       let matchedIds = claimed.matchedTriggerIds;
       if (matchedIds.length === 0) {
         const candidates = await this.deps.triggers
           .listEventTriggers(organizationId, claimed.type);
-        matchedIds = candidates
-          // A workflow never triggers itself from its own terminal event:
-          // without a source filter its completion would match its own
-          // trigger and loop unbounded (skip_if_running cannot stop it,
-          // the run is already finished when the event fires).
-          .filter((t) => t.workflowId !== claimed.sourceWorkflowId)
-          .filter((t) => !t.sourceWorkflowId
-            || t.sourceWorkflowId === claimed.sourceWorkflowId)
-          .map((t) => t.id);
+        const actorId = claimed.actorId ?? 'system';
+        const matched: WorkflowTriggerRecord[] = [];
+        for (const t of candidates) {
+          if (t.workflowId === claimed.sourceWorkflowId) continue;
+          if (t.sourceWorkflowId && t.sourceWorkflowId !== claimed.sourceWorkflowId) continue;
+          // External actors only fire triggers they own (or any, as
+          // admin). An unauthorized event simply does not match — it
+          // never disables the valid trigger (remote-disable guard).
+          if (actorId !== 'system' && t.ownerId !== actorId
+            && !(actorRole && hasRoleAtLeast(actorRole, 'admin'))) continue;
+          if (actorId === 'system' && claimed.sourceWorkflowId) {
+            const source = await this.deps.workflows.findById(
+              organizationId, claimed.sourceWorkflowId);
+            const target = await this.deps.workflows.findById(organizationId, t.workflowId);
+            const ownerMembership = await this.membershipOf(organizationId, t.ownerId);
+            const ownerIsAdmin = ownerMembership
+              ? hasRoleAtLeast(ownerMembership.role, 'admin') : false;
+            // Legacy unfiltered: narrow to sources the trigger owner
+            // owns (or all, for an admin-owned trigger).
+            if (!t.sourceWorkflowId && !ownerIsAdmin
+              && source?.ownerId !== t.ownerId) continue;
+            // Cross-owner chain needs an admin intermediary trigger.
+            if (source && target && source.ownerId !== target.ownerId
+              && !ownerIsAdmin) continue;
+          }
+          matched.push(t);
+        }
+        matchedIds = matched.map((t) => t.id);
         if (matchedIds.length > 0) {
           await this.deps.events.addFanoutProgress(
             organizationId, event.id, matchedIds, []);
@@ -696,6 +935,7 @@ export class TriggerService {
           : trigger.input || JSON.stringify(claimed.payload).slice(0, 8000);
         const { job } = await this.enqueue(trigger, {
           source: 'event', input: payloadInput, eventId: event.id,
+          actorId: claimed.actorId ?? 'system',
           idempotencyKey: `event:${event.id}:${trigger.id}`,
         });
         await this.deps.events.addFanoutProgress(
@@ -723,6 +963,7 @@ export class TriggerService {
       ? 'workflow.completed'
       : execution.status === 'failed' ? 'workflow.failed' : 'workflow.cancelled';
     void this.dispatchEvent(execution.organizationId, {
+      actorId: 'system',
       type,
       sourceWorkflowId: execution.workflowId,
       idempotencyKey: `execution:${execution.id}:${execution.status}`,
@@ -737,16 +978,37 @@ export class TriggerService {
 
   async listEvents(
     organizationId: string, page: number, limit: number,
+    userId?: string, role?: Role,
   ): Promise<Paginated<TriggerEventRecord>> {
     const { items, total } = await this.deps.events.list(organizationId, page, limit);
-    return paginate(items.map(toEventSummary), page, limit, total);
+    const isAdmin = role ? hasRoleAtLeast(role, 'admin') : false;
+    const out: TriggerEventRecord[] = [];
+    for (const e of items) {
+      const summary = toEventSummary(e);
+      if (userId && !isAdmin) {
+        const ownedMatched: string[] = [];
+        for (const tid of e.matchedTriggerIds) {
+          const t = await this.deps.triggers.findById(organizationId, tid);
+          if (t?.ownerId === userId) ownedMatched.push(tid);
+        }
+        summary.matchedTriggerIds = ownedMatched;
+        if (e.actorId !== userId && ownedMatched.length === 0) {
+          summary.payload = {};
+          summary.jobIds = [];
+        }
+      }
+      out.push(summary);
+    }
+    return paginate(out, page, limit, total);
   }
 
   /* ------------------------------------------------------------ jobs */
   async listJobs(
     organizationId: string, triggerId: string, page: number, limit: number,
+    userId?: string, role?: Role,
   ): Promise<Paginated<TriggerJob>> {
-    await this.requireTrigger(organizationId, triggerId);
+    const trigger = await this.requireTrigger(organizationId, triggerId);
+    if (userId) this.assertCanModify(trigger, userId, role ?? 'member');
     const { items, total } = await this.deps.jobs
       .listForTrigger(organizationId, triggerId, page, limit);
     return paginate(items.map(toJobSummary), page, limit, total);
@@ -761,13 +1023,38 @@ export class TriggerService {
     if (!job) throw ApiError.notFound('Trigger job not found');
     const trigger = await this.requireTrigger(organizationId, job.triggerId);
     this.assertCanModify(trigger, userId, role);
+    // Reject before re-queueing, like manual fire: a retried job on a
+    // disabled trigger would only dead-letter at claim time, so a 202
+    // would promise a run that can never happen. The job stays in its
+    // finished state and can be retried once the trigger is enabled.
+    if (!trigger.enabled) {
+      throw new ApiError(409, API_ERROR_CODES.CONFLICT,
+        'Trigger is disabled; enable it before retrying.');
+    }
+    await this.assertCompliant(trigger);
     if (!['dead_letter', 'failed', 'skipped', 'cancelled'].includes(job.status)) {
       throw new ApiError(409, API_ERROR_CODES.CONFLICT,
         'Only a finished unsuccessful job can be retried.');
     }
+    // A pre-PR3 event job has no verifiable actor; an authorized retry
+    // must not adopt it into dispatchability. Reject before re-queueing
+    // instead of returning success for a job that would dead-letter.
+    if (job.source === 'event' && !job.actorId) {
+      throw new ApiError(409, API_ERROR_CODES.CONFLICT,
+        'Legacy event job has no verifiable actor and cannot be retried.');
+    }
     const updated = await this.deps.jobs.update(organizationId, jobId, {
       status: 'queued', attempts: 0, runAt: this.now(),
       leaseUntil: undefined, lastError: undefined, finishedAt: undefined,
+      // An authorized retry (trigger owner/admin, checked above) adopts
+      // an event job whose original actor may since have lost the
+      // permission that made it dispatchable. Without this the retry
+      // would return success and then dead-letter at the execution
+      // point on the stale actor. The new actor is still revalidated
+      // at dispatch, so a later revocation still fails closed. System
+      // (internal workflow.*) jobs keep their system actor.
+      ...(job.source === 'event' && job.actorId !== 'system'
+        ? { actorId: userId } : {}),
     });
     return toJobSummary(updated ?? job);
   }
@@ -876,6 +1163,45 @@ export class TriggerService {
     try {
       const trigger = await this.deps.triggers.findById(job.organizationId, job.triggerId);
       if (!trigger) throw new Error('Trigger no longer exists');
+      if (job.workflowId !== trigger.workflowId || job.ownerId !== trigger.ownerId) {
+        await this.finishJob(job, 'dead_letter', 'Job does not match its trigger');
+        return;
+      }
+      if (!trigger.enabled) {
+        await this.finishJob(job, 'dead_letter', 'Trigger is disabled');
+        return;
+      }
+      // A pre-PR3 event job carries no actorId, so the sender who caused
+      // it can no longer be verified against this trigger. Dead-letter
+      // it instead of dispatching as the trigger owner. Schedule and
+      // webhook jobs legitimately have no actor (their authority is the
+      // trigger itself / its signed secret) and are unaffected; the
+      // valid trigger is never disabled by this.
+      if (job.source === 'event' && !job.actorId) {
+        await this.finishJob(job, 'dead_letter',
+          'Legacy event job has no verifiable actor; not dispatched');
+        return;
+      }
+      await this.deps.onBeforeDispatch?.(job);
+      // Execution-point revalidation (race guard): membership, role and
+      // ownership are re-read immediately before dispatch, so a
+      // revocation after enqueue/claim cannot execute. Trigger-own
+      // non-compliance dead-letters AND disables; an unauthorized actor
+      // dead-letters only the job, never the valid trigger.
+      const compliance = await this.compliance(trigger);
+      if (!compliance.ok) {
+        await this.disableNonCompliant(trigger, compliance.reason);
+        await this.finishJob(job, 'dead_letter', compliance.reason);
+        return;
+      }
+      if (job.actorId && job.actorId !== 'system' && job.actorId !== trigger.ownerId) {
+        const actorMembership = await this.membershipOf(job.organizationId, job.actorId);
+        if (!actorMembership || !hasRoleAtLeast(actorMembership.role, 'admin')) {
+          await this.finishJob(job, 'dead_letter', 'Event actor is not authorized for this trigger');
+          return;
+        }
+      }
+      const ownerRole = compliance.ownerRole;
       if (trigger.concurrencyPolicy === 'skip_if_running') {
         // Atomic per-workflow reservation across workers: without it, a
         // batch of jobs for one workflow would all count zero active
@@ -910,7 +1236,7 @@ export class TriggerService {
       // Dispatch into the existing runtime as the trigger owner. Human
       // approval and sensitive-tool approval apply unchanged.
       const execution = await this.deps.workflowService.startRun(
-        job.organizationId, job.workflowId, job.ownerId, 'member',
+        job.organizationId, job.workflowId, job.ownerId, ownerRole,
         { input: job.input, idempotencyKey: `trigger-job:${job.id}`.slice(0, 128) });
       await this.deps.jobs.update(job.organizationId, job.id, {
         status: 'succeeded', executionId: execution.id,

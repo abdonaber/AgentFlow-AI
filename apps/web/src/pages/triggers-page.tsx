@@ -60,6 +60,7 @@ export function TriggersPage() {
   const [cronExpression, setCronExpression] = useState('0 9 * * *');
   const [timeZone, setTimeZone] = useState('Asia/Dubai');
   const [eventType, setEventType] = useState('workflow.completed');
+  const [sourceWorkflowId, setSourceWorkflowId] = useState('');
   const [input, setInput] = useState('');
   const [concurrencyPolicy, setConcurrencyPolicy] =
     useState<WorkflowTrigger['concurrencyPolicy']>('skip_if_running');
@@ -119,6 +120,11 @@ export function TriggersPage() {
       cronExpression: type === 'schedule' ? cronExpression.trim() : undefined,
       timeZone: type === 'schedule' ? timeZone : undefined,
       eventType: type === 'event' ? eventType.trim() : undefined,
+      // Source must differ from the target (fan-out skips self-events,
+      // so source === target could never fire; the API rejects it).
+      sourceWorkflowId: type === 'event' && eventType.trim().startsWith('workflow.')
+        && sourceWorkflowId && sourceWorkflowId !== workflowId
+        ? sourceWorkflowId : undefined,
     });
     setIssuedSecret(result.webhook ?? null);
     setSelectedId(result.trigger.id);
@@ -234,6 +240,18 @@ export function TriggersPage() {
                   Internal: workflow.completed / workflow.failed, or an external
                   integration event posted to /api/v1/events.
                 </p>
+                {eventType.trim().startsWith('workflow.') && (
+                  <>
+                    <Label htmlFor="trigger-source">Source workflow (required for workflow.*)</Label>
+                    <Select id="trigger-source"
+                      value={sourceWorkflowId === workflowId ? '' : sourceWorkflowId}
+                      onChange={(e) => setSourceWorkflowId(e.target.value)}>
+                      <option value="">Select source workflow…</option>
+                      {workflows.filter((w) => w.id !== workflowId)
+                        .map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+                    </Select>
+                  </>
+                )}
               </div>
             )}
             <div className="grid gap-4 sm:grid-cols-2">
@@ -304,7 +322,8 @@ export function TriggersPage() {
                   <div className="mt-1 text-xs text-destructive">{trigger.lastError}</div>
                 )}
                 <div className="mt-2 flex flex-wrap gap-2">
-                  <Button size="sm" variant="outline" disabled={busy}
+                  <Button size="sm" variant="outline" disabled={busy || !trigger.enabled}
+                    title={trigger.enabled ? undefined : 'Enable the trigger before firing'}
                     onClick={() => act(async () => {
                       await fireTrigger(trigger.id);
                     }, 'Firing queued.')}>
@@ -359,7 +378,11 @@ export function TriggersPage() {
                 </span>
                 {job.lastError && <span className="text-destructive">{job.lastError}</span>}
                 {['dead_letter', 'failed', 'skipped', 'cancelled'].includes(job.status) && (
-                  <Button size="sm" variant="outline" disabled={busy}
+                  <Button size="sm" variant="outline"
+                    disabled={busy
+                      || triggers.find((t) => t.id === selectedId)?.enabled === false}
+                    title={triggers.find((t) => t.id === selectedId)?.enabled === false
+                      ? 'Enable the trigger before retrying' : undefined}
                     onClick={() => act(async () => { await retryTriggerJob(job.id); },
                       'Job re-queued.')}>
                     Retry

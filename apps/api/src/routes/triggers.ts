@@ -43,19 +43,21 @@ export function triggersRouter(deps: TriggerRouteDeps): Router {
     const query = req.query as unknown as PaginationQuery & { workflowId?: string };
     res.json({
       data: await deps.triggers.list(
-        tenantOf(req).organizationId, query.page, query.limit, query.workflowId),
+        tenantOf(req).organizationId, query.page, query.limit, query.workflowId,
+        userOf(req), tenantOf(req).role),
     });
   }));
 
   router.post('/', deps.createLimiter, validateBody(createTriggerSchema),
     asyncHandler(async (req, res) => {
       const result = await deps.triggers.create(
-        tenantOf(req).organizationId, userOf(req), req.body as CreateTriggerInput);
+        tenantOf(req).organizationId, userOf(req), req.body as CreateTriggerInput,
+        tenantOf(req).role);
       res.status(201).json({ data: result });
     }));
 
   router.get('/:id', asyncHandler(async (req, res) => {
-    res.json({ data: await deps.triggers.get(tenantOf(req).organizationId, req.params.id!) });
+    res.json({ data: await deps.triggers.get(tenantOf(req).organizationId, req.params.id!, userOf(req), tenantOf(req).role) });
   }));
 
   router.patch('/:id', validateBody(updateTriggerSchema), asyncHandler(async (req, res) => {
@@ -95,7 +97,8 @@ export function triggersRouter(deps: TriggerRouteDeps): Router {
       const query = req.query as unknown as PaginationQuery;
       res.json({
         data: await deps.triggers.listJobs(
-          tenantOf(req).organizationId, req.params.id!, query.page, query.limit),
+          tenantOf(req).organizationId, req.params.id!, query.page, query.limit,
+          userOf(req), tenantOf(req).role),
       });
     }));
 
@@ -135,8 +138,11 @@ export function eventsRouter(deps: TriggerRouteDeps): Router {
       if (body.type.startsWith('workflow.')) {
         throw ApiError.forbidden('workflow.* events are emitted by the system only');
       }
+      // Actor comes only from trusted server auth; any actor/userId in
+      // the client payload is ignored (strict schema rejects extras).
       const event = await deps.triggers.dispatchEvent(tenantOf(req).organizationId, {
         type: body.type, payload: body.payload, idempotencyKey: body.idempotencyKey,
+        actorId: userOf(req), actorRole: tenantOf(req).role,
       });
       res.status(202).json({ data: event });
     }));
@@ -144,7 +150,7 @@ export function eventsRouter(deps: TriggerRouteDeps): Router {
   router.get('/', validateQuery(paginationQuerySchema), asyncHandler(async (req, res) => {
     const query = req.query as unknown as PaginationQuery;
     res.json({
-      data: await deps.triggers.listEvents(tenantOf(req).organizationId, query.page, query.limit),
+      data: await deps.triggers.listEvents(tenantOf(req).organizationId, query.page, query.limit, userOf(req), tenantOf(req).role),
     });
   }));
 

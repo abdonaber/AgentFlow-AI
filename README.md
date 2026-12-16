@@ -222,6 +222,31 @@ simulated-instance-restart unit tests.
 Known limits: no loops/cycles (by design), and the builder is a
 structured step/connection editor rather than a drag-and-drop canvas.
 Scheduled/webhook/event triggers arrived in Phase 6 (below).
+Trigger/event permissions (Hardening PR3): a regular user creates a
+trigger only on a target workflow they own, and must own the source
+workflow too when one is named — owning the source alone never grants a
+trigger on another's target; cross-owner links require explicit admin
+intervention. workflow.* triggers require an explicit source. External
+event actors come only from server auth (system actor is internal-only),
+idempotency is scoped per actor (a pre-PR3 `event:<key>` row is honoured
+only for its recorded original actor — actorless legacy rows are neither
+returned nor resumed, and actorless legacy event jobs dead-letter as
+unverifiable instead of dispatching, while schedule/webhook jobs, whose
+authority is the trigger itself, are unaffected), and an unauthorized
+event never disables a valid trigger. Job execution revalidates membership, role
+and ownership at the dispatch point; legacy non-compliant triggers are
+disabled instead of executed, and trigger input/jobs/event payloads are
+visible only to the trigger owner, the actor, or an admin (including
+disable-only PATCH responses). Manual fire and job retry on a disabled
+trigger are rejected before enqueueing/re-queueing instead of queueing
+a job that would only dead-letter. An authorized retry (trigger
+owner/admin) adopts an event job whose original actor has since lost
+permission — the actor is updated to the retrying user at re-queue time
+and revalidated at dispatch — while a legacy actorless event job cannot
+be retried at all. A workflow.* trigger whose source is
+its own target is rejected at create/update (fan-out skips self-events,
+so it could never fire; the source selector omits the target), and a
+legacy self-sourced row is disabled instead of executed.
 
 ### Triggers & scheduling (Phase 6)
 
@@ -575,7 +600,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-294 tests pass locally (vitest, 21 files).
+310 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

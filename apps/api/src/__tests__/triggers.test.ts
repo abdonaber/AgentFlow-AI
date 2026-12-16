@@ -338,12 +338,13 @@ describe('event triggers and dispatcher', () => {
     const { app, deps, triggers } = makeApp();
     const user = await registerUser(app, 'selfloop@example.com', 'Loop Org');
     const workflow = await createWorkflow(app, user.headers);
-    // No sourceWorkflowId — exactly what the UI creates by default.
-    await request(app).post('/api/v1/triggers').set(user.headers)
-      .send({
-        workflowId: workflow.id, name: 'Self', type: 'event',
-        eventType: 'workflow.completed',
-      }).expect(201);
+    // Legacy unfiltered trigger seeded directly (new API requires source).
+    await deps.workflowTriggers.create({
+      organizationId: user.organization.id, workflowId: workflow.id,
+      ownerId: user.user.id, name: 'Self', type: 'event', enabled: true,
+      input: '', concurrencyPolicy: 'skip_if_running', maxAttempts: 3,
+      eventType: 'workflow.completed',
+    });
     const run = await request(app).post(`/api/v1/workflows/${workflow.id}/run`)
       .set(user.headers).send({ input: 'go' }).expect(202);
     await waitExecution(app, user.headers, run.body.data.id);
@@ -364,11 +365,12 @@ describe('event triggers and dispatcher', () => {
       edges: [edge('start', 'calc'), edge('calc', 'end')],
     };
     const workflow = await createWorkflow(app, user.headers, failing);
-    await request(app).post('/api/v1/triggers').set(user.headers)
-      .send({
-        workflowId: workflow.id, name: 'SelfFail', type: 'event',
-        eventType: 'workflow.failed',
-      }).expect(201);
+    await deps.workflowTriggers.create({
+      organizationId: user.organization.id, workflowId: workflow.id,
+      ownerId: user.user.id, name: 'SelfFail', type: 'event', enabled: true,
+      input: '', concurrencyPolicy: 'skip_if_running', maxAttempts: 3,
+      eventType: 'workflow.failed',
+    });
     const run = await request(app).post(`/api/v1/workflows/${workflow.id}/run`)
       .set(user.headers).send({ input: 'go' }).expect(202);
     const execution = await waitExecution(app, user.headers, run.body.data.id);
@@ -634,7 +636,7 @@ describe('trigger concurrency, fan-out recovery and deletion regressions', () =>
       organizationId: user.organization.id, type: 'user.signed_up',
       payload: { input: 'welcome' }, status: 'pending',
       matchedTriggerIds: [res.body.data.trigger.id], jobIds: [],
-      idempotencyKey: 'event:crash-key-1',
+      idempotencyKey: 'event:system:crash-key-1', actorId: 'system',
       fanoutToken: 'dead-process',
       fanoutLeaseUntil: new Date(Date.now() - 1000),
     });
@@ -991,4 +993,491 @@ describe('webhook secret keyring, v2 ciphers and lazy re-wrap', () => {
     }
   });
 
+});
+
+describe('hardening PR3 trigger/event permissions', () => {
+  async function twoMembers() {
+    const ctx = makeApp();
+    const a = await registerUser(ctx.app, 'a@pr3.example.com', 'PR3 Org');
+    const b = await registerUser(ctx.app, 'b@pr3.example.com', 'Other Org');
+    await ctx.deps.memberships.create({
+      organizationId: a.organization.id, userId: b.user.id, role: 'member',
+    });
+    const bHeaders = {
+      authorization: `Bearer ${b.tokens.accessToken}`,
+      'x-organization-id': a.organization.id,
+    } as Headers;
+    return { ...ctx, a, b, bHeaders };
+  }
+
+  it('ownership rule: source owner cannot create on another target; admin can link cross-owner', async () => {
+    const { app, deps, a, b, bHeaders } = await twoMembers();
+    const targetA = await createWorkflow(app, a.headers);
+    const sourceB = await createWorkflow(app, bHeaders);
+    // B owns source only -> 403, no trigger/secret issued.
+    await request(app).post('/api/v1/triggers').set(bHeaders).send({
+      workflowId: targetA.id, name: 'X', type: 'event',
+      eventType: 'workflow.completed', sourceWorkflowId: sourceB.id,
+    }).expect(403);
+    // Regular user owning target only -> 403 (must own source too).
+    const sourceA = await createWorkflow(app, a.headers);
+    await request(app).post('/api/v1/triggers').set(bHeaders).send({
+      workflowId: sourceB.id, name: 'X', type: 'event',
+      eventType: 'workflow.completed', sourceWorkflowId: sourceA.id,
+    }).expect(403);
+    expect(deps.workflowTriggers.rows.size).toBe(0);
+    // A is org owner (admin-level): explicit cross-owner link succeeds.
+    await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: targetA.id, name: 'Admin link', type: 'event',
+      eventType: 'workflow.completed', sourceWorkflowId: sourceB.id,
+    }).expect(201);
+    // workflow.* without explicit source -> 422.
+    await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: targetA.id, name: 'NoSource', type: 'event',
+      eventType: 'workflow.completed',
+    }).expect(422);
+    void b;
+  });
+
+  it('matrix: target/source owners disable only; jobs and input redacted', async () => {
+    const { app, deps, a, bHeaders } = await twoMembers();
+    const targetA = await createWorkflow(app, a.headers);
+    const sourceB = await createWorkflow(app, bHeaders);
+    const created = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: targetA.id, name: 'Link', type: 'event', input: 'secret-input',
+      eventType: 'workflow.completed', sourceWorkflowId: sourceB.id,
+    }).expect(201);
+    const id = created.body.data.trigger.id;
+    // B (source owner) cannot read jobs or input, cannot delete/fire.
+    await request(app).get(`/api/v1/triggers/${id}/jobs`).set(bHeaders).expect(403);
+    const got = await request(app).get(`/api/v1/triggers/${id}`).set(bHeaders).expect(200);
+    expect(got.body.data.input).toBe('');
+    await request(app).delete(`/api/v1/triggers/${id}`).set(bHeaders).expect(403);
+    await request(app).post(`/api/v1/triggers/${id}/fire`).set(bHeaders).send({}).expect(403);
+    // B can disable only.
+    await request(app).patch(`/api/v1/triggers/${id}`).set(bHeaders)
+      .send({ name: 'rename' }).expect(403);
+    await request(app).patch(`/api/v1/triggers/${id}`).set(bHeaders)
+      .send({ enabled: false }).expect(200);
+    expect(deps.workflowTriggers.rows.get(id)!.enabled).toBe(false);
+  });
+
+  it('trusted actor: payload impersonation ignored; unauthorized event does not disable valid trigger', async () => {
+    const { app, deps, triggers, a, b, bHeaders } = await twoMembers();
+    const wf = await createWorkflow(app, a.headers);
+    const created = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: wf.id, name: 'Evt', type: 'event', eventType: 'user.signed_up',
+    }).expect(201);
+    const id = created.body.data.trigger.id;
+    // B emits with forged actor fields in payload: no match, trigger stays enabled.
+    const ev = await request(app).post('/api/v1/events').set(bHeaders).send({
+      type: 'user.signed_up',
+      payload: { actorId: a.user.id, userId: a.user.id, role: 'admin' },
+      idempotencyKey: 'forge-key-1',
+    }).expect(202);
+    expect(ev.body.data.actorId).toBe(b.user.id);
+    expect(ev.body.data.matchedTriggerIds).toEqual([]);
+    expect(deps.workflowTriggers.rows.get(id)!.enabled).toBe(true);
+    await triggers.tick();
+    expect(deps.triggerJobs.rows.size).toBe(0);
+    // workflow.* external forgery rejected.
+    await request(app).post('/api/v1/events').set(bHeaders).send({
+      type: 'workflow.completed', payload: {},
+    }).expect(403);
+  });
+
+  it('legacy non-compliant trigger is disabled instead of executed; membership revoked before execution blocks job', async () => {
+    const { app, deps, triggers, a, b, bHeaders } = await twoMembers();
+    const targetA = await createWorkflow(app, a.headers);
+    // Legacy: B owns trigger on A's target.
+    const legacy = await deps.workflowTriggers.create({
+      organizationId: a.organization.id, workflowId: targetA.id, ownerId: b.user.id,
+      name: 'Legacy', type: 'manual', enabled: true, input: '',
+      concurrencyPolicy: 'allow', maxAttempts: 1,
+    });
+    await request(app).post(`/api/v1/triggers/${legacy.id}/fire`)
+      .set(bHeaders).send({}).expect(409);
+    expect(deps.workflowTriggers.rows.get(legacy.id)!.enabled).toBe(false);
+    // Race: valid job queued, membership revoked before tick executes it.
+    const wfB = await createWorkflow(app, bHeaders);
+    const created = await request(app).post('/api/v1/triggers').set(bHeaders).send({
+      workflowId: wfB.id, name: 'ManualB', type: 'manual',
+    }).expect(201);
+    await request(app).post(`/api/v1/triggers/${created.body.data.trigger.id}/fire`)
+      .set(bHeaders).send({}).expect(202);
+    deps.memberships.rows = deps.memberships.rows.filter(
+      (m) => !(m.organizationId === a.organization.id && m.userId === b.user.id));
+    await triggers.tick();
+    const job = [...deps.triggerJobs.rows.values()][0]!;
+    expect(job.status).toBe('dead_letter');
+    expect(job.executionId).toBeUndefined();
+    expect(deps.workflowTriggers.rows.get(created.body.data.trigger.id)!.enabled).toBe(false);
+  });
+  it('update cannot convert to workflow.* without source; external source filter is dropped', async () => {
+    const { app, deps, a } = await twoMembers();
+    const target = await createWorkflow(app, a.headers);
+    const source = await createWorkflow(app, a.headers);
+    const created = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: target.id, name: 'Ext', type: 'event',
+      eventType: 'user.signed_up', sourceWorkflowId: source.id,
+    }).expect(201);
+    const id = created.body.data.trigger.id;
+    // External events carry no source: filter dropped at creation.
+    expect(created.body.data.trigger.sourceWorkflowId).toBeUndefined();
+    // Converting to workflow.* without a source is rejected, unchanged.
+    await request(app).patch(`/api/v1/triggers/${id}`).set(a.headers)
+      .send({ eventType: 'workflow.completed' }).expect(422);
+    expect(deps.workflowTriggers.rows.get(id)!.eventType).toBe('user.signed_up');
+    // With an explicit source it succeeds; clearing it afterwards fails.
+    await request(app).patch(`/api/v1/triggers/${id}`).set(a.headers)
+      .send({ eventType: 'workflow.completed', sourceWorkflowId: source.id }).expect(200);
+    await request(app).patch(`/api/v1/triggers/${id}`).set(a.headers)
+      .send({ sourceWorkflowId: null }).expect(422);
+    expect(deps.workflowTriggers.rows.get(id)!.sourceWorkflowId).toBe(source.id);
+    // Converting back to external drops the source filter.
+    const back = await request(app).patch(`/api/v1/triggers/${id}`).set(a.headers)
+      .send({ eventType: 'user.signed_up' }).expect(200);
+    expect(back.body.data.sourceWorkflowId).toBeUndefined();
+  });
+
+  it('legacy source-less workflow.* trigger can be disabled with a pure {enabled:false} patch only', async () => {
+    const { app, deps, a } = await twoMembers();
+    const target = await createWorkflow(app, a.headers);
+    // Pre-PR3 row seeded directly: workflow.* with no sourceWorkflowId.
+    const legacy = await deps.workflowTriggers.create({
+      organizationId: a.organization.id, workflowId: target.id, ownerId: a.user.id,
+      name: 'LegacyUnfiltered', type: 'event', enabled: true, input: '',
+      concurrencyPolicy: 'skip_if_running', maxAttempts: 1,
+      eventType: 'workflow.completed',
+    });
+    // A non-pure patch still hits source validation and changes nothing.
+    await request(app).patch(`/api/v1/triggers/${legacy.id}`).set(a.headers)
+      .send({ enabled: false, name: 'rename' }).expect(422);
+    expect(deps.workflowTriggers.rows.get(legacy.id)!.enabled).toBe(true);
+    expect(deps.workflowTriggers.rows.get(legacy.id)!.name).toBe('LegacyUnfiltered');
+    // Pure disable succeeds.
+    const disabled = await request(app).patch(`/api/v1/triggers/${legacy.id}`)
+      .set(a.headers).send({ enabled: false }).expect(200);
+    expect(disabled.body.data.enabled).toBe(false);
+    expect(deps.workflowTriggers.rows.get(legacy.id)!.enabled).toBe(false);
+    // Re-enabling without a source is still rejected.
+    await request(app).patch(`/api/v1/triggers/${legacy.id}`).set(a.headers)
+      .send({ enabled: true }).expect(422);
+    expect(deps.workflowTriggers.rows.get(legacy.id)!.enabled).toBe(false);
+  });
+
+  it('legacy event retry is bound to its original actor; actorless or mismatched rows are neither returned nor resumed', async () => {
+    const { app, deps, a, b, bHeaders } = await twoMembers();
+    const wfA = await createWorkflow(app, a.headers);
+    const trigA = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: wfA.id, name: 'EvtA', type: 'event', eventType: 'user.signed_up',
+    }).expect(201);
+    const wfB = await createWorkflow(app, bHeaders);
+    const trigB = await request(app).post('/api/v1/triggers').set(bHeaders).send({
+      workflowId: wfB.id, name: 'EvtB', type: 'event', eventType: 'user.signed_up',
+    }).expect(201);
+    // Actorless pre-PR3 row, fan-out pending, sensitive payload.
+    const { event: actorless } = await deps.triggerEvents.createIdempotent({
+      organizationId: a.organization.id, type: 'user.signed_up',
+      payload: { secret: 'a-only' }, status: 'pending',
+      matchedTriggerIds: [], jobIds: [], idempotencyKey: 'event:legacy-key-1',
+    });
+    // B guessing the key gets neither the row nor its payload, and the
+    // pending row is not resumed as 'system' into A's trigger: B's own
+    // fresh actor-scoped event matches only B's trigger.
+    const bRetry = await request(app).post('/api/v1/events').set(bHeaders).send({
+      type: 'user.signed_up', payload: { n: 2 }, idempotencyKey: 'legacy-key-1',
+    }).expect(202);
+    expect(bRetry.body.data.id).not.toBe(actorless.id);
+    expect(bRetry.body.data.payload).toEqual({ n: 2 });
+    expect(bRetry.body.data.actorId).toBe(b.user.id);
+    expect(bRetry.body.data.matchedTriggerIds).toEqual([trigB.body.data.trigger.id]);
+    expect(deps.triggerEvents.rows.get(actorless.id)!.status).toBe('pending');
+    expect([...deps.triggerJobs.rows.values()]
+      .filter((j) => j.triggerId === trigA.body.data.trigger.id)).toHaveLength(0);
+    // A legacy row that does record its actor: only that actor may
+    // resume/return it; B again gets a fresh event of their own.
+    const { event: owned } = await deps.triggerEvents.createIdempotent({
+      organizationId: a.organization.id, type: 'user.signed_up',
+      payload: { secret: 'a-only-2' }, actorId: a.user.id, status: 'pending',
+      matchedTriggerIds: [], jobIds: [], idempotencyKey: 'event:legacy-key-2',
+    });
+    const bRetry2 = await request(app).post('/api/v1/events').set(bHeaders).send({
+      type: 'user.signed_up', payload: { n: 3 }, idempotencyKey: 'legacy-key-2',
+    }).expect(202);
+    expect(bRetry2.body.data.id).not.toBe(owned.id);
+    expect(bRetry2.body.data.payload).toEqual({ n: 3 });
+    expect(deps.triggerEvents.rows.get(owned.id)!.status).toBe('pending');
+    // The original actor (org owner/admin here) resumes it exactly once.
+    const aRetry = await request(app).post('/api/v1/events').set(a.headers).send({
+      type: 'user.signed_up', payload: { secret: 'a-only-2' },
+      idempotencyKey: 'legacy-key-2',
+    }).expect(202);
+    expect(aRetry.body.data.id).toBe(owned.id);
+    expect(aRetry.body.data.matchedTriggerIds)
+      .toContain(trigA.body.data.trigger.id);
+    const aJobs = [...deps.triggerJobs.rows.values()]
+      .filter((j) => j.triggerId === trigA.body.data.trigger.id);
+    expect(aJobs).toHaveLength(1);
+    expect(aJobs[0]!.actorId).toBe(a.user.id);
+    const aAgain = await request(app).post('/api/v1/events').set(a.headers).send({
+      type: 'user.signed_up', payload: { secret: 'a-only-2' },
+      idempotencyKey: 'legacy-key-2',
+    }).expect(202);
+    expect(aAgain.body.data.id).toBe(owned.id);
+    expect([...deps.triggerJobs.rows.values()]
+      .filter((j) => j.triggerId === trigA.body.data.trigger.id)).toHaveLength(1);
+  });
+
+  it('actor-scoped key colliding with a planted legacy row never returns or resumes it', async () => {
+    const { app, deps, a, b, bHeaders } = await twoMembers();
+    const wfA = await createWorkflow(app, a.headers);
+    const trigA = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: wfA.id, name: 'EvtA', type: 'event', eventType: 'user.signed_up',
+    }).expect(201);
+    const wfB = await createWorkflow(app, bHeaders);
+    const trigB = await request(app).post('/api/v1/triggers').set(bHeaders).send({
+      workflowId: wfB.id, name: 'EvtB', type: 'event', eventType: 'user.signed_up',
+    }).expect(201);
+    // Pre-PR3 row planted under a client key `<bUserId>:planted-key`,
+    // stored as `event:<bUserId>:planted-key` — exactly B's new
+    // actor-scoped key for `planted-key`. Actorless, pending, secret.
+    const { event: planted } = await deps.triggerEvents.createIdempotent({
+      organizationId: a.organization.id, type: 'user.signed_up',
+      payload: { secret: 'planted' }, status: 'pending',
+      matchedTriggerIds: [], jobIds: [],
+      idempotencyKey: `event:${b.user.id}:planted-key`,
+    });
+    const first = await request(app).post('/api/v1/events').set(bHeaders).send({
+      type: 'user.signed_up', payload: { n: 1 }, idempotencyKey: 'planted-key',
+    }).expect(202);
+    expect(first.body.data.id).not.toBe(planted.id);
+    expect(first.body.data.payload).toEqual({ n: 1 });
+    expect(first.body.data.actorId).toBe(b.user.id);
+    expect(first.body.data.matchedTriggerIds).toEqual([trigB.body.data.trigger.id]);
+    expect(deps.triggerEvents.rows.get(planted.id)!.status).toBe('pending');
+    expect([...deps.triggerJobs.rows.values()]
+      .filter((j) => j.triggerId === trigA.body.data.trigger.id)).toHaveLength(0);
+    // Retry deterministically reaches B's own row, no duplicate jobs.
+    const retry = await request(app).post('/api/v1/events').set(bHeaders).send({
+      type: 'user.signed_up', payload: { n: 1 }, idempotencyKey: 'planted-key',
+    }).expect(202);
+    expect(retry.body.data.id).toBe(first.body.data.id);
+    expect([...deps.triggerJobs.rows.values()]
+      .filter((j) => j.triggerId === trigB.body.data.trigger.id)).toHaveLength(1);
+  });
+
+  it('actorless legacy event job dead-letters unverifiable; schedule/webhook jobs without actor still run', async () => {
+    const { app, deps, triggers, a } = await twoMembers();
+    const wf = await createWorkflow(app, a.headers);
+    const mkTrigger = (name: string, type: 'event' | 'schedule' | 'webhook') =>
+      deps.workflowTriggers.create({
+        organizationId: a.organization.id, workflowId: wf.id, ownerId: a.user.id,
+        name, type, enabled: true, input: '', concurrencyPolicy: 'allow',
+        maxAttempts: 3,
+        ...(type === 'event' ? { eventType: 'user.signed_up' } : {}),
+      });
+    const eventTrig = await mkTrigger('Evt', 'event');
+    const schedTrig = await mkTrigger('Sched', 'schedule');
+    const hookTrig = await mkTrigger('Hook', 'webhook');
+    const mkJob = (triggerId: string, source: 'event' | 'schedule' | 'webhook') =>
+      deps.triggerJobs.createIdempotent({
+        organizationId: a.organization.id, triggerId, workflowId: wf.id,
+        ownerId: a.user.id, status: 'queued', source, input: 'go',
+        attempts: 0, maxAttempts: 3, runAt: new Date(Date.now() - 1000),
+        idempotencyKey: `actorless-${source}`,
+      });
+    const { job: eventJob } = await mkJob(eventTrig.id, 'event');
+    const { job: schedJob } = await mkJob(schedTrig.id, 'schedule');
+    const { job: hookJob } = await mkJob(hookTrig.id, 'webhook');
+    await triggers.tick();
+    const dead = deps.triggerJobs.rows.get(eventJob.id)!;
+    expect(dead.status).toBe('dead_letter');
+    expect(dead.lastError).toContain('no verifiable actor');
+    expect(dead.executionId).toBeUndefined();
+    // The valid trigger is not disabled by the unverifiable job.
+    expect(deps.workflowTriggers.rows.get(eventTrig.id)!.enabled).toBe(true);
+    expect(deps.triggerJobs.rows.get(schedJob.id)!.status).toBe('succeeded');
+    expect(deps.triggerJobs.rows.get(hookJob.id)!.status).toBe('succeeded');
+    expect([...deps.workflowExecutions.rows.values()]).toHaveLength(2);
+  });
+
+  it('disable-only PATCH response masks input/lastError for non-owner target/source owners', async () => {
+    const { app, deps, a, bHeaders } = await twoMembers();
+    const targetA = await createWorkflow(app, a.headers);
+    const sourceB = await createWorkflow(app, bHeaders);
+    const created = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: targetA.id, name: 'Link', type: 'event', input: 'secret-input',
+      eventType: 'workflow.completed', sourceWorkflowId: sourceB.id,
+    }).expect(201);
+    const id = created.body.data.trigger.id;
+    deps.workflowTriggers.rows.get(id)!.lastError = 'secret-error-detail';
+    // B (source owner, neither trigger owner nor admin) disables: the
+    // PATCH response is masked exactly like GET/list.
+    const disabled = await request(app).patch(`/api/v1/triggers/${id}`)
+      .set(bHeaders).send({ enabled: false }).expect(200);
+    expect(disabled.body.data.enabled).toBe(false);
+    expect(disabled.body.data.input).toBe('');
+    expect(disabled.body.data.lastError).toBeUndefined();
+    expect(JSON.stringify(disabled.body)).not.toContain('secret-input');
+    expect(JSON.stringify(disabled.body)).not.toContain('secret-error-detail');
+    // The stored values are untouched, and the owner still sees them.
+    const ownerView = await request(app).get(`/api/v1/triggers/${id}`)
+      .set(a.headers).expect(200);
+    expect(ownerView.body.data.input).toBe('secret-input');
+    expect(ownerView.body.data.lastError).toBe('secret-error-detail');
+    // An owner PATCH response stays unmasked.
+    const ownerPatch = await request(app).patch(`/api/v1/triggers/${id}`)
+      .set(a.headers).send({ enabled: false }).expect(200);
+    expect(ownerPatch.body.data.input).toBe('secret-input');
+    expect(ownerPatch.body.data.lastError).toBe('secret-error-detail');
+  });
+
+  it('manual fire on a disabled trigger is rejected before enqueueing', async () => {
+    const { app, deps, a } = await twoMembers();
+    const wf = await createWorkflow(app, a.headers);
+    const created = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: wf.id, name: 'Manual', type: 'manual', enabled: false,
+    }).expect(201);
+    const id = created.body.data.trigger.id;
+    // No 202 and no queued job that would only dead-letter at claim.
+    const rejected = await request(app).post(`/api/v1/triggers/${id}/fire`)
+      .set(a.headers).send({ idempotencyKey: 'fire-key-1' }).expect(409);
+    expect(rejected.body.error.message).toContain('disabled');
+    expect(deps.triggerJobs.rows.size).toBe(0);
+    // After enabling, the same idempotency key fires normally (the
+    // rejection consumed nothing).
+    await request(app).patch(`/api/v1/triggers/${id}`).set(a.headers)
+      .send({ enabled: true }).expect(200);
+    const fired = await request(app).post(`/api/v1/triggers/${id}/fire`)
+      .set(a.headers).send({ idempotencyKey: 'fire-key-1' }).expect(202);
+    expect(fired.body.data.status).toBe('queued');
+    expect(deps.triggerJobs.rows.size).toBe(1);
+  });
+
+  it('retry of a job on a disabled trigger is rejected until re-enabled', async () => {
+    const { app, deps, a } = await twoMembers();
+    const wf = await createWorkflow(app, a.headers);
+    const created = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: wf.id, name: 'Manual', type: 'manual', enabled: false,
+    }).expect(201);
+    const id = created.body.data.trigger.id;
+    const { job } = await deps.triggerJobs.createIdempotent({
+      organizationId: a.organization.id, triggerId: id, workflowId: wf.id,
+      ownerId: a.user.id, status: 'dead_letter', source: 'manual',
+      input: 'go', attempts: 3, maxAttempts: 3,
+      runAt: new Date(Date.now() - 1000), idempotencyKey: 'retry-disabled-1',
+    });
+    // No 202 and no re-queue that would only dead-letter at claim; the
+    // job keeps its finished state and attempt count.
+    const rejected = await request(app)
+      .post(`/api/v1/trigger-jobs/${job.id}/retry`)
+      .set(a.headers).send({}).expect(409);
+    expect(rejected.body.error.message).toContain('disabled');
+    const stored = deps.triggerJobs.rows.get(job.id)!;
+    expect(stored.status).toBe('dead_letter');
+    expect(stored.attempts).toBe(3);
+    // After enabling, the same job retries normally.
+    await request(app).patch(`/api/v1/triggers/${id}`).set(a.headers)
+      .send({ enabled: true }).expect(200);
+    const retried = await request(app)
+      .post(`/api/v1/trigger-jobs/${job.id}/retry`)
+      .set(a.headers).send({}).expect(202);
+    expect(retried.body.data.status).toBe('queued');
+    expect(deps.triggerJobs.rows.get(job.id)!.attempts).toBe(0);
+  });
+
+  it('workflow trigger sourced from its own target is rejected on create and update', async () => {
+    const { app, deps, a } = await twoMembers();
+    const target = await createWorkflow(app, a.headers);
+    const source = await createWorkflow(app, a.headers);
+    // Create with source === target: fan-out could never match it.
+    await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: target.id, name: 'Self', type: 'event',
+      eventType: 'workflow.completed', sourceWorkflowId: target.id,
+    }).expect(422);
+    expect(deps.workflowTriggers.rows.size).toBe(0);
+    // A valid trigger cannot be patched into the self-sourced state.
+    const created = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: target.id, name: 'Link', type: 'event',
+      eventType: 'workflow.completed', sourceWorkflowId: source.id,
+    }).expect(201);
+    const id = created.body.data.trigger.id;
+    await request(app).patch(`/api/v1/triggers/${id}`).set(a.headers)
+      .send({ sourceWorkflowId: target.id }).expect(422);
+    expect(deps.workflowTriggers.rows.get(id)!.sourceWorkflowId).toBe(source.id);
+    // Converting an external trigger to workflow.* with itself as
+    // source is likewise rejected and leaves it unchanged.
+    const external = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: target.id, name: 'Ext', type: 'event',
+      eventType: 'user.signed_up',
+    }).expect(201);
+    await request(app).patch(`/api/v1/triggers/${external.body.data.trigger.id}`)
+      .set(a.headers)
+      .send({ eventType: 'workflow.completed', sourceWorkflowId: target.id })
+      .expect(422);
+    expect(deps.workflowTriggers.rows
+      .get(external.body.data.trigger.id)!.eventType).toBe('user.signed_up');
+    // A legacy self-sourced row can still be pure-disabled, but cannot
+    // be re-enabled or fired: compliance disables it instead.
+    const legacy = await deps.workflowTriggers.create({
+      organizationId: a.organization.id, workflowId: target.id, ownerId: a.user.id,
+      name: 'LegacySelf', type: 'event', enabled: true, input: '',
+      concurrencyPolicy: 'allow', maxAttempts: 1,
+      eventType: 'workflow.completed', sourceWorkflowId: target.id,
+    });
+    await request(app).post(`/api/v1/triggers/${legacy.id}/fire`)
+      .set(a.headers).send({}).expect(409);
+    expect(deps.workflowTriggers.rows.get(legacy.id)!.enabled).toBe(false);
+    await request(app).patch(`/api/v1/triggers/${legacy.id}`).set(a.headers)
+      .send({ enabled: false }).expect(200);
+    // Re-enable hits the compliance gate (409) before source validation.
+    await request(app).patch(`/api/v1/triggers/${legacy.id}`).set(a.headers)
+      .send({ enabled: true }).expect(409);
+    expect(deps.workflowTriggers.rows.get(legacy.id)!.enabled).toBe(false);
+  });
+
+  it('authorized retry adopts an event job whose original actor lost permission', async () => {
+    const { app, deps, triggers, a, b, bHeaders } = await twoMembers();
+    const wf = await createWorkflow(app, a.headers);
+    const created = await request(app).post('/api/v1/triggers').set(a.headers).send({
+      workflowId: wf.id, name: 'Evt', type: 'event', eventType: 'user.signed_up',
+    }).expect(201);
+    const id = created.body.data.trigger.id;
+    // Dead-lettered event job whose original actor B is now only a
+    // member (not trigger owner, not admin): dispatch would reject it.
+    const { job } = await deps.triggerJobs.createIdempotent({
+      organizationId: a.organization.id, triggerId: id, workflowId: wf.id,
+      ownerId: a.user.id, actorId: b.user.id, status: 'dead_letter',
+      source: 'event', input: 'go', attempts: 3, maxAttempts: 3,
+      runAt: new Date(Date.now() - 1000), idempotencyKey: 'retry-adopt-1',
+    });
+    // B cannot retry (not owner/admin) and the actor is untouched.
+    await request(app).post(`/api/v1/trigger-jobs/${job.id}/retry`)
+      .set(bHeaders).send({}).expect(403);
+    expect(deps.triggerJobs.rows.get(job.id)!.actorId).toBe(b.user.id);
+    expect(deps.triggerJobs.rows.get(job.id)!.status).toBe('dead_letter');
+    // Owner A retries: the job is adopted by A at re-queue time, so it
+    // dispatches instead of dead-lettering on the stale actor.
+    const retried = await request(app)
+      .post(`/api/v1/trigger-jobs/${job.id}/retry`)
+      .set(a.headers).send({}).expect(202);
+    expect(retried.body.data.status).toBe('queued');
+    expect(deps.triggerJobs.rows.get(job.id)!.actorId).toBe(a.user.id);
+    await triggers.tick();
+    expect(deps.triggerJobs.rows.get(job.id)!.status).toBe('succeeded');
+    expect([...deps.workflowExecutions.rows.values()]).toHaveLength(1);
+    // A legacy actorless event job is not adoptable: retry is rejected
+    // before any success, and the job stays dead-lettered.
+    const { job: legacyJob } = await deps.triggerJobs.createIdempotent({
+      organizationId: a.organization.id, triggerId: id, workflowId: wf.id,
+      ownerId: a.user.id, status: 'dead_letter', source: 'event',
+      input: 'go', attempts: 3, maxAttempts: 3,
+      runAt: new Date(Date.now() - 1000), idempotencyKey: 'retry-legacy-1',
+    });
+    await request(app).post(`/api/v1/trigger-jobs/${legacyJob.id}/retry`)
+      .set(a.headers).send({}).expect(409);
+    expect(deps.triggerJobs.rows.get(legacyJob.id)!.status).toBe('dead_letter');
+    expect(deps.triggerJobs.rows.get(legacyJob.id)!.actorId).toBeUndefined();
+  });
 });

@@ -992,6 +992,10 @@ export class InMemoryTriggerJobs implements TriggerJobRepository {
 
 export class InMemoryTriggerEvents implements TriggerEventRepository {
   rows = new Map<string, TriggerEventRecordInternal>();
+  async findByIdempotencyKey(organizationId: string, idempotencyKey: string) {
+    return [...this.rows.values()].find((e) =>
+      e.organizationId === organizationId && e.idempotencyKey === idempotencyKey) ?? null;
+  }
   async createIdempotent(input: Omit<TriggerEventRecordInternal, 'id' | 'createdAt' | 'updatedAt'>) {
     if (input.idempotencyKey) {
       const existing = [...this.rows.values()].find((e) =>
