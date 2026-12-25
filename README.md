@@ -162,7 +162,11 @@ path/query, headers, body, hostname labels) up to three encoding layers
 with strict candidate/size caps: a confirmed secret in any decoded
 representation is denied and no approval can pass it, decoded taint
 escalates with its source, and exceeding the inspection limits escalates
-instead of allowing automatic execution. Decoded values never appear in
+instead of allowing automatic execution. `+` is a space only in URL
+query keys/values and data on every other surface, Unicode surrogate-pair
+escapes decode to their astral characters (lone surrogates are rejected),
+and a web-search approval summary withholds the whole query when encoded
+taint is found or inspection limits are hit. Decoded values never appear in
 logs, errors, summaries or classification reasons, and approvals minted
 under policy v1 do not authorize v2 envelopes. Secret-shaped fields in tool
 results and HTTP response bodies — including quoted JSON keys such as
@@ -647,7 +651,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-343 tests pass locally (vitest, 21 files).
+346 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

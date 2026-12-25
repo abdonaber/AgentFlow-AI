@@ -89,10 +89,21 @@ function percentDecode(value: string, plusAsSpace: boolean): string {
 }
 
 /** Decode general \uXXXX escapes (JSON-style) as an extra representation.
- *  Lone surrogates are left untouched; valid pairs combine naturally. */
+ *  A valid high+low surrogate escape pair combines into its astral code
+ *  point (emoji and other non-BMP text); a lone or mismatched surrogate
+ *  escape is rejected as a decode and left untouched, so it can neither
+ *  invent a character nor hide the surrounding text from detectors. */
 function unicodeEscapeDecode(value: string): string {
   let out = value;
   if (/\\u[0-9a-f]{4}/i.test(out)) {
+    out = out.replace(
+      /\\+u(d[89ab][0-9a-f]{2})\\+u(d[c-f][0-9a-f]{2})/gi,
+      (_match, high: string, low: string) => String.fromCodePoint(
+        0x10000
+        + ((Number.parseInt(high, 16) - 0xd800) << 10)
+        + (Number.parseInt(low, 16) - 0xdc00),
+      ),
+    );
     out = out.replace(/\\+u([0-9a-f]{4})/gi, (match, hex: string) => {
       const code = Number.parseInt(hex, 16);
       return code >= 0xd800 && code <= 0xdfff ? match : String.fromCharCode(code);
@@ -266,14 +277,17 @@ export function expandRepresentations(
 
   while (queue.length > 0) {
     const rep = queue.shift()!;
-    // Percent interpretations. Query surfaces get both form ('+'=space)
-    // and data ('+' preserved) readings; every surface also gets the
-    // form reading as an extra representation so an existing taint link
-    // written with '+' cannot be weakened, while the data reading keeps
-    // standard Base64 (which may contain '+') intact for extraction.
+    // Percent interpretations are surface-correct: '+' is form-encoding
+    // for a space only in URL query keys/values. Query surfaces also keep
+    // the data reading so standard Base64 (which may contain '+') stays
+    // intact for extraction; on every other surface (search query, path,
+    // headers, body, hostname) '+' is data and is never turned into a
+    // space, so it cannot manufacture a taint phrase or break Base64.
     const percentForms: Array<[string, string]> = [
       [percentDecode(rep.text, false), 'percent'],
-      [percentDecode(rep.text, true), 'percent-form'],
+      ...(surface === 'url_query_key' || surface === 'url_query_value'
+        ? [[percentDecode(rep.text, true), 'percent-form'] as [string, string]]
+        : []),
     ];
     for (const [decoded, via] of percentForms) {
       if (decoded !== rep.text) {

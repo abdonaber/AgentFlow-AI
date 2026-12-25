@@ -1633,6 +1633,114 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
     expect(decision.reasons).toContain('encoded_representation_limit_exceeded');
   });
 
+  it('stage1 fix: web_search summary withholds encoded-taint and truncated queries', async () => {
+    const { classifyWebSearchEgress, makeTaintSource } =
+      await import('../tools/egress.js');
+    const taint = [makeTaintSource('memory', 'Customer abdallah@example.com prefers tea.')];
+    const encoded = b64('abdallah@example.com');
+    const decision = classifyWebSearchEgress(encoded, { taint });
+    expect(decision.kind).toBe('require_approval');
+    expect(decision.reasons).toContain('taint_linked_encoded_query');
+    // Neither the original tainted value nor its encoded form may appear
+    // in the approval summary (or anywhere in the decision).
+    expect(decision.summary).toBe('web_search [redacted]');
+    expect(decision.summary).not.toContain(encoded);
+    expect(decision.summary).not.toContain('abdallah@example.com');
+    expect(JSON.stringify(decision)).not.toContain(encoded);
+    // Incomplete inspection (candidate limits) withholds the query too:
+    // the uninspected remainder cannot be proven clean to echo.
+    const many = Array.from({ length: 60 }, (_, i) => b64(`public note number ${i}`))
+      .join(' ');
+    const truncated = classifyWebSearchEgress(many);
+    expect(truncated.kind).toBe('require_approval');
+    expect(truncated.reasons).toContain('encoded_representation_limit_exceeded');
+    expect(truncated.summary).toBe('web_search [redacted]');
+    expect(truncated.summary).not.toContain(b64('public note number 0'));
+    // A clean query still shows its (redacted) text for approval context.
+    expect(classifyWebSearchEgress('public docs').summary)
+      .toBe('web_search public docs');
+  });
+
+  it('stage1 fix: unicode surrogate pairs decode; lone surrogates rejected', async () => {
+    const { classifyWebSearchEgress, makeTaintSource } =
+      await import('../tools/egress.js');
+    const { expandRepresentations } = await import('../tools/representation.js');
+    const escapeUnits = (value: string) => Array.from({ length: value.length },
+      (_, i) => `\\u${value.charCodeAt(i).toString(16).padStart(4, '0')}`).join('');
+    // Valid pairs combine into the astral character (emoji, non-BMP CJK).
+    const emoji = expandRepresentations(
+      escapeUnits('tea 😀 time'), 'search_query',
+    ).representations.map((r) => r.text);
+    expect(emoji).toContain('tea 😀 time');
+    // Lone/mismatched surrogate escapes are not decoded into characters.
+    for (const invalid of ['\\ud83d', '\\ude00',
+      '\\ude00\\ud83d', '\\ud83d\\ud83d']) {
+      const texts = expandRepresentations(invalid, 'search_query')
+        .representations.map((r) => r.text);
+      expect(texts, invalid).toEqual([invalid]);
+    }
+    // A mismatched pair is rejected as a pair: the lone high surrogate
+    // stays escaped while the valid BMP escape beside it still decodes.
+    expect(expandRepresentations('\\ud83d\\u0041', 'search_query')
+      .representations.map((r) => r.text))
+      .toEqual(['\\ud83d\\u0041', '\\ud83dA']);
+    // Taint carrying non-BMP characters escalates when copied as valid
+    // surrogate-pair escapes; a lone surrogate copy does not invent it.
+    const astralName = '\u{20000}\u{20001}';
+    const taint = [makeTaintSource('memory', `Customer ${astralName} prefers tea.`)];
+    const copied = classifyWebSearchEgress(escapeUnits(astralName), { taint });
+    expect(copied.kind).toBe('require_approval');
+    expect(copied.taintSourceIds).toEqual([taint[0].id]);
+    const loneHigh = `\\u${astralName.charCodeAt(0).toString(16)}`;
+    expect(classifyWebSearchEgress(loneHigh, { taint }).kind).toBe('allow_auto');
+    // Emoji-bearing taint copied with its distinctive entity still links.
+    const emojiTaint = [makeTaintSource('memory', 'Customer abdallah@example.com 😀 prefers tea.')];
+    expect(classifyWebSearchEgress(
+      `abdallah@example.com ${escapeUnits('😀')}`, { taint: emojiTaint },
+    ).kind).toBe('require_approval');
+  });
+
+  it('stage1 fix: plus is a space only on URL query surfaces', async () => {
+    const { classifyHttpEgress, classifyWebSearchEgress, makeTaintSource } =
+      await import('../tools/egress.js');
+    const taint = [makeTaintSource('memory', 'Customer John Doe prefers tea.')];
+    // Form-encoded surfaces: '+' is a space, so the copied name links.
+    for (const url of [
+      'https://example.com/c?q=John+Doe',
+      'https://example.com/c?John+Doe=1',
+    ]) {
+      const decision = classifyHttpEgress(
+        { url, method: 'GET' }, { allowedHosts: ['example.com'], taint });
+      expect(decision.kind, url).toBe('require_approval');
+      expect(decision.reasons, url)
+        .toContain('taint_linked_destination_or_payload');
+    }
+    // Data surfaces: '+' is data, so "John+Doe" is not the phrase
+    // "John Doe" and must not escalate as taint.
+    expect(classifyWebSearchEgress('John+Doe', { taint }).kind)
+      .toBe('allow_auto');
+    for (const input of [
+      { url: 'https://example.com/John+Doe', method: 'GET' },
+      { url: 'https://example.com/docs', method: 'GET', headers: { accept: 'John+Doe' } },
+    ]) {
+      const decision = classifyHttpEgress(
+        input, { allowedHosts: ['example.com'], taint });
+      expect(decision.kind, JSON.stringify(input)).toBe('allow_auto');
+      expect(decision.reasons.join(' ')).not.toContain('taint');
+    }
+    const body = classifyHttpEgress(
+      { url: 'https://example.com/hook', method: 'POST', body: 'John+Doe' },
+      { allowedHosts: ['example.com'], taint });
+    expect(body.reasons.join(' ')).not.toContain('taint');
+    // The actual phrase still escalates on data surfaces, and an exact
+    // copied value containing '+' still links as data.
+    expect(classifyWebSearchEgress('John Doe', { taint }).kind)
+      .toBe('require_approval');
+    const plusEntity = [makeTaintSource('memory', 'Customer abdallah+tag@example.com prefers tea.')];
+    expect(classifyWebSearchEgress('abdallah+tag@example.com', { taint: plusEntity }).kind)
+      .toBe('require_approval');
+  });
+
   it('stage1: transport counter — encoded secret/taint never sent without approval', async () => {
     const { makeTaintSource, EGRESS_POLICY_VERSION } =
       await import('../tools/egress.js');

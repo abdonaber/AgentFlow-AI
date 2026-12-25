@@ -107,16 +107,20 @@ export function containsSecretShaped(value: string): boolean {
  *  anything still encoded at the cap is rejected by callers via
  *  hasResidualPercentEncoding instead of being waved through. */
 export const MAX_DECODE_PASSES = 32;
-export function decodeRepeatedly(value: string): string {
+export function decodeRepeatedly(value: string, plusAsSpace = true): string {
   let out = value;
   for (let i = 0; i < MAX_DECODE_PASSES; i += 1) {
     try {
-      // A literal '+' is form-encoding for a space only in the original
-      // representation. A '+' produced by decoding %2B (at any nesting
-      // layer) is data — e.g. part of a Bearer token — and must not be
-      // reinterpreted as a space by a later pass, or the secret check
-      // would see the token split in two and miss it.
-      const decoded = decodeURIComponent(i === 0 ? out.replace(/\+/g, ' ') : out);
+      // A literal '+' is form-encoding for a space only on form-encoded
+      // surfaces (URL query keys/values) and only in the original
+      // representation. Elsewhere '+' is data, and a '+' produced by
+      // decoding %2B (at any nesting layer) is data too — e.g. part of
+      // a Bearer token — and must not be reinterpreted as a space by a
+      // later pass, or the secret check would see the token split in
+      // two and miss it.
+      const decoded = decodeURIComponent(
+        i === 0 && plusAsSpace ? out.replace(/\+/g, ' ') : out,
+      );
       if (decoded === out) break;
       out = decoded;
     } catch { break; }
@@ -408,14 +412,42 @@ function shingles(value: string, size = 3): Set<string> {
  * shares a meaningful fragment/entity with a specific untrusted source.
  * Rephrasing does not clear taint when distinctive tokens/entities remain.
  */
-export function taintMatches(outbound: string, hostname: string | undefined, sources: TaintSource[] = []): TaintSource[] {
-  // URL encoding must not disguise copied text: John%20Doe and John+Doe
-  // are the same outbound payload as "John Doe" for taint purposes.
-  return taintMatchesText(decodeRepeatedly(outbound), hostname, sources);
+export function taintMatches(
+  outbound: string,
+  hostname: string | undefined,
+  sources: TaintSource[] = [],
+  options: { plusAsSpace?: boolean } = {},
+): TaintSource[] {
+  // Percent-encoding must not disguise copied text: John%20Doe is the
+  // same outbound payload as "John Doe". A literal '+' means a space
+  // only on form-encoded surfaces (URL query keys/values, the default
+  // here for direct callers); on data surfaces (search query, path,
+  // headers, body) callers pass plusAsSpace: false so "John+Doe" stays
+  // one data value instead of manufacturing the phrase "John Doe".
+  const plusAsSpace = options.plusAsSpace ?? true;
+  return taintMatchesText(
+    decodeRepeatedly(outbound, plusAsSpace), hostname, sources, plusAsSpace,
+  );
 }
 
-/** Taint matching on already-decoded text (one representation). */
-function taintMatchesText(decodedOutbound: string, hostname: string | undefined, sources: TaintSource[] = []): TaintSource[] {
+/** Taint matching on already-decoded text (one representation). When
+ *  plusAsSpace is false, '+' is data: it is canonicalized to a joining
+ *  marker on both sides so an exact copied value containing '+' (an
+ *  email local part, a code) still links, while "John+Doe" does not
+ *  become the two-token phrase "John Doe" in tokenization. */
+function taintMatchesText(
+  decodedOutbound: string,
+  hostname: string | undefined,
+  sources: TaintSource[] = [],
+  plusAsSpace = true,
+): TaintSource[] {
+  if (!plusAsSpace) {
+    const joinPlus = (value: string) => value.replace(/\+/g, 'xq7plus7qx');
+    decodedOutbound = joinPlus(decodedOutbound);
+    sources = sources.map((source) => ({
+      ...source, content: joinPlus(source.content),
+    }));
+  }
   const outNorm = ` ${normalize(decodedOutbound)} `;
   const outShingles = shingles(decodedOutbound);
   const outTokens = new Set(tokens(decodedOutbound));
@@ -592,7 +624,10 @@ function inspectRepresentations(
       // Taint links require a verified representation; a lenient decode
       // may prove a secret but must not invent a taint escalation.
       if (rep.verified && taint && taint.length > 0) {
-        for (const source of taintMatchesText(rep.text, undefined, taint)) {
+        // Any '+' still present in a representation is data: the form
+        // reading of a query surface already turned its '+' into spaces,
+        // and a '+' from %2B or a decoded payload was never a space.
+        for (const source of taintMatchesText(rep.text, undefined, taint, false)) {
           encodedTaint.set(source.id, source);
         }
       }
@@ -649,7 +684,8 @@ export function classifyHttpEgress(
   if (hasResidualPercentEncoding(outbound)) {
     return deny(['excessive_percent_encoding']);
   }
-  if (containsSecretShaped(outbound) || containsSecretShaped(decodeRepeatedly(outbound))
+  if (containsSecretShaped(outbound)
+    || containsSecretShaped(decodeRepeatedly(outbound, false))
     || queryRisk(url).includes('secret_shaped_query')) {
     return deny(['secret_shaped_outbound_data']);
   }
@@ -692,7 +728,23 @@ export function classifyHttpEgress(
     };
   }
 
-  const matchedTaint = taintMatches(outbound, hostname, options.taint);
+  // Raw taint matching is surface-correct for '+': the combined payload
+  // is matched with '+' as data (path/header/body/hostname), and each
+  // query key/value is additionally matched with the form reading
+  // ('+' = space) that only those surfaces have.
+  const matchedById = new Map<string, TaintSource>();
+  for (const source of taintMatches(
+    outbound, hostname, options.taint, { plusAsSpace: false },
+  )) matchedById.set(source.id, source);
+  for (const field of fields) {
+    if (field.surface !== 'url_query_key' && field.surface !== 'url_query_value') {
+      continue;
+    }
+    for (const source of taintMatches(
+      field.value, undefined, options.taint, { plusAsSpace: true },
+    )) matchedById.set(source.id, source);
+  }
+  const matchedTaint = [...matchedById.values()];
   const encodedOnlyTaint = inspection.encodedTaint
     .filter((s) => !matchedTaint.some((m) => m.id === s.id));
   // A truncated taint source cannot prove this request is unrelated to
@@ -731,7 +783,10 @@ export function classifyWebSearchEgress(
   query: string,
   options: { taint?: TaintSource[] } = {},
 ): EgressDecision {
-  const matchedTaint = taintMatches(query, undefined, options.taint);
+  // A search query is not form-encoded: '+' is data, not a space.
+  const matchedTaint = taintMatches(
+    query, undefined, options.taint, { plusAsSpace: false },
+  );
   const inspection = inspectRepresentations(
     [{ value: query, surface: 'search_query' }], options.taint,
   );
@@ -744,7 +799,10 @@ export function classifyWebSearchEgress(
   )];
   const reasons: string[] = [];
   if (hasResidualPercentEncoding(query)) reasons.push('excessive_percent_encoding');
-  if (containsSecretShaped(query) || containsSecretShaped(decodeRepeatedly(query))) reasons.push('secret_shaped_query');
+  if (containsSecretShaped(query)
+    || containsSecretShaped(decodeRepeatedly(query, false))) {
+    reasons.push('secret_shaped_query');
+  }
   else if (inspection.encodedSecret) reasons.push('secret_shaped_encoded_query');
   if (query.length > 160) reasons.push('long_query');
   if (matchedTaint.length > 0) reasons.push('taint_linked_query');
@@ -758,7 +816,12 @@ export function classifyWebSearchEgress(
     kind: deny ? 'deny' : reasons.length ? 'require_approval' : 'allow_auto',
     reasons,
     // A denied secret (raw or encoded) is never echoed in the summary.
-    summary: deny ? 'web_search [redacted]'
+    // The whole query is likewise withheld when encoded taint was found
+    // or inspection hit its limits: redactText cannot know that an
+    // opaque encoded value carries the tainted data, so echoing the
+    // query would leak exactly what approval is being asked about.
+    summary: deny || encodedOnlyTaint.length > 0 || inspection.truncated
+      ? 'web_search [redacted]'
       : `web_search ${redactText(query).slice(0, 160)}`,
     envelopeHash: envelopeHash({
       version: EGRESS_POLICY_VERSION, tool: 'web_search', query,
