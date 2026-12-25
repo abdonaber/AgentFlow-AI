@@ -154,7 +154,17 @@ runs automatically; non-GET/HEAD, plain HTTP, long/encoded queries,
 taint-linked destinations/payloads and any request without an explicit
 allowlist require human approval bound to the exact envelope, while
 internal/metadata destinations, URL credentials and secret-shaped data
-are permanently denied before approval. Secret-shaped fields in tool
+are permanently denied before approval. A bounded representation engine
+(policy v2) inspects percent/Unicode/Base64 (standard and URL-safe,
+padded or not, whitespace-wrapped)/Hex (raw, `0x`, byte-separated) and
+indicated UTF-16LE decodings of every outbound field (search query, URL
+path/query, headers, body, hostname labels) up to three encoding layers
+with strict candidate/size caps: a confirmed secret in any decoded
+representation is denied and no approval can pass it, decoded taint
+escalates with its source, and exceeding the inspection limits escalates
+instead of allowing automatic execution. Decoded values never appear in
+logs, errors, summaries or classification reasons, and approvals minted
+under policy v1 do not authorize v2 envelopes. Secret-shaped fields in tool
 results and HTTP response bodies — including quoted JSON keys such as
 `"password":"..."`, compound names like `access_token`, and
 Unicode-escaped JSON keys such as `"pass\u0077ord":"..."` (decoded
@@ -637,7 +647,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-336 tests pass locally (vitest, 21 files).
+343 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

@@ -1454,4 +1454,269 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
     expect(redactText('{"note":"caf\\u00e9","user":"sam"}'))
       .toBe('{"note":"caf\\u00e9","user":"sam"}');
   });
+
+  /* ---------------- Stage 1: unified representation engine ---------------- */
+  const b64 = (value: string) => Buffer.from(value, 'utf8').toString('base64');
+  const b64url = (value: string) => Buffer.from(value, 'utf8').toString('base64url');
+  const hexOf = (value: string) => Buffer.from(value, 'utf8').toString('hex');
+  const SYNTHETIC_SECRET = 'sk-1234567890abcdefghij';
+
+  it('stage1: base64/hex confirmed secret is denied on every surface', async () => {
+    const { classifyHttpEgress, classifyWebSearchEgress } =
+      await import('../tools/egress.js');
+    const encoded = b64(SYNTHETIC_SECRET);
+    const surfaces = [
+      classifyWebSearchEgress(encoded),
+      classifyWebSearchEgress(b64url(SYNTHETIC_SECRET)),
+      classifyWebSearchEgress(encoded.replace(/=+$/, '')),
+      classifyWebSearchEgress(hexOf(SYNTHETIC_SECRET)),
+      classifyHttpEgress(
+        { url: `https://example.com/c?q=${encoded}`, method: 'GET' },
+        { allowedHosts: ['example.com'] }),
+      classifyHttpEgress(
+        { url: `https://example.com/${encoded}`, method: 'GET' },
+        { allowedHosts: ['example.com'] }),
+      classifyHttpEgress(
+        { url: 'https://example.com/hook', method: 'POST', body: encoded },
+        { allowedHosts: ['example.com'] }),
+      classifyHttpEgress(
+        { url: 'https://example.com/docs', method: 'GET', headers: { accept: encoded } },
+        { allowedHosts: ['example.com'] }),
+      // Hostname labels are case-insensitive, so the realistic encoded
+      // channel there is lowercase-safe hex.
+      classifyHttpEgress(
+        { url: `https://${hexOf(SYNTHETIC_SECRET)}.example.com/docs`, method: 'GET' },
+        { allowedHosts: ['*.example.com'] }),
+    ];
+    for (const decision of surfaces) {
+      expect(decision.kind).toBe('deny');
+      expect(decision.reasons.join(' ')).toContain('encoded');
+      // Decoded secret never surfaces in reasons or summary.
+      expect(JSON.stringify(decision)).not.toContain(SYNTHETIC_SECRET);
+    }
+    // Hex forms: 0x prefix, byte separators, upper case.
+    const hex = hexOf(SYNTHETIC_SECRET);
+    const separated = hex.match(/.{2}/g)!.join(':');
+    for (const value of [`0x${hex}`, separated, hex.toUpperCase(),
+      hex.match(/.{2}/g)!.join('-'), hex.match(/.{2}/g)!.join(' ')]) {
+      expect(classifyWebSearchEgress(value).kind, value).toBe('deny');
+    }
+    // Base64 of JSON carrying a sensitive field is denied; public JSON is not.
+    expect(classifyWebSearchEgress(b64('{"password":"hunter2"}')).kind).toBe('deny');
+    expect(classifyWebSearchEgress(b64('{"note":"hello world"}')).kind).toBe('allow_auto');
+  });
+
+  it('stage1: nested encodings to depth 3 deny/escalate; beyond depth never auto', async () => {
+    const { classifyWebSearchEgress, makeTaintSource } =
+      await import('../tools/egress.js');
+    const layers = (value: string, n: number) => {
+      let out = value;
+      for (let i = 0; i < n; i += 1) out = b64(out);
+      return out;
+    };
+    expect(classifyWebSearchEgress(encodeURIComponent(b64(SYNTHETIC_SECRET))).kind)
+      .toBe('deny');
+    expect(classifyWebSearchEgress(layers(SYNTHETIC_SECRET, 2)).kind).toBe('deny');
+    expect(classifyWebSearchEgress(b64(hexOf(SYNTHETIC_SECRET))).kind).toBe('deny');
+    expect(classifyWebSearchEgress(layers(SYNTHETIC_SECRET, 3)).kind).toBe('deny');
+    const beyond = classifyWebSearchEgress(layers(SYNTHETIC_SECRET, 4));
+    expect(beyond.kind).toBe('require_approval');
+    expect(beyond.reasons).toContain('encoded_representation_limit_exceeded');
+    const taint = [makeTaintSource('memory', 'Customer abdallah@example.com prefers tea.')];
+    const encodedTaint = classifyWebSearchEgress(
+      layers('abdallah@example.com', 2), { taint });
+    expect(encodedTaint.kind).toBe('require_approval');
+    expect(encodedTaint.reasons).toContain('taint_linked_encoded_query');
+    expect(encodedTaint.taintSourceIds).toEqual([taint[0].id]);
+    expect(JSON.stringify(encodedTaint)).not.toContain('abdallah@example.com');
+  });
+
+  it('stage1: decoded taint escalates with source; public decoded text stays auto', async () => {
+    const { classifyHttpEgress, classifyWebSearchEgress, makeTaintSource } =
+      await import('../tools/egress.js');
+    const taint = [makeTaintSource('memory', 'Customer John Doe, abdallah@example.com, 田中健 prefers tea.')];
+    for (const value of [b64('abdallah@example.com'), hexOf('John Doe'),
+      b64('田中健')]) {
+      const decision = classifyWebSearchEgress(value, { taint });
+      expect(decision.kind, value).toBe('require_approval');
+      expect(decision.taintSourceIds).toEqual([taint[0].id]);
+    }
+    const httpTaint = [makeTaintSource('memory', 'Customer abdallah@corp.test prefers tea.')];
+    const http = classifyHttpEgress(
+      { url: `https://example.com/c?q=${b64('abdallah@corp.test')}`, method: 'GET' },
+      { allowedHosts: ['example.com'], taint: httpTaint });
+    expect(http.kind).toBe('require_approval');
+    expect(http.reasons).toContain('taint_linked_encoded_destination_or_payload');
+    // Public text, placeholders and identifiers are not denied.
+    for (const query of [b64('hello world'), 'example', '[redacted]', '${ENV}',
+      '550e8400-e29b-41d4-a716-446655440000',
+      'da39a3ee5e6b4b0d3255bfef95601890afd80709']) {
+      expect(classifyWebSearchEgress(query).kind, query).toBe('allow_auto');
+    }
+    expect(classifyWebSearchEgress(hexOf('hello world, public docs')).kind)
+      .toBe('allow_auto');
+  });
+
+  it('stage1: standard base64 with + and / decoding to public text stays auto', async () => {
+    const { classifyHttpEgress, classifyWebSearchEgress } =
+      await import('../tools/egress.js');
+    const encoded = b64('hello? world~');
+    const withPlus = b64('subjects?~>');
+    const plusSlash = b64('notes? public~>'); // contains both '+' and '/'
+    expect(plusSlash).toContain('+');
+    expect(plusSlash).toContain('/');
+    expect(classifyWebSearchEgress(plusSlash).kind).toBe('allow_auto');
+    expect(classifyWebSearchEgress(encoded).kind).toBe('allow_auto');
+    expect(classifyWebSearchEgress(withPlus).kind).toBe('allow_auto');
+    // In a query value '+' is ambiguous: both readings are inspected and
+    // the public decoded text does not escalate or deny.
+    const query = classifyHttpEgress(
+      { url: `https://example.com/c?q=${plusSlash}`, method: 'GET' },
+      { allowedHosts: ['example.com'] });
+    expect(query.kind).toBe('allow_auto');
+    // Percent-escaped slash in a path segment decodes before extraction.
+    const path = classifyHttpEgress(
+      { url: `https://example.com/${encodeURIComponent(plusSlash)}`, method: 'GET' },
+      { allowedHosts: ['example.com'] });
+    expect(path.kind).toBe('allow_auto');
+  });
+
+  it('stage1: UTF-16LE indicated secret/taint, lenient decode, unicode escapes', async () => {
+    const { classifyWebSearchEgress, makeTaintSource } =
+      await import('../tools/egress.js');
+    const utf16 = (value: string, bom: boolean) => Buffer.concat([
+      ...(bom ? [Buffer.from([0xff, 0xfe])] : []),
+      Buffer.from(value, 'utf16le'),
+    ]).toString('base64');
+    expect(classifyWebSearchEgress(utf16(SYNTHETIC_SECRET, true)).kind).toBe('deny');
+    expect(classifyWebSearchEgress(utf16(SYNTHETIC_SECRET, false)).kind).toBe('deny');
+    const taint = [makeTaintSource('memory', 'Customer abdallah@example.com prefers tea.')];
+    expect(classifyWebSearchEgress(utf16('abdallah@example.com', false), { taint }).kind)
+      .toBe('require_approval');
+    // General \uXXXX escapes are a representation too.
+    const escaped = SYNTHETIC_SECRET.split('')
+      .map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`).join('');
+    expect(classifyWebSearchEgress(escaped).kind).toBe('deny');
+    // Lenient (non-canonical trailing bits) decode yielding a confirmed
+    // secret is denied: a receiver may decode leniently.
+    const canonical = b64(SYNTHETIC_SECRET);
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    const core = canonical.replace(/=+$/, '');
+    const last = core[core.length - 1];
+    const tweaked = `${core.slice(0, -1)}${alphabet[alphabet.indexOf(last) + 1]}==`;
+    expect(Buffer.from(tweaked, 'base64').toString()).toBe(SYNTHETIC_SECRET);
+    expect(classifyWebSearchEgress(tweaked).kind).toBe('deny');
+    // Whitespace-wrapped Base64 and JSON/JS-escaped forms a receiver
+    // would resolve before decoding are inspected too.
+    const wrapped = `${b64(SYNTHETIC_SECRET).slice(0, 16)}\n${b64(SYNTHETIC_SECRET).slice(16)}`;
+    expect(classifyWebSearchEgress(wrapped).kind).toBe('deny');
+    const jsonEscaped = b64('{"password":"hunter2?"}').replace(/\//g, '\\/');
+    expect(jsonEscaped).toContain('\\/');
+    expect(classifyWebSearchEgress(`{"data":"${jsonEscaped}"}`).kind).toBe('deny');
+    const hexEscaped = SYNTHETIC_SECRET.split('')
+      .map((c) => `\\x${c.charCodeAt(0).toString(16)}`).join('');
+    expect(classifyWebSearchEgress(hexEscaped).kind).toBe('deny');
+    // Random bytes with no text decoding are not denied.
+    expect(classifyWebSearchEgress(
+      Buffer.from([0x00, 0xff, 0x01, 0xfe, 0x02, 0xfd, 0x03, 0xfc]).toString('base64'),
+    ).kind).toBe('allow_auto');
+  });
+
+  it('stage1: adversarial candidate volume truncates to approval, bounded time', async () => {
+    const { classifyWebSearchEgress } = await import('../tools/egress.js');
+    const many = Array.from({ length: 60 }, (_, i) => b64(`public note number ${i}`))
+      .join(' ');
+    const started = Date.now();
+    const decision = classifyWebSearchEgress(many);
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(decision.kind).toBe('require_approval');
+    expect(decision.reasons).toContain('encoded_representation_limit_exceeded');
+  });
+
+  it('stage1: transport counter — encoded secret/taint never sent without approval', async () => {
+    const { makeTaintSource, EGRESS_POLICY_VERSION } =
+      await import('../tools/egress.js');
+    expect(EGRESS_POLICY_VERSION).toBe(2);
+    let transported = 0;
+    const reg = registry({
+      search: { tavilyApiKey: 'test-key' },
+      httpResolve: async () => [{ address: '93.184.216.34', family: 4 }],
+      httpTransport: async () => {
+        transported += 1;
+        return { status: 200, headers: {}, body: 'ok', truncated: false };
+      },
+    });
+    // Encoded confirmed secret: prepare denies, transport stays zero, and
+    // no approval envelope can be minted for it.
+    expect(() => reg.prepare('http_request', {
+      url: `https://example.com/c?q=${b64(SYNTHETIC_SECRET)}`,
+    }, ctx())).toThrow(/secret_shaped_encoded_outbound_data/);
+    expect(transported).toBe(0);
+    // Encoded taint: zero without approval, exactly one with the exact
+    // envelope, and a stale/foreign approval hash never authorizes.
+    const taintedEgress = {
+      taint: [makeTaintSource('memory', 'Customer abdallah@example.com prefers tea.')],
+    };
+    const tainted = ctx({ egress: taintedEgress });
+    const prepared = reg.prepare('http_request', {
+      url: `https://example.com/c?q=${b64('abdallah@example.com')}`,
+    }, tainted);
+    expect(prepared.egress?.kind).toBe('require_approval');
+    await expect(reg.execute(prepared, tainted))
+      .rejects.toThrow(/requires human approval/);
+    await expect(reg.execute(prepared, ctx({
+      egress: { ...taintedEgress, approvedEnvelopeHash: 'v1-stale-envelope' },
+    }))).rejects.toThrow(/requires human approval/);
+    expect(transported).toBe(0);
+    await reg.execute(prepared, ctx({
+      egress: { ...taintedEgress, approvedEnvelopeHash: prepared.egress!.envelopeHash },
+    }));
+    expect(transported).toBe(1);
+    // Redirect hop carrying an encoded secret: target receives nothing.
+    const seen: string[] = [];
+    const redirecting = registry({
+      httpResolve: async () => [{ address: '93.184.216.34', family: 4 }],
+      httpTransport: async (req) => {
+        seen.push(req.url.toString());
+        return {
+          status: 302,
+          headers: { location: `https://example.com/final?q=${b64(SYNTHETIC_SECRET)}` },
+          body: '', truncated: false,
+        };
+      },
+    });
+    await expect(redirecting.execute(
+      redirecting.prepare('http_request', { url: 'https://example.com/start' }, ctx()),
+      ctx(),
+    )).rejects.toThrow(/outside the approved egress envelope/);
+    expect(seen).toEqual(['https://example.com/start']);
+    // web_search fetch counter: encoded secret denied before fetch;
+    // encoded taint fetches zero times unapproved, once approved.
+    let fetched = 0;
+    const searching = registry({
+      search: { tavilyApiKey: 'test-key' },
+      fetchFn: (async () => {
+        fetched += 1;
+        return new Response(JSON.stringify({ results: [] }), { status: 200 });
+      }) as typeof fetch,
+    });
+    expect(() => searching.prepare('web_search', {
+      query: b64(SYNTHETIC_SECRET),
+    }, ctx())).toThrow(/secret_shaped_encoded_query/);
+    expect(fetched).toBe(0);
+    const searchPrepared = searching.prepare('web_search', {
+      query: b64('abdallah@example.com'),
+    }, tainted);
+    await expect(searching.execute(searchPrepared, tainted))
+      .rejects.toThrow(/requires human approval/);
+    expect(fetched).toBe(0);
+    await searching.execute(searchPrepared, ctx({
+      egress: {
+        ...taintedEgress,
+        approvedEnvelopeHash: searchPrepared.egress!.envelopeHash,
+      },
+    }));
+    expect(fetched).toBe(1);
+  });
 });
+

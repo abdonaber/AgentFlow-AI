@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
 import net from 'node:net';
 import { isPublicIp } from './http.js';
+import {
+  createExpansionBudget, expandRepresentations,
+  type Representation, type SurfaceKind,
+} from './representation.js';
 
 /**
  * Hardening PR4 egress policy. Permanent security checks run before
@@ -38,7 +42,7 @@ export interface EgressDecision {
   taintSourceIds: string[];
 }
 
-export const EGRESS_POLICY_VERSION = 1;
+export const EGRESS_POLICY_VERSION = 2;
 
 // Secret-bearing field names, including compound forms (access_token,
 // client_secret) whose underscore defeats a bare \btoken\b/\bsecret\b.
@@ -407,7 +411,11 @@ function shingles(value: string, size = 3): Set<string> {
 export function taintMatches(outbound: string, hostname: string | undefined, sources: TaintSource[] = []): TaintSource[] {
   // URL encoding must not disguise copied text: John%20Doe and John+Doe
   // are the same outbound payload as "John Doe" for taint purposes.
-  const decodedOutbound = decodeRepeatedly(outbound);
+  return taintMatchesText(decodeRepeatedly(outbound), hostname, sources);
+}
+
+/** Taint matching on already-decoded text (one representation). */
+function taintMatchesText(decodedOutbound: string, hostname: string | undefined, sources: TaintSource[] = []): TaintSource[] {
   const outNorm = ` ${normalize(decodedOutbound)} `;
   const outShingles = shingles(decodedOutbound);
   const outTokens = new Set(tokens(decodedOutbound));
@@ -550,6 +558,49 @@ function queryRisk(url: URL): string[] {
   return [...new Set(reasons)];
 }
 
+interface RepresentationInspection {
+  encodedSecret: boolean;
+  encodedTaint: TaintSource[];
+  truncated: boolean;
+}
+
+/**
+ * Stage 1: run the existing secret/taint detectors over every bounded
+ * representation of each outbound field, not only the raw text. A
+ * confirmed secret in any representation is a permanent denial (the
+ * caller denies before approval logic, so no approval can pass it);
+ * decoded taint escalates with its source; expansion overflow escalates
+ * instead of assuming the uninspected remainder is clean. Decoded text
+ * never leaves this function: only booleans, source ids and symbolic
+ * reasons are returned.
+ */
+function inspectRepresentations(
+  fields: Array<{ value: string; surface: SurfaceKind }>,
+  taint: TaintSource[] | undefined,
+): RepresentationInspection {
+  const budget = createExpansionBudget();
+  let encodedSecret = false;
+  let truncated = false;
+  const encodedTaint = new Map<string, TaintSource>();
+  for (const field of fields) {
+    if (!field.value) continue;
+    const result = expandRepresentations(field.value, field.surface, undefined, budget);
+    truncated = truncated || result.truncated;
+    for (const rep of result.representations as Representation[]) {
+      if (rep.via.length === 0) continue; // raw text: existing checks cover it
+      if (!encodedSecret && containsSecretShaped(rep.text)) encodedSecret = true;
+      // Taint links require a verified representation; a lenient decode
+      // may prove a secret but must not invent a taint escalation.
+      if (rep.verified && taint && taint.length > 0) {
+        for (const source of taintMatchesText(rep.text, undefined, taint)) {
+          encodedTaint.set(source.id, source);
+        }
+      }
+    }
+  }
+  return { encodedSecret, encodedTaint: [...encodedTaint.values()], truncated };
+}
+
 export interface HttpEgressInput {
   url: string;
   method: string;
@@ -605,8 +656,45 @@ export function classifyHttpEgress(
   if (headerNames.some((h) => ['authorization', 'cookie', 'x-api-key'].includes(h))) {
     return deny(['sensitive_header']);
   }
+  // Stage 1 representation engine: each outbound field keeps its surface
+  // so '+' handling and candidate extraction are surface-correct. Raw
+  // query pairs are used (not URLSearchParams) to preserve %2B.
+  const fields: Array<{ value: string; surface: SurfaceKind }> = [
+    ...hostname.split('.').map((value) => ({ value, surface: 'hostname_label' as const })),
+    ...url.pathname.split('/').filter(Boolean)
+      .map((value) => ({ value, surface: 'url_path' as const })),
+    ...(input.body ? [{ value: input.body, surface: 'body' as const }] : []),
+    ...Object.values(input.headers ?? {})
+      .map((value) => ({ value, surface: 'header_value' as const })),
+  ];
+  for (const pair of url.search.slice(1).split('&')) {
+    if (!pair) continue;
+    const eq = pair.indexOf('=');
+    fields.push({
+      value: eq === -1 ? pair : pair.slice(0, eq), surface: 'url_query_key',
+    });
+    if (eq !== -1) {
+      fields.push({ value: pair.slice(eq + 1), surface: 'url_query_value' });
+    }
+  }
+  const inspection = inspectRepresentations(fields, options.taint);
+  if (inspection.encodedSecret) {
+    // Permanent denial before approval: an encoded confirmed secret is
+    // still a confirmed secret; no envelope approval can pass it. The
+    // summary is generic so no encoded/decoded value is surfaced.
+    return {
+      kind: 'deny', reasons: ['secret_shaped_encoded_outbound_data'],
+      summary: `${method} [redacted]`,
+      envelopeHash: envelopeHash({
+        ...baseEnvelope, reasons: ['secret_shaped_encoded_outbound_data'],
+      }),
+      taintSourceIds: [],
+    };
+  }
 
   const matchedTaint = taintMatches(outbound, hostname, options.taint);
+  const encodedOnlyTaint = inspection.encodedTaint
+    .filter((s) => !matchedTaint.some((m) => m.id === s.id));
   // A truncated taint source cannot prove this request is unrelated to
   // the unseen remainder, so it escalates like a taint link.
   const truncatedTaint = (options.taint ?? []).filter((s) => s.truncated);
@@ -615,11 +703,18 @@ export function classifyHttpEgress(
   if (url.protocol !== 'https:' || port !== 443) reasons.push('not_https_443');
   if (options.allowedHosts.length === 0) reasons.push('no_explicit_allowlist');
   if (input.body) reasons.push('request_body');
-  reasons.push(...queryRisk(url));
+  reasons.push(...queryRisk(url).filter((r) => r !== 'secret_shaped_query'));
   if (matchedTaint.length > 0) reasons.push('taint_linked_destination_or_payload');
+  if (encodedOnlyTaint.length > 0) {
+    reasons.push('taint_linked_encoded_destination_or_payload');
+  }
+  if (inspection.truncated) reasons.push('encoded_representation_limit_exceeded');
   if (truncatedTaint.length > 0) reasons.push('taint_source_truncated');
   const uniqueReasons = [...new Set(reasons)];
-  const taintIds = [...new Set([...matchedTaint, ...truncatedTaint].map((s) => s.id))];
+  const taintIds = [...new Set(
+    [...matchedTaint, ...inspection.encodedTaint, ...truncatedTaint]
+      .map((s) => s.id),
+  )];
   return {
     kind: uniqueReasons.length === 0 ? 'allow_auto' : 'require_approval',
     reasons: uniqueReasons,
@@ -637,20 +732,34 @@ export function classifyWebSearchEgress(
   options: { taint?: TaintSource[] } = {},
 ): EgressDecision {
   const matchedTaint = taintMatches(query, undefined, options.taint);
+  const inspection = inspectRepresentations(
+    [{ value: query, surface: 'search_query' }], options.taint,
+  );
+  const encodedOnlyTaint = inspection.encodedTaint
+    .filter((s) => !matchedTaint.some((m) => m.id === s.id));
   const truncatedTaint = (options.taint ?? []).filter((s) => s.truncated);
-  const taintIds = [...new Set([...matchedTaint, ...truncatedTaint].map((s) => s.id))];
+  const taintIds = [...new Set(
+    [...matchedTaint, ...inspection.encodedTaint, ...truncatedTaint]
+      .map((s) => s.id),
+  )];
   const reasons: string[] = [];
   if (hasResidualPercentEncoding(query)) reasons.push('excessive_percent_encoding');
   if (containsSecretShaped(query) || containsSecretShaped(decodeRepeatedly(query))) reasons.push('secret_shaped_query');
+  else if (inspection.encodedSecret) reasons.push('secret_shaped_encoded_query');
   if (query.length > 160) reasons.push('long_query');
   if (matchedTaint.length > 0) reasons.push('taint_linked_query');
+  if (encodedOnlyTaint.length > 0) reasons.push('taint_linked_encoded_query');
+  if (inspection.truncated) reasons.push('encoded_representation_limit_exceeded');
   if (truncatedTaint.length > 0) reasons.push('taint_source_truncated');
   const deny = reasons.includes('secret_shaped_query')
+    || reasons.includes('secret_shaped_encoded_query')
     || reasons.includes('excessive_percent_encoding');
   return {
     kind: deny ? 'deny' : reasons.length ? 'require_approval' : 'allow_auto',
     reasons,
-    summary: `web_search ${redactText(query).slice(0, 160)}`,
+    // A denied secret (raw or encoded) is never echoed in the summary.
+    summary: deny ? 'web_search [redacted]'
+      : `web_search ${redactText(query).slice(0, 160)}`,
     envelopeHash: envelopeHash({
       version: EGRESS_POLICY_VERSION, tool: 'web_search', query,
       reasons, taintSourceIds: [...taintIds].sort(),
