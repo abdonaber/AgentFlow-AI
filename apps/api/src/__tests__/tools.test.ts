@@ -1647,6 +1647,15 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
     expect(decision.summary).not.toContain(encoded);
     expect(decision.summary).not.toContain('abdallah@example.com');
     expect(JSON.stringify(decision)).not.toContain(encoded);
+    // Mixed raw + encoded copies of the same source: the raw match must
+    // not drop the source from the encoded set and re-expose both forms.
+    const mixed = classifyWebSearchEgress(
+      `abdallah@example.com ${encoded}`, { taint },
+    );
+    expect(mixed.kind).toBe('require_approval');
+    expect(mixed.summary).toBe('web_search [redacted]');
+    expect(JSON.stringify(mixed)).not.toContain('abdallah@example.com');
+    expect(JSON.stringify(mixed)).not.toContain(encoded);
     // Incomplete inspection (candidate limits) withholds the query too:
     // the uninspected remainder cannot be proven clean to echo.
     const many = Array.from({ length: 60 }, (_, i) => b64(`public note number ${i}`))

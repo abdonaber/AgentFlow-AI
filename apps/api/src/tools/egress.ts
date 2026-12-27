@@ -820,7 +820,7 @@ export function classifyWebSearchEgress(
     // or inspection hit its limits: redactText cannot know that an
     // opaque encoded value carries the tainted data, so echoing the
     // query would leak exactly what approval is being asked about.
-    summary: deny || encodedOnlyTaint.length > 0 || inspection.truncated
+    summary: deny || inspection.encodedTaint.length > 0 || inspection.truncated
       ? 'web_search [redacted]'
       : `web_search ${redactText(query).slice(0, 160)}`,
     envelopeHash: envelopeHash({
