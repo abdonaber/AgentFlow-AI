@@ -1944,6 +1944,53 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
     ]) {
       expect(classifyWebSearchEgress(query).kind, query).toBe('allow_auto');
     }
+    // Regression: opaque split across subdomain labels escalates and is
+    // withheld from the summary; ordinary hostnames stay automatic.
+    const subHost = 'ab3xk9mq2wz7.pl4nr8ty6vc1.sd5fg0hj3km9.example.com';
+    const subDecision = classifyHttpEgress(
+      { url: `https://${subHost}/docs`, method: 'GET' },
+      { allowedHosts: ['*.example.com'] });
+    expect(subDecision.kind).toBe('require_approval');
+    expect(subDecision.reasons).toContain('opaque_high_entropy_data');
+    expect(JSON.stringify(subDecision)).not.toContain('ab3xk9mq2wz7');
+    const alphaHost = classifyHttpEgress(
+      { url: 'https://xkqwmzplrt.vbnhsdfgjk.qwertyuiop.example.com/docs',
+        method: 'GET' }, { allowedHosts: ['*.example.com'] });
+    expect(alphaHost.kind).toBe('require_approval');
+    expect(JSON.stringify(alphaHost)).not.toContain('xkqwmzplrt');
+    for (const host of ['www.google.com', 'api.docs.example.com',
+      'en.wikipedia.org', 'my.production.ready.example.com']) {
+      expect(classifyHttpEgress(
+        { url: `https://${host}/docs`, method: 'GET' },
+        { allowedHosts: [`*.${host.split('.').slice(1).join('.')}`, host] },
+      ).kind, host).toBe('allow_auto');
+    }
+    // Regression: 1-2 char chunks of a longer opaque value escalate;
+    // short-word phrases and ordinary dotted words stay automatic.
+    const splitValue = 'B7fK9xQ2mZ8pL4vN6sT1wY3aB7fK9xQ2mZ8p';
+    for (const size of [1, 2]) {
+      const pieces = splitValue.match(new RegExp(`.{${size}}`, 'g'))!
+        .join('.');
+      const decision = classifyWebSearchEgress(pieces);
+      expect(decision.kind, pieces).toBe('require_approval');
+      expect(decision.reasons).toContain('opaque_high_entropy_data');
+      expect(JSON.stringify(decision)).not.toContain(splitValue);
+    }
+    // Regression: mixed-case alphabetic chunks with a word-like vowel
+    // share still escalate when their case flips at random frequency.
+    const alphaSplit = 'xKqWmZpLrT.vBnHsDfGjK.qWeRtYuIoP';
+    const alphaDecision = classifyWebSearchEgress(alphaSplit);
+    expect(alphaDecision.kind).toBe('require_approval');
+    expect(alphaDecision.reasons).toContain('opaque_high_entropy_data');
+    expect(JSON.stringify(alphaDecision)).not.toContain('qWeRtYuIoP');
+    for (const query of [
+      'we go to work in a big city today',
+      'to be or not to be is the question',
+      'ProductionReady.AgentPlatform.ExampleDomain overview',
+      'getting.started.with.the.platform guide',
+    ]) {
+      expect(classifyWebSearchEgress(query).kind, query).toBe('allow_auto');
+    }
     // Encoded random bytes escalate (not deny); a confirmed secret inside
     // an encoding still denies and is never softened to approval.
     const randomBytes = Buffer.from(

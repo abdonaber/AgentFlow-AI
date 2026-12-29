@@ -762,24 +762,62 @@ function randomLookingChunk(chunk: string): boolean {
   const vowels = [...chunk.toLowerCase()]
     .filter((c) => 'aeiou'.includes(c)).length;
   // Mixed-case chunks that are not Titlecase words tolerate the vowel
-  // variance of a short random sample; plain words do not.
+  // variance of a short random sample; plain words do not. A chunk whose
+  // case flips at random-sample frequency is random-looking even when
+  // its vowel share is word-like (CamelCase identifiers flip rarely).
   if (upper && lower && !/^[A-Z][a-z]+$/.test(chunk)) {
-    return vowels / chunk.length <= 0.34;
+    if (vowels / chunk.length <= 0.34) return true;
+    let transitions = 0;
+    for (let i = 1; i < chunk.length; i += 1) {
+      if (/[A-Z]/.test(chunk[i]) !== /[A-Z]/.test(chunk[i - 1])) {
+        transitions += 1;
+      }
+    }
+    return vowels / chunk.length <= 0.5
+      && transitions >= Math.ceil(chunk.length / 3);
   }
-  return vowels / chunk.length <= 0.2;
+  if (upper && !lower) return vowels / chunk.length <= 0.34;
+  // Plain-case chunk: word-like vowel share is only random-looking
+  // when almost every letter is distinct (a hostname label is forced
+  // lowercase, so case cannot carry the signal there).
+  const distinct = new Set(chunk.toLowerCase()).size;
+  return vowels / chunk.length <= 0.2
+    || (chunk.length >= 8 && distinct / chunk.length >= 0.9
+      && vowels / chunk.length <= 0.5);
 }
 function containsSeparatedOpaque(value: string): boolean {
   let windows = 0;
   for (const match of value.slice(0, 64 * 1024).matchAll(OPAQUE_SEPARATED)) {
     const chunks = match[0].split(/[.: \t]+/).filter(Boolean);
+    // 1-2 char chunks may join a window (a value split every character
+    // or two), but a window relying on them must look like a split
+    // value, not a phrase: many chunks, and a random-sample share of
+    // digit/uppercase-bearing chunks (or all-hex chunks). Plain words
+    // of 3+ chars still break a window, so sentences/domains stay out.
+    const chunkOk = (chunk: string): boolean =>
+      randomLookingChunk(chunk) || chunk.length <= 2;
     for (let start = 0; start < chunks.length; start += 1) {
-      if (!randomLookingChunk(chunks[start])) continue;
+      if (!chunkOk(chunks[start])) continue;
       let joined = '';
-      for (let end = start; end < chunks.length && end - start < 12; end += 1) {
-        if (!randomLookingChunk(chunks[end])) break;
+      let strong = 0;
+      let short = 0;
+      let digitOrUpper = 0;
+      let allHex = true;
+      for (let end = start; end < chunks.length && end - start < 40; end += 1) {
+        if (!chunkOk(chunks[end])) break;
         joined += chunks[end];
+        if (randomLookingChunk(chunks[end])) strong += 1;
+        if (chunks[end].length <= 2) short += 1;
+        if (/[0-9A-Z]/.test(chunks[end])) digitOrUpper += 1;
+        if (!/^[0-9a-fA-F]+$/.test(chunks[end])) allHex = false;
         if (joined.length > 256) break;
         if (end === start || joined.length < 24) continue;
+        if (short > 0) {
+          const count = end - start + 1;
+          const splitShape = count >= 10 || (strong >= 1 && count >= 4);
+          if (!splitShape) continue;
+          if (!allHex && digitOrUpper / count < 0.3) continue;
+        }
         windows += 1;
         if (windows > 512) return false;
         if (/^pk(?:live|test)[A-Za-z0-9]+$/.test(joined)) continue;
@@ -788,9 +826,14 @@ function containsSeparatedOpaque(value: string): boolean {
         const classes = [/[a-z]/, /[A-Z]/, /[0-9]/]
           .filter((re) => re.test(joined)).length;
         const hexLike = /^[0-9a-fA-F]+$/.test(joined);
+        // Every chunk random-looking also qualifies a single-class
+        // (e.g. lowercase hostname-label) value; entropy alone with
+        // ordinary chunks does not.
+        const allStrong = strong === end - start + 1;
         const opaque = hexLike
           ? joined.length >= 32 && entropy >= 3.2
-          : joined.length >= 24 && entropy >= 4.05 && classes >= 2;
+          : joined.length >= 24 && entropy >= 4.05
+            && (classes >= 2 || allStrong);
         if (opaque && !decodesToCleanText(joined)) return true;
       }
     }
@@ -936,6 +979,10 @@ export function classifyHttpEgress(
   // so '+' handling and candidate extraction are surface-correct. Raw
   // query pairs are used (not URLSearchParams) to preserve %2B.
   const fields: Array<{ value: string; surface: SurfaceKind }> = [
+    // The full hostname as one field, so an opaque value split across
+    // subdomain labels is inspected joined, not only label by label;
+    // labels stay for per-label secret/taint representations.
+    { value: hostname, surface: 'hostname_label' as const },
     ...hostname.split('.').map((value) => ({ value, surface: 'hostname_label' as const })),
     ...url.pathname.split('/').filter(Boolean)
       .map((value) => ({ value, surface: 'url_path' as const })),
