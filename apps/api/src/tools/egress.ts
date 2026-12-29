@@ -42,40 +42,134 @@ export interface EgressDecision {
   taintSourceIds: string[];
 }
 
-export const EGRESS_POLICY_VERSION = 2;
+export const EGRESS_POLICY_VERSION = 3;
 
-// Secret-bearing field names, including compound forms (access_token,
-// client_secret) whose underscore defeats a bare \btoken\b/\bsecret\b.
-const SECRET_FIELD_NAMES =
-  '(?:access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret'
-  + '|private[_-]?key|api[ _-]?key|password|passwd|pwd|secret|token'
-  + '|authorization|cookie)';
-// A secret field as it appears in JSON response bodies and config text:
-// the key may be quoted ({"password":"..."}) or backslash-escaped inside a
-// double-encoded body ({\"password\":\"...\"}), and the value may be a
-// quoted string, a Bearer/Basic credential, or a bare token. Matching only
-// `password\s*[:=]` missed the closing quote before the colon, so quoted
-// secrets in HTTP response bodies reached the model context and the
-// persisted conversation unredacted.
-const SECRET_FIELD_VALUE =
-  '(?:\\\\?"(?:\\\\.|[^"\\\\])*\\\\?"|\\\\?\'(?:\\\\.|[^\'\\\\])*\\\\?\''
-  + '|(?:Bearer|Basic)\\s+\\S+|[^\\s,}\\]&]+)';
+// Stage 2 (N3): confirmed-secret value families. Each family has a fixed
+// prefix, charset and minimum length so lookalike public text passes;
+// publishable keys (pk_live_/pk_test_) are deliberately absent. A match
+// is a permanent denial on every surface and in every representation,
+// and no approval envelope can pass it.
 const SECRET_VALUE_PATTERNS: RegExp[] = [
   /\bsk-[A-Za-z0-9_-]{16,}\b/,
   /\bAIza[A-Za-z0-9_-]{20,}\b/,
-  /\bghp_[A-Za-z0-9]{20,}\b/,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
+  /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/,
+  /\bwhsec_[A-Za-z0-9]{16,}\b/,
+  /\bya29\.[A-Za-z0-9_-]{20,}\b/,
+  /\btvly-[A-Za-z0-9_-]{16,}\b/,
   /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
+  /\bxapp-[A-Za-z0-9-]{10,}\b/,
+  /hooks\.slack\.com\/services\/[A-Z0-9]{6,}\/[A-Z0-9]{6,}\/[A-Za-z0-9]{16,}\b/,
   /\bAKIA[A-Z0-9]{16}\b/,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}\b/i,
 ];
-const SECRET_PATTERNS: RegExp[] = [
-  ...SECRET_VALUE_PATTERNS,
-  new RegExp(
-    `(?:\\\\?["'])?\\b${SECRET_FIELD_NAMES}(?:\\\\?["'])?\\s*[:=]\\s*${SECRET_FIELD_VALUE}`,
-    'i',
-  ),
-];
+
+/** Structural JWT check: three base64url segments whose header decodes
+ *  to JSON carrying an `alg` (including `none`). A bare dotted version
+ *  string or a header that is not JSON is not a confirmed secret. */
+function isJwt(value: string): boolean {
+  const [header] = value.split('.');
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(header, 'base64url').toString('utf8'),
+    ) as { alg?: unknown };
+    return typeof parsed.alg === 'string' && parsed.alg.length > 0;
+  } catch { return false; }
+}
+const JWT_CANDIDATE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g;
+function containsJwt(value: string): boolean {
+  return [...value.matchAll(JWT_CANDIDATE)].some((m) => isJwt(m[0]));
+}
+
+// Stage 2 (N4): one semantic field-name model shared by classification,
+// redactText and redactValue. Names are tokenized across snake_case,
+// camelCase, kebab-case, dot and space forms; sensitivity requires a
+// secret-bearing final token or a known compound, so tokenizer,
+// passwordless and "secret recipe" are not sensitive, and bare
+// key/id/auth are not enough.
+const SENSITIVE_FINAL_TOKENS = new Set([
+  'password', 'passwd', 'pwd', 'secret', 'token', 'credential',
+  'credentials', 'jwt', 'authorization', 'cookie',
+]);
+const SENSITIVE_COMPOUNDS = new Set([
+  'secret key', 'signing key', 'private key', 'access key', 'api key',
+  'secret access key', 'session id', 'credential id', 'password hash',
+  'token hash',
+]);
+const SENSITIVE_CONCATENATED = new Set([
+  'apikey', 'accesstoken', 'refreshtoken', 'authtoken', 'secretkey',
+  'signingkey', 'privatekey', 'accesskey', 'clientsecret', 'sessionid',
+]);
+export function isSensitiveFieldName(name: string): boolean {
+  const tokens = name
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+  if (SENSITIVE_CONCATENATED.has(tokens.join(''))) return true;
+  if (SENSITIVE_FINAL_TOKENS.has(tokens[tokens.length - 1])) return true;
+  for (let i = 0; i + 2 <= tokens.length; i += 1) {
+    if (SENSITIVE_COMPOUNDS.has(tokens.slice(i, i + 2).join(' '))) return true;
+    if (i + 3 <= tokens.length
+      && SENSITIVE_COMPOUNDS.has(tokens.slice(i, i + 3).join(' '))) return true;
+  }
+  return false;
+}
+
+function isPlaceholderValue(raw: string): boolean {
+  const value = raw.replace(/^(?:Bearer|Basic)\s+/i, '')
+    .replace(/^\\?["']|\\?["']$/g, '').trim();
+  return value === ''
+    || /^(?:\[redacted\]|<[^>]*>|\$\{[^}]*\}|example\b.*|placeholder\b.*|changeme\b.*|your[-_ ].*|x{3,}|\*{3,}|null|undefined|true|false|none|redacted)$/i
+      .test(value);
+}
+
+interface FieldAssignment {
+  valueStart: number;
+  valueEnd: number;
+  value: string;
+}
+
+/** Find `field[:=]value` assignments whose field name is sensitive under
+ *  the shared model. The field phrase is parsed backwards from the
+ *  separator and suffixes are tried, so `{"secret_key":"..."}`,
+ *  `secretKey=...`, `auth-token: ...` and quoted/escaped forms match,
+ *  while `secret recipe: ...` and `tokenizer: ...` do not. Placeholder
+ *  values are not secrets. */
+function sensitiveFieldAssignments(value: string): FieldAssignment[] {
+  const out: FieldAssignment[] = [];
+  for (const sep of value.matchAll(/[:=]/g)) {
+    const at = sep.index ?? 0;
+    let fieldEnd = at;
+    while (fieldEnd > 0 && /[\s\\]/.test(value[fieldEnd - 1])) fieldEnd -= 1;
+    if (fieldEnd > 0 && (value[fieldEnd - 1] === '"' || value[fieldEnd - 1] === "'")) {
+      fieldEnd -= 1;
+      while (fieldEnd > 0 && value[fieldEnd - 1] === '\\') fieldEnd -= 1;
+    }
+    let fieldStart = fieldEnd;
+    while (fieldStart > 0 && fieldEnd - fieldStart < 80
+      && /[A-Za-z0-9_.\- ]/.test(value[fieldStart - 1])) fieldStart -= 1;
+    const phrase = value.slice(fieldStart, fieldEnd).trim();
+    if (!phrase) continue;
+    const words = phrase.split(/\s+/);
+    const sensitive = words.some((_, i) =>
+      isSensitiveFieldName(words.slice(i).join(' ')));
+    if (!sensitive) continue;
+    let valueStart = at + 1;
+    while (valueStart < value.length && /\s/.test(value[valueStart])) valueStart += 1;
+    const rest = value.slice(valueStart);
+    const match = rest.match(
+      /^(?:\$\{[^}]*\}|\[[^\]]*\]|\\?"(?:\\.|[^"\\])*\\?"|\\?'(?:\\.|[^'\\])*\\?'|(?:Bearer|Basic)\s+\S+|[^\s,}\]&;]+)/,
+    );
+    if (!match) continue;
+    const rawValue = match[0];
+    if (isPlaceholderValue(rawValue)) continue;
+    out.push({ valueStart, valueEnd: valueStart + rawValue.length, value: rawValue });
+  }
+  return out;
+}
 
 /**
  * Decode JSON Unicode escapes that produce secret-field-name characters
@@ -97,7 +191,10 @@ function decodeUnicodeEscapedFieldChars(value: string): string {
 
 export function containsSecretShaped(value: string): boolean {
   const decoded = decodeUnicodeEscapedFieldChars(value);
-  return SECRET_PATTERNS.some((re) => re.test(value) || re.test(decoded));
+  return SECRET_VALUE_PATTERNS.some((re) => re.test(value) || re.test(decoded))
+    || containsJwt(value) || containsJwt(decoded)
+    || sensitiveFieldAssignments(value).length > 0
+    || sensitiveFieldAssignments(decoded).length > 0;
 }
 
 /** Repeated percent-decoding until stable so deeply encoded secrets or
@@ -582,7 +679,7 @@ function queryRisk(url: URL): string[] {
     const rawValue = eq === -1 ? '' : pair.slice(eq + 1);
     const key = decodeRepeatedly(rawKey);
     const value = decodeRepeatedly(rawValue);
-    if (/(token|secret|password|api[_-]?key|auth|cookie|session)/i.test(key)) reasons.push('sensitive_query_key');
+    if (isSensitiveFieldName(key) || /(?:^|[_\-.])(?:auth|session)(?:$|[_\-.])/i.test(key)) reasons.push('sensitive_query_key');
     if (value.length > 80 || /^[A-Za-z0-9+/=_-]{40,}$/.test(value)) reasons.push('encoded_or_long_query_value');
     if (containsSecretShaped(decodeRepeatedly(pair))
       || containsSecretShaped(value)) reasons.push('secret_shaped_query');
@@ -590,10 +687,82 @@ function queryRisk(url: URL): string[] {
   return [...new Set(reasons)];
 }
 
+
+// Stage 2 opaque high-entropy: a value that cannot be proven clean (an
+// unknown-format key, or an encoding of random bytes) escalates to
+// approval on every surface; entropy alone never denies. Proven-public
+// forms stay automatic: UUIDs, publishable keys, and canonical
+// Base64/Hex that decodes to clean public text. Git SHAs and ETags are
+// deliberately escalated (owner-accepted false positives, measured in
+// the stage-2 corpus test) rather than exempted by shape alone.
+function shannonEntropy(value: string): number {
+  const counts = new Map<string, number>();
+  for (const char of value) counts.set(char, (counts.get(char) ?? 0) + 1);
+  let entropy = 0;
+  for (const count of counts.values()) {
+    const p = count / value.length;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy;
+}
+function decodesToCleanText(candidate: string): boolean {
+  const core = candidate.replace(/=+$/, '');
+  const attempts: Buffer[] = [];
+  if (/^[0-9a-fA-F]+$/.test(core) && core.length % 2 === 0) {
+    attempts.push(Buffer.from(core, 'hex'));
+  }
+  if (/^[A-Za-z0-9+/_-]+$/.test(core) && core.length % 4 !== 1
+    && !(/[+/]/.test(core) && /[-_]/.test(core))) {
+    const standard = core.replace(/-/g, '+').replace(/_/g, '/');
+    const bytes = Buffer.from(
+      standard + '='.repeat((4 - (standard.length % 4)) % 4), 'base64',
+    );
+    const reencoded = (/[-_]/.test(core)
+      ? bytes.toString('base64url') : bytes.toString('base64'))
+      .replace(/=+$/, '');
+    if (reencoded === core) attempts.push(bytes);
+  }
+  return attempts.some((bytes) => {
+    try {
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      return text.length > 0
+        && [...text].every((c) => { const code = c.codePointAt(0) ?? 0;
+          return code === 9 || code === 10 || code === 13
+            || (code >= 32 && code !== 127); });
+    } catch { return false; }
+  });
+}
+const OPAQUE_CANDIDATE = /[A-Za-z0-9][A-Za-z0-9+/_=-]{19,}/g;
+export function containsOpaqueHighEntropy(value: string): boolean {
+  let scanned = 0;
+  for (const match of value.slice(0, 64 * 1024).matchAll(OPAQUE_CANDIDATE)) {
+    scanned += 1;
+    if (scanned > 512) break;
+    const candidate = match[0].replace(/=+$/, '');
+    if (candidate.length < 24) continue;
+    if (/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(candidate)) continue;
+    if (/^pk_(?:live|test)_[A-Za-z0-9]+$/.test(candidate)) continue;
+    if (containsSecretShaped(candidate)) continue; // deny path, not opaque
+    const entropy = shannonEntropy(candidate);
+    const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[+/_=-]/]
+      .filter((re) => re.test(candidate)).length;
+    const hexLike = /^[0-9a-fA-F]+$/.test(candidate);
+    // A slash-joined candidate with no digit is a URL path/slug, not an
+    // opaque value; random Base64 of this length carries digits.
+    if (candidate.includes('/') && !/[0-9]/.test(candidate)) continue;
+    const opaque = hexLike
+      ? candidate.length >= 32 && entropy >= 3.2
+      : candidate.length >= 24 && entropy >= 4.05 && classes >= 2;
+    if (opaque && !decodesToCleanText(candidate)) return true;
+  }
+  return false;
+}
+
 interface RepresentationInspection {
   encodedSecret: boolean;
   encodedTaint: TaintSource[];
   truncated: boolean;
+  opaque: boolean;
 }
 
 /**
@@ -614,13 +783,18 @@ function inspectRepresentations(
   let encodedSecret = false;
   let truncated = false;
   const encodedTaint = new Map<string, TaintSource>();
+  let opaque = false;
   for (const field of fields) {
     if (!field.value) continue;
+    if (!opaque && containsOpaqueHighEntropy(
+      decodeRepeatedly(field.value, false),
+    )) opaque = true;
     const result = expandRepresentations(field.value, field.surface, undefined, budget);
     truncated = truncated || result.truncated;
     for (const rep of result.representations as Representation[]) {
       if (rep.via.length === 0) continue; // raw text: existing checks cover it
       if (!encodedSecret && containsSecretShaped(rep.text)) encodedSecret = true;
+      if (!opaque && containsOpaqueHighEntropy(rep.text)) opaque = true;
       // Taint links require a verified representation; a lenient decode
       // may prove a secret but must not invent a taint escalation.
       if (rep.verified && taint && taint.length > 0) {
@@ -633,7 +807,7 @@ function inspectRepresentations(
       }
     }
   }
-  return { encodedSecret, encodedTaint: [...encodedTaint.values()], truncated };
+  return { encodedSecret, encodedTaint: [...encodedTaint.values()], truncated, opaque };
 }
 
 export interface HttpEgressInput {
@@ -658,7 +832,9 @@ export function classifyHttpEgress(
     bodyHash: input.body ? envelopeHash(input.body) : undefined,
   };
   const deny = (reasons: string[]): EgressDecision => ({
-    kind: 'deny', reasons, summary: `${method} ${summaryUrl}`,
+    kind: 'deny', reasons,
+    summary: reasons.some((r) => r.startsWith('secret_shaped'))
+      ? `${method} [redacted]` : `${method} ${summaryUrl}`,
     envelopeHash: envelopeHash({ ...baseEnvelope, reasons }), taintSourceIds: [],
   });
   if (!url) return deny(['invalid_url']);
@@ -761,6 +937,7 @@ export function classifyHttpEgress(
     reasons.push('taint_linked_encoded_destination_or_payload');
   }
   if (inspection.truncated) reasons.push('encoded_representation_limit_exceeded');
+  if (inspection.opaque) reasons.push('opaque_high_entropy_data');
   if (truncatedTaint.length > 0) reasons.push('taint_source_truncated');
   const uniqueReasons = [...new Set(reasons)];
   const taintIds = [...new Set(
@@ -770,7 +947,15 @@ export function classifyHttpEgress(
   return {
     kind: uniqueReasons.length === 0 ? 'allow_auto' : 'require_approval',
     reasons: uniqueReasons,
-    summary: `${method} ${summaryUrl}${uniqueReasons.length ? ` (${uniqueReasons.join(', ')})` : ''}`,
+    // Withhold the whole summary when encoded taint, incomplete
+    // inspection or opaque data is present: redactUrl only masks query
+    // values, so an encoded/opaque value in the URL path would otherwise
+    // be echoed to the approver and logs (bounded HTTP/N15 fix; the
+    // structural path redaction stays with stage 5).
+    summary: inspection.encodedTaint.length > 0 || inspection.truncated
+      || inspection.opaque
+      ? `${method} [redacted]${uniqueReasons.length ? ` (${uniqueReasons.join(', ')})` : ''}`
+      : `${method} ${summaryUrl}${uniqueReasons.length ? ` (${uniqueReasons.join(', ')})` : ''}`,
     envelopeHash: envelopeHash({
       ...baseEnvelope, reasons: uniqueReasons,
       taintSourceIds: [...taintIds].sort(),
@@ -808,6 +993,7 @@ export function classifyWebSearchEgress(
   if (matchedTaint.length > 0) reasons.push('taint_linked_query');
   if (encodedOnlyTaint.length > 0) reasons.push('taint_linked_encoded_query');
   if (inspection.truncated) reasons.push('encoded_representation_limit_exceeded');
+  if (inspection.opaque) reasons.push('opaque_high_entropy_data');
   if (truncatedTaint.length > 0) reasons.push('taint_source_truncated');
   const deny = reasons.includes('secret_shaped_query')
     || reasons.includes('secret_shaped_encoded_query')
@@ -821,6 +1007,7 @@ export function classifyWebSearchEgress(
     // opaque encoded value carries the tainted data, so echoing the
     // query would leak exactly what approval is being asked about.
     summary: deny || inspection.encodedTaint.length > 0 || inspection.truncated
+      || inspection.opaque
       ? 'web_search [redacted]'
       : `web_search ${redactText(query).slice(0, 160)}`,
     envelopeHash: envelopeHash({
@@ -833,20 +1020,26 @@ export function classifyWebSearchEgress(
 
 export function redactText(value: string): string {
   // Decode Unicode-escaped JSON keys first ({"pass\u0077ord":...} is the
-  // password field), then redact secret fields, preserving the (possibly
-  // quoted) key and the surrounding structure: {"password":"hunter2"}
-  // becomes {"password":"[redacted]"} instead of leaking or mangling
-  // the body.
-  let out = decodeUnicodeEscapedFieldChars(value).replace(
-    new RegExp(
-      `((?:\\\\?["'])?\\b${SECRET_FIELD_NAMES}(?:\\\\?["'])?\\s*[:=]\\s*)${SECRET_FIELD_VALUE}`,
-      'gi',
-    ),
-    '$1"[redacted]"',
-  );
-  // Value-shaped secrets only here: re-running the field pattern would
-  // match the just-redacted {"password":"[redacted]"} and erase the key.
-  for (const pattern of SECRET_VALUE_PATTERNS) out = out.replace(new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`), '[redacted]');
+  // password field), then redact sensitive-field values under the shared
+  // N4 model, preserving the (possibly quoted) key and structure:
+  // {"password":"hunter2"} becomes {"password":"[redacted]"}.
+  // Placeholder values keep their structure and are not redacted.
+  let out = decodeUnicodeEscapedFieldChars(value);
+  const assignments = sensitiveFieldAssignments(out)
+    .sort((a, b) => b.valueStart - a.valueStart);
+  for (const assignment of assignments) {
+    out = `${out.slice(0, assignment.valueStart)}"[redacted]"`
+      + out.slice(assignment.valueEnd);
+  }
+  // Value-shaped secrets and structural JWTs wherever they appear.
+  for (const pattern of SECRET_VALUE_PATTERNS) {
+    out = out.replace(
+      new RegExp(pattern.source,
+        pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`),
+      '[redacted]',
+    );
+  }
+  out = out.replace(JWT_CANDIDATE, (m) => (isJwt(m) ? '[redacted]' : m));
   out = out.replace(/([?&][^=&#\s]+)=([^&#\s]+)/g, '$1=[redacted]');
   return out;
 }
@@ -874,8 +1067,7 @@ export function redactValue(value: unknown, depth = 0): unknown {
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
-      out[key] = /(password|secret|token|api[-_]?key|authorization|cookie)/i
-        .test(decodeUnicodeEscapedFieldChars(key))
+      out[key] = isSensitiveFieldName(decodeUnicodeEscapedFieldChars(key))
         ? '[redacted]' : redactValue(v, depth + 1);
     }
     return out;

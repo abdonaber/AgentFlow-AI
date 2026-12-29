@@ -1549,8 +1549,7 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
     expect(http.reasons).toContain('taint_linked_encoded_destination_or_payload');
     // Public text, placeholders and identifiers are not denied.
     for (const query of [b64('hello world'), 'example', '[redacted]', '${ENV}',
-      '550e8400-e29b-41d4-a716-446655440000',
-      'da39a3ee5e6b4b0d3255bfef95601890afd80709']) {
+      '550e8400-e29b-41d4-a716-446655440000']) {
       expect(classifyWebSearchEgress(query).kind, query).toBe('allow_auto');
     }
     expect(classifyWebSearchEgress(hexOf('hello world, public docs')).kind)
@@ -1750,10 +1749,271 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
       .toBe('require_approval');
   });
 
+  /* ---------------- Stage 2: patterns, fields, opaque ---------------- */
+  const jwt = (alg: string) => [
+    b64url(JSON.stringify({ alg, typ: 'JWT' })),
+    b64url(JSON.stringify({ sub: '1234567890', name: 'Synthetic User' })),
+    'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
+  ].join('.');
+  // Synthetic fixtures assembled at runtime so secret scanning does not
+  // flag literal high-confidence credential shapes in source.
+  const fx = (...parts: string[]) => parts.join('');
+  const SECRET_FAMILIES = [
+    fx('sk_', 'live_51H7syntheticValue0123456789'),
+    fx('sk_', 'test_51H7syntheticValue0123456789'),
+    fx('rk_', 'live_51H7syntheticValue0123456789'),
+    fx('wh', 'sec_syntheticValue0123456789abcd'),
+    fx('github_', 'pat_11ABCDEFG0syntheticValue0123456789'),
+    fx('gh', 'o_syntheticValue0123456789abcd'),
+    fx('gh', 'u_syntheticValue0123456789abcd'),
+    fx('gh', 's_syntheticValue0123456789abcd'),
+    fx('gh', 'r_syntheticValue0123456789abcd'),
+    fx('ya', '29.syntheticValue0123456789abcdEFGH'),
+    fx('tv', 'ly-syntheticValue0123456789abcd'),
+    fx('xa', 'pp-1-A0123-syntheticValue0123'),
+    fx('https://hooks.', 'slack.com/services/T0123ABCD/B0123ABCD/syntheticValue012345'),
+  ];
+
+  it('stage2 N3: secret families and JWT deny raw/encoded; public keys pass', async () => {
+    const { classifyHttpEgress, classifyWebSearchEgress, containsSecretShaped,
+      redactText } = await import('../tools/egress.js');
+    for (const secret of [...SECRET_FAMILIES, jwt('HS256'), jwt('none')]) {
+      expect(containsSecretShaped(secret), secret).toBe(true);
+      expect(classifyWebSearchEgress(secret).kind, secret).toBe('deny');
+      expect(classifyWebSearchEgress(b64(secret)).kind, secret).toBe('deny');
+      expect(classifyWebSearchEgress(hexOf(secret)).kind, secret).toBe('deny');
+      expect(JSON.stringify(classifyWebSearchEgress(secret)))
+        .not.toContain(secret);
+      expect(redactText(`value ${secret} end`)).not.toContain(secret);
+    }
+    // Representative surfaces for a family member, raw and encoded.
+    const stripe = SECRET_FAMILIES[0];
+    for (const decision of [
+      classifyHttpEgress({ url: `https://example.com/${stripe}`, method: 'GET' },
+        { allowedHosts: ['example.com'] }),
+      classifyHttpEgress({ url: `https://example.com/c?q=${b64(stripe)}`, method: 'GET' },
+        { allowedHosts: ['example.com'] }),
+      classifyHttpEgress({ url: 'https://example.com/hook', method: 'POST', body: stripe },
+        { allowedHosts: ['example.com'] }),
+      classifyHttpEgress({ url: 'https://example.com/docs', method: 'GET',
+        headers: { accept: stripe } }, { allowedHosts: ['example.com'] }),
+      classifyHttpEgress(
+        { url: `https://${hexOf(stripe)}.example.com/docs`, method: 'GET' },
+        { allowedHosts: ['*.example.com'] }),
+    ]) {
+      expect(decision.kind).toBe('deny');
+      expect(JSON.stringify(decision)).not.toContain(stripe);
+    }
+    // Publishable keys and lookalikes are not confirmed secrets.
+    for (const query of [
+      fx('pk_', 'live_51H7syntheticValue0123456789'),
+      fx('pk_', 'test_51H7syntheticValue0123456789'),
+      'version 1.2.3 release notes',
+      `${b64url(JSON.stringify({ note: 'hello' }))}.payload.signature`,
+      'https://github.com/abdonaber/AgentFlow-AI',
+      'https://api.slack.com/messaging/webhooks',
+      fx('sk_', 'live_short'),
+    ]) {
+      expect(containsSecretShaped(query), query).toBe(false);
+      expect(classifyWebSearchEgress(query).kind, query).toBe('allow_auto');
+    }
+  });
+
+  it('stage2 N4: unified sensitive fields deny/redact; lookalikes pass', async () => {
+    const { classifyHttpEgress, classifyWebSearchEgress, containsSecretShaped,
+      redactText, redactValue, isSensitiveFieldName } =
+      await import('../tools/egress.js');
+    const fields = [
+      'secret_key', 'secretKey', 'secret-key', 'auth_token', 'authToken',
+      'signing_key', 'access_key', 'api_key', 'apiKey', 'client_secret',
+      'credentials', 'credential', 'jwt', 'session_id', 'sessionId',
+      'password', 'access_token', 'private_key',
+    ];
+    for (const field of fields) {
+      expect(isSensitiveFieldName(field), field).toBe(true);
+      const assignment = `${field}=synthetic-value-123`;
+      expect(containsSecretShaped(assignment), field).toBe(true);
+      expect(classifyWebSearchEgress(assignment).kind, field).toBe('deny');
+      expect(classifyWebSearchEgress(b64(`{"${field}":"synthetic-value-123"}`)).kind,
+        field).toBe('deny');
+      expect(redactText(`{"${field}":"synthetic-value-123"}`), field)
+        .not.toContain('synthetic-value-123');
+      expect(JSON.stringify(redactValue({ [field]: 'synthetic-value-123' })), field)
+        .not.toContain('synthetic-value-123');
+    }
+    // Quoted, escaped and query-surface forms.
+    expect(classifyWebSearchEgress('{"secret\\u005fkey":"synthetic-value-123"}').kind)
+      .toBe('deny');
+    expect(classifyHttpEgress(
+      { url: 'https://example.com/c?secret_key=synthetic-value-123', method: 'GET' },
+      { allowedHosts: ['example.com'] }).kind).toBe('deny');
+    expect(classifyHttpEgress(
+      { url: 'https://example.com/hook', method: 'POST',
+        body: '{"authToken":"synthetic-value-123"}' },
+      { allowedHosts: ['example.com'] }).kind).toBe('deny');
+    // Lookalikes and placeholders: no denial, structure preserved.
+    for (const query of [
+      'tokenizer=bert-base-uncased', 'passwordless=true',
+      'secret recipe: add basil and tomatoes', 'token_count=42',
+      'secret_key=example', 'api_key=$' + '{ENV}', 'password=[redacted]',
+      'auth_token=<your-token>', 'jwt=1.2.3',
+    ]) {
+      // jwt=1.2.3 is a sensitive field with a real (non-placeholder)
+      // value, so it denies by field even though it is not a JWT.
+      const expected = query.startsWith('jwt=') ? 'deny' : 'allow_auto';
+      expect(classifyWebSearchEgress(query).kind, query).toBe(expected);
+    }
+    expect(redactText('secret_key=example')).toContain('example');
+    expect(redactText('{"tokenizer":"bert"}')).toContain('bert');
+    expect(JSON.stringify(redactValue({ tokenizer: 'bert', secretRecipe: 'basil' })))
+      .toContain('bert');
+    expect(isSensitiveFieldName('secretRecipe')).toBe(false);
+    expect(isSensitiveFieldName('tokenizer')).toBe(false);
+    expect(isSensitiveFieldName('passwordless')).toBe(false);
+    expect(isSensitiveFieldName('key')).toBe(false);
+    expect(isSensitiveFieldName('auth')).toBe(false);
+  });
+
+  it('stage2 opaque: unknown high-entropy escalates everywhere, never denies', async () => {
+    const { classifyHttpEgress, classifyWebSearchEgress } =
+      await import('../tools/egress.js');
+    const opaque = 'B7fK9xQ2mZ8pL4vN6sT1wY3a';
+    const decisions = [
+      classifyWebSearchEgress(opaque),
+      classifyHttpEgress({ url: `https://example.com/${opaque}`, method: 'GET' },
+        { allowedHosts: ['example.com'] }),
+      classifyHttpEgress({ url: `https://example.com/c?q=${opaque}`, method: 'GET' },
+        { allowedHosts: ['example.com'] }),
+      classifyHttpEgress({ url: `https://example.com/c?${opaque}=1`, method: 'GET' },
+        { allowedHosts: ['example.com'] }),
+      classifyHttpEgress({ url: 'https://example.com/docs', method: 'GET',
+        headers: { accept: opaque } }, { allowedHosts: ['example.com'] }),
+      classifyHttpEgress({ url: `https://${opaque.toLowerCase()}.example.com/docs`,
+        method: 'GET' }, { allowedHosts: ['*.example.com'] }),
+    ];
+    for (const decision of decisions) {
+      expect(decision.kind).toBe('require_approval');
+      expect(decision.reasons).toContain('opaque_high_entropy_data');
+      expect(JSON.stringify(decision)).not.toContain(opaque);
+    }
+    const body = classifyHttpEgress(
+      { url: 'https://example.com/hook', method: 'POST', body: opaque },
+      { allowedHosts: ['example.com'] });
+    expect(body.reasons).toContain('opaque_high_entropy_data');
+    // Encoded random bytes escalate (not deny); a confirmed secret inside
+    // an encoding still denies and is never softened to approval.
+    const randomBytes = Buffer.from(
+      Array.from({ length: 32 }, (_, i) => (i * 73 + 41) % 256),
+    ).toString('base64');
+    expect(classifyWebSearchEgress(randomBytes).kind).toBe('require_approval');
+    expect(classifyWebSearchEgress(b64(SECRET_FAMILIES[0])).kind).toBe('deny');
+  });
+
+  it('stage2 opaque corpus: measured false positives are explicit', async () => {
+    const { classifyWebSearchEgress } = await import('../tools/egress.js');
+    // Corpus outcomes (stage-2 measurement): SHA/ETag/ULID escalate as
+    // owner-accepted false positives; UUID, publishable key, ObjectId,
+    // nanoid, slug, version and clean-decoding encodings stay automatic.
+    const corpus: Array<[string, string]> = [
+      ['da39a3ee5e6b4b0d3255bfef95601890afd80709', 'require_approval'], // git SHA-1
+      ['e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', 'require_approval'], // SHA-256
+      ['098f6bcd4621d373cade4e832627b4f6', 'require_approval'], // ETag/MD5 hex
+      ['01ARZ3NDEKTSV4RRFFQ69G5FAV', 'require_approval'], // ULID
+      ['550e8400-e29b-41d4-a716-446655440000', 'allow_auto'], // UUID
+      [fx('pk_', 'live_51H7syntheticValue0123456789'), 'allow_auto'],
+      ['507f1f77bcf86cd799439011', 'allow_auto'], // Mongo ObjectId
+      ['V1StGXR8_Z5jdHi6B-myT', 'allow_auto'], // nanoid (21)
+      ['hardening-egress-untrusted-data', 'allow_auto'], // slug
+      ['classifyWebSearchEgressPolicy', 'allow_auto'], // identifier
+      [b64('hello world, public documentation'), 'allow_auto'],
+      [hexOf('hello world, public documentation'), 'allow_auto'],
+    ];
+    for (const [query, kind] of corpus) {
+      expect(classifyWebSearchEgress(query).kind, query).toBe(kind);
+    }
+  });
+
+  it('stage2 HTTP summary: encoded taint/limits in path withheld whole', async () => {
+    const { classifyHttpEgress, makeTaintSource } =
+      await import('../tools/egress.js');
+    const taint = [makeTaintSource('memory', 'Customer abdallah@example.com prefers tea.')];
+    const encoded = b64('abdallah@example.com');
+    for (const url of [
+      `https://example.com/${encoded}`,
+      `https://example.com/abdallah@example.com/${encoded}`,
+    ]) {
+      const decision = classifyHttpEgress(
+        { url, method: 'GET' }, { allowedHosts: ['example.com'], taint });
+      expect(decision.kind, url).toBe('require_approval');
+      expect(decision.summary.startsWith('GET [redacted]'), url).toBe(true);
+      expect(JSON.stringify(decision)).not.toContain(encoded);
+      expect(JSON.stringify(decision)).not.toContain('abdallah@example.com');
+    }
+    const many = Array.from({ length: 60 }, (_, i) => b64(`public note number ${i}`));
+    const truncated = classifyHttpEgress(
+      { url: `https://example.com/${many.join('-')}`, method: 'GET' },
+      { allowedHosts: ['example.com'] });
+    expect(truncated.kind).toBe('require_approval');
+    expect(truncated.summary.startsWith('GET [redacted]')).toBe(true);
+    expect(truncated.summary).not.toContain(many[0]);
+    // A clean request still shows its URL for approval context.
+    expect(classifyHttpEgress(
+      { url: 'https://example.com/docs', method: 'GET' },
+      { allowedHosts: ['example.com'] }).summary)
+      .toContain('https://example.com/docs');
+  });
+
+  it('stage2 transport: family secret zero sends; opaque needs exact envelope', async () => {
+    let transported = 0;
+    let fetched = 0;
+    const reg = registry({
+      search: { tavilyApiKey: 'test-key' },
+      httpResolve: async () => [{ address: '93.184.216.34', family: 4 }],
+      httpTransport: async () => {
+        transported += 1;
+        return { status: 200, headers: {}, body: 'ok', truncated: false };
+      },
+      fetchFn: (async () => {
+        fetched += 1;
+        return new Response(JSON.stringify({ results: [] }), { status: 200 });
+      }) as typeof fetch,
+    });
+    const stripe = SECRET_FAMILIES[0];
+    expect(() => reg.prepare('http_request', {
+      url: `https://example.com/c?q=${stripe}`,
+    }, ctx())).toThrow(/secret_shaped/);
+    expect(() => reg.prepare('web_search', { query: b64(stripe) }, ctx()))
+      .toThrow(/secret_shaped_encoded_query/);
+    expect(transported).toBe(0);
+    expect(fetched).toBe(0);
+    const opaque = 'B7fK9xQ2mZ8pL4vN6sT1wY3a';
+    const prepared = reg.prepare('http_request', {
+      url: `https://example.com/${opaque}`,
+    }, ctx());
+    expect(prepared.egress?.kind).toBe('require_approval');
+    await expect(reg.execute(prepared, ctx()))
+      .rejects.toThrow(/requires human approval/);
+    await expect(reg.execute(prepared, ctx({
+      egress: { approvedEnvelopeHash: 'v2-stale-envelope' },
+    }))).rejects.toThrow(/requires human approval/);
+    expect(transported).toBe(0);
+    await reg.execute(prepared, ctx({
+      egress: { approvedEnvelopeHash: prepared.egress!.envelopeHash },
+    }));
+    expect(transported).toBe(1);
+    // Bounded performance over the new detectors.
+    const { classifyWebSearchEgress } = await import('../tools/egress.js');
+    const started = Date.now();
+    for (let i = 0; i < 50; i += 1) {
+      classifyWebSearchEgress(`${stripe} ${opaque} secret_key=value-${i}`);
+    }
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
   it('stage1: transport counter — encoded secret/taint never sent without approval', async () => {
     const { makeTaintSource, EGRESS_POLICY_VERSION } =
       await import('../tools/egress.js');
-    expect(EGRESS_POLICY_VERSION).toBe(2);
+    expect(EGRESS_POLICY_VERSION).toBe(3);
     let transported = 0;
     const reg = registry({
       search: { tavilyApiKey: 'test-key' },
@@ -1782,7 +2042,7 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
     await expect(reg.execute(prepared, tainted))
       .rejects.toThrow(/requires human approval/);
     await expect(reg.execute(prepared, ctx({
-      egress: { ...taintedEgress, approvedEnvelopeHash: 'v1-stale-envelope' },
+      egress: { ...taintedEgress, approvedEnvelopeHash: 'v2-stale-envelope' },
     }))).rejects.toThrow(/requires human approval/);
     expect(transported).toBe(0);
     await reg.execute(prepared, ctx({

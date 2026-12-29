@@ -155,7 +155,7 @@ taint-linked destinations/payloads and any request without an explicit
 allowlist require human approval bound to the exact envelope, while
 internal/metadata destinations, URL credentials and secret-shaped data
 are permanently denied before approval. A bounded representation engine
-(policy v2) inspects percent/Unicode/Base64 (standard and URL-safe,
+(policy v3) inspects percent/Unicode/Base64 (standard and URL-safe,
 padded or not, whitespace-wrapped)/Hex (raw, `0x`, byte-separated) and
 indicated UTF-16LE decodings of every outbound field (search query, URL
 path/query, headers, body, hostname labels) up to three encoding layers
@@ -165,10 +165,24 @@ escalates with its source, and exceeding the inspection limits escalates
 instead of allowing automatic execution. `+` is a space only in URL
 query keys/values and data on every other surface, Unicode surrogate-pair
 escapes decode to their astral characters (lone surrogates are rejected),
-and a web-search approval summary withholds the whole query when encoded
-taint is found or inspection limits are hit. Decoded values never appear in
+and approval summaries withhold the whole web-search query or HTTP URL
+when encoded taint is found or inspection limits are hit. Stage 2 adds
+confirmed-secret families (Stripe secret/restricted/webhook keys, GitHub
+fine-grained and OAuth/app tokens, Google `ya29.`, Tavily, Slack app
+tokens and webhook URLs, and structural JWTs including `alg:none`;
+publishable `pk_` keys stay public), one semantic sensitive-field model
+shared by classification and redaction (`secret_key`, `authToken`,
+`signing-key`, `credentials`, `jwt`, `session_id` and friends across
+snake/camel/kebab/quoted/escaped forms, while `tokenizer`,
+`passwordless`, "secret recipe" and placeholders pass), and opaque
+high-entropy escalation: a value that cannot be proven clean requires
+approval on every surface (never denial on entropy alone), while UUIDs,
+publishable keys and encodings that decode to clean public text stay
+automatic. Measured corpus false positives: Git SHAs, ETag/MD5 hex and
+ULIDs escalate to approval by design; Mongo ObjectIds, nanoids, slugs
+and long identifiers stay automatic. Decoded values never appear in
 logs, errors, summaries or classification reasons, and approvals minted
-under policy v1 do not authorize v2 envelopes. Secret-shaped fields in tool
+under earlier policy versions do not authorize v3 envelopes. Secret-shaped fields in tool
 results and HTTP response bodies — including quoted JSON keys such as
 `"password":"..."`, compound names like `access_token`, and
 Unicode-escaped JSON keys such as `"pass\u0077ord":"..."` (decoded
@@ -651,7 +665,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-346 tests pass locally (vitest, 21 files).
+352 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 
