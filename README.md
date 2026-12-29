@@ -172,11 +172,14 @@ fine-grained and OAuth/app tokens, Google `ya29.`, Tavily, Slack app
 tokens and webhook URLs, and structural JWTs including `alg:none`;
 publishable `pk_` keys stay public), one semantic sensitive-field model
 shared by classification and redaction (`secret_key`, `authToken`,
-`signing-key`, `credentials`, `jwt`, `session_id` and friends across
+`signing-key`, `credentials`, `jwt`, `session_id`, `secret_value`,
+`client_secret_id`, `tokens` and friends across
 snake/camel/kebab/quoted/escaped forms, while `tokenizer`,
-`passwordless`, "secret recipe" and placeholders pass), and opaque
+`passwordless`, "secret recipe", `token_type` and placeholders pass), and opaque
 high-entropy escalation: a value that cannot be proven clean requires
-approval on every surface (never denial on entropy alone), while UUIDs,
+approval on every surface (never denial on entropy alone), including
+the same value split by internal dots, colons or spaces, while UUIDs,
+versions, IPs, dates and ordinary separated phrases stay automatic and
 publishable keys and encodings that decode to clean public text stay
 automatic. Measured corpus false positives: Git SHAs, ETag/MD5 hex and
 ULIDs escalate to approval by design; Mongo ObjectIds, nanoids, slugs

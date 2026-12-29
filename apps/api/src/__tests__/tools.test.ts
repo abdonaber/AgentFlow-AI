@@ -1828,6 +1828,8 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
       'signing_key', 'access_key', 'api_key', 'apiKey', 'client_secret',
       'credentials', 'credential', 'jwt', 'session_id', 'sessionId',
       'password', 'access_token', 'private_key',
+      'secret_value', 'secretValue', 'client_secret_id', 'clientSecretId',
+      'tokens', 'refresh_token_value',
     ];
     for (const field of fields) {
       expect(isSensitiveFieldName(field), field).toBe(true);
@@ -1872,6 +1874,15 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
     expect(isSensitiveFieldName('passwordless')).toBe(false);
     expect(isSensitiveFieldName('key')).toBe(false);
     expect(isSensitiveFieldName('auth')).toBe(false);
+    // Bounded suffix only: other trailing words stay ordinary, in
+    // classification and redaction alike.
+    for (const field of ['token_type', 'tokenType', 'secret_name',
+      'secret_recipe', 'token_count', 'tokens_count']) {
+      expect(isSensitiveFieldName(field), field).toBe(false);
+      expect(classifyWebSearchEgress(`${field}=public`).kind, field)
+        .toBe('allow_auto');
+      expect(redactText(`${field}=public`), field).toContain('public');
+    }
   });
 
   it('stage2 opaque: unknown high-entropy escalates everywhere, never denies', async () => {
@@ -1900,6 +1911,39 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
       { url: 'https://example.com/hook', method: 'POST', body: opaque },
       { allowedHosts: ['example.com'] });
     expect(body.reasons).toContain('opaque_high_entropy_data');
+    // Separator-split opaque (dots/colons/spaces) escalates to approval
+    // only, on search/path/query/header/body surfaces, and never leaks.
+    const chunks = ['B7fK9xQ2mZ8p', 'L4vN6sT1wY3a', 'B7fK9xQ2mZ8p'];
+    for (const sep of ['.', ':', ' ']) {
+      const split = chunks.join(sep);
+      for (const decision of [
+        classifyWebSearchEgress(split),
+        classifyHttpEgress({ url: `https://example.com/${encodeURIComponent(split)}`,
+          method: 'GET' }, { allowedHosts: ['example.com'] }),
+        classifyHttpEgress(
+          { url: `https://example.com/c?q=${encodeURIComponent(split)}`, method: 'GET' },
+          { allowedHosts: ['example.com'] }),
+        classifyHttpEgress({ url: 'https://example.com/docs', method: 'GET',
+          headers: { accept: split } }, { allowedHosts: ['example.com'] }),
+        classifyHttpEgress({ url: 'https://example.com/hook', method: 'POST',
+          body: split }, { allowedHosts: ['example.com'] }),
+      ]) {
+        expect(decision.kind, split).toBe('require_approval');
+        expect(decision.reasons, split).toContain('opaque_high_entropy_data');
+        expect(JSON.stringify(decision), split).not.toContain(chunks[0]);
+      }
+    }
+    // Ordinary separated structures stay automatic.
+    for (const query of [
+      'version 1.2.3 release notes for the platform',
+      'host 192.168.100.200 port 8080 status check',
+      'meeting at 12:30:45 on the planning calendar',
+      'docs at example.com getting started guide',
+      'quarterly.report.final.pdf download page',
+      'The quick brown fox jumps over lazy dogs today',
+    ]) {
+      expect(classifyWebSearchEgress(query).kind, query).toBe('allow_auto');
+    }
     // Encoded random bytes escalate (not deny); a confirmed secret inside
     // an encoding still denies and is never softened to approval.
     const randomBytes = Buffer.from(

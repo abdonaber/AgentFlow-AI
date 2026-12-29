@@ -90,9 +90,13 @@ function containsJwt(value: string): boolean {
 // passwordless and "secret recipe" are not sensitive, and bare
 // key/id/auth are not enough.
 const SENSITIVE_FINAL_TOKENS = new Set([
-  'password', 'passwd', 'pwd', 'secret', 'token', 'credential',
+  'password', 'passwd', 'pwd', 'secret', 'token', 'tokens', 'credential',
   'credentials', 'jwt', 'authorization', 'cookie',
 ]);
+// A sensitive root may carry a bounded value/id suffix (secret_value,
+// client_secret_id, refresh_token_value). Other trailing words do not
+// qualify, so "secret recipe", token_count and token_type stay ordinary.
+const SENSITIVE_VALUE_SUFFIXES = new Set(['value', 'id']);
 const SENSITIVE_COMPOUNDS = new Set([
   'secret key', 'signing key', 'private key', 'access key', 'api key',
   'secret access key', 'session id', 'credential id', 'password hash',
@@ -101,6 +105,7 @@ const SENSITIVE_COMPOUNDS = new Set([
 const SENSITIVE_CONCATENATED = new Set([
   'apikey', 'accesstoken', 'refreshtoken', 'authtoken', 'secretkey',
   'signingkey', 'privatekey', 'accesskey', 'clientsecret', 'sessionid',
+  'secretvalue', 'clientsecretid',
 ]);
 export function isSensitiveFieldName(name: string): boolean {
   const tokens = name
@@ -110,6 +115,12 @@ export function isSensitiveFieldName(name: string): boolean {
   if (tokens.length === 0) return false;
   if (SENSITIVE_CONCATENATED.has(tokens.join(''))) return true;
   if (SENSITIVE_FINAL_TOKENS.has(tokens[tokens.length - 1])) return true;
+  for (let i = 0; i + 1 < tokens.length; i += 1) {
+    if (SENSITIVE_FINAL_TOKENS.has(tokens[i])
+      && tokens.slice(i + 1).every((t) => SENSITIVE_VALUE_SUFFIXES.has(t))) {
+      return true;
+    }
+  }
   for (let i = 0; i + 2 <= tokens.length; i += 1) {
     if (SENSITIVE_COMPOUNDS.has(tokens.slice(i, i + 2).join(' '))) return true;
     if (i + 3 <= tokens.length
@@ -733,6 +744,59 @@ function decodesToCleanText(candidate: string): boolean {
   });
 }
 const OPAQUE_CANDIDATE = /[A-Za-z0-9][A-Za-z0-9+/_=-]{19,}/g;
+// The same value split by internal '.' / ':' / space separators must not
+// evade escalation merely because each chunk is short. A separated
+// candidate is a bounded window of random-looking chunks; ordinary
+// structures stay automatic because their chunks are not random-looking
+// (version/IP/date chunks are numeric, domain/sentence chunks are plain
+// words), and the length/entropy thresholds are unchanged.
+const OPAQUE_SEPARATED = /[A-Za-z0-9]+(?:(?:[.:]|[ \t]+)[A-Za-z0-9]+)+/g;
+function randomLookingChunk(chunk: string): boolean {
+  if (chunk.length < 3) return false;
+  const digit = /[0-9]/.test(chunk);
+  const lower = /[a-z]/.test(chunk);
+  const upper = /[A-Z]/.test(chunk);
+  if (digit && (lower || upper)) return true;
+  if (/^[0-9a-fA-F]{8,}$/.test(chunk)) return true;
+  if (!/^[A-Za-z]+$/.test(chunk) || chunk.length < 6) return false;
+  const vowels = [...chunk.toLowerCase()]
+    .filter((c) => 'aeiou'.includes(c)).length;
+  // Mixed-case chunks that are not Titlecase words tolerate the vowel
+  // variance of a short random sample; plain words do not.
+  if (upper && lower && !/^[A-Z][a-z]+$/.test(chunk)) {
+    return vowels / chunk.length <= 0.34;
+  }
+  return vowels / chunk.length <= 0.2;
+}
+function containsSeparatedOpaque(value: string): boolean {
+  let windows = 0;
+  for (const match of value.slice(0, 64 * 1024).matchAll(OPAQUE_SEPARATED)) {
+    const chunks = match[0].split(/[.: \t]+/).filter(Boolean);
+    for (let start = 0; start < chunks.length; start += 1) {
+      if (!randomLookingChunk(chunks[start])) continue;
+      let joined = '';
+      for (let end = start; end < chunks.length && end - start < 12; end += 1) {
+        if (!randomLookingChunk(chunks[end])) break;
+        joined += chunks[end];
+        if (joined.length > 256) break;
+        if (end === start || joined.length < 24) continue;
+        windows += 1;
+        if (windows > 512) return false;
+        if (/^pk(?:live|test)[A-Za-z0-9]+$/.test(joined)) continue;
+        if (containsSecretShaped(joined)) continue; // deny path, not opaque
+        const entropy = shannonEntropy(joined);
+        const classes = [/[a-z]/, /[A-Z]/, /[0-9]/]
+          .filter((re) => re.test(joined)).length;
+        const hexLike = /^[0-9a-fA-F]+$/.test(joined);
+        const opaque = hexLike
+          ? joined.length >= 32 && entropy >= 3.2
+          : joined.length >= 24 && entropy >= 4.05 && classes >= 2;
+        if (opaque && !decodesToCleanText(joined)) return true;
+      }
+    }
+  }
+  return false;
+}
 export function containsOpaqueHighEntropy(value: string): boolean {
   let scanned = 0;
   for (const match of value.slice(0, 64 * 1024).matchAll(OPAQUE_CANDIDATE)) {
@@ -755,7 +819,7 @@ export function containsOpaqueHighEntropy(value: string): boolean {
       : candidate.length >= 24 && entropy >= 4.05 && classes >= 2;
     if (opaque && !decodesToCleanText(candidate)) return true;
   }
-  return false;
+  return containsSeparatedOpaque(value);
 }
 
 interface RepresentationInspection {
