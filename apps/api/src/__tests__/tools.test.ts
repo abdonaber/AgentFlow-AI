@@ -2010,6 +2010,32 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
       { allowedHosts: ['*.example.com'] });
     expect(shortHost.kind).toBe('require_approval');
     expect(JSON.stringify(shortHost)).not.toContain('xk.qw');
+    // Regression: purely alphabetic 3-5 char chunks escalate too —
+    // aggregate entropy/distinct/vowel gates on the joined value,
+    // approval only, on search and hostname, value withheld.
+    const alphaMidForms = [
+      'xkw.qmz.plr.tvb.nhs.dfg.jkq.wer.tyu.iop',
+      'XKW.QMZ.PLR.TVB.NHS.DFG.JKQ.WER.TYU.IOP',
+      'xkwq.mzpl.rtvb.nhsd.fgjk.qwer.tyui.op',
+      'xkwqm.zplrt.vbnhs.dfgjk.qwert.yuiop',
+    ];
+    for (const form of alphaMidForms) {
+      for (const value of [form, form.replaceAll('.', ' '),
+        form.replaceAll('.', ':')]) {
+        const decision = classifyWebSearchEgress(value);
+        expect(decision.kind, value).toBe('require_approval');
+        expect(decision.reasons, value).toContain('opaque_high_entropy_data');
+        expect(JSON.stringify(decision), value).not.toContain('xkw');
+        expect(JSON.stringify(decision), value).not.toContain('XKW');
+      }
+      const hostDecision = classifyHttpEgress(
+        { url: `https://${form.toLowerCase()}.example.com/docs`,
+          method: 'GET' }, { allowedHosts: ['*.example.com'] });
+      expect(hostDecision.kind, form).toBe('require_approval');
+      expect(hostDecision.reasons, form)
+        .toContain('opaque_high_entropy_data');
+      expect(JSON.stringify(hostDecision), form).not.toContain('xkw');
+    }
     // Negatives: ordinary sentences, acronyms, uppercase words,
     // CamelCase, initials and natural domains stay automatic.
     for (const query of [
@@ -2019,6 +2045,9 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
       'useEffect useState useMemo react hooks',
       'J. R. R. Tolkien books and biography',
       'docs at developer.mozilla.org web reference',
+      'alpha beta gamma delta epsilon zeta eta theta',
+      'one two three four five six seven eight nine',
+      'www.example.co.uk home page and site map',
     ]) {
       expect(classifyWebSearchEgress(query).kind, query).toBe('allow_auto');
     }

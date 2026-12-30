@@ -796,18 +796,22 @@ function containsSeparatedOpaque(value: string): boolean {
   let windows = 0;
   for (const match of value.slice(0, 64 * 1024).matchAll(OPAQUE_SEPARATED)) {
     const chunks = match[0].split(/[.: \t]+/).filter(Boolean);
-    // 1-2 char chunks may join a window (a value split every character
-    // or two), but a window relying on them must look like a split
-    // value, not a phrase: many chunks, and a random-sample share of
-    // digit/uppercase-bearing chunks (or all-hex chunks). Plain words
-    // of 3+ chars still break a window, so sentences/domains stay out.
+    // 1-5 char alphabetic chunks may join a window (a value split into
+    // short pieces), but a window relying on them must look like a
+    // split value, not a phrase: many chunks, and a random-sample
+    // share of digit/uppercase-bearing chunks (or all-hex chunks), or
+    // the aggregate alphabetic gates below. Longer plain words still
+    // break a window, so sentences/domains stay out.
     const chunkOk = (chunk: string): boolean =>
-      randomLookingChunk(chunk) || chunk.length <= 2;
+      randomLookingChunk(chunk) || /^[A-Za-z]{1,5}$/.test(chunk)
+      || chunk.length <= 2;
     for (let start = 0; start < chunks.length; start += 1) {
       if (!chunkOk(chunks[start])) continue;
       let joined = '';
       let strong = 0;
       let short = 0;
+      let alphaMid = 0;
+      let allAlphaShort = true;
       let digitOrUpper = 0;
       let allHex = true;
       for (let end = start; end < chunks.length && end - start < 40; end += 1) {
@@ -815,29 +819,40 @@ function containsSeparatedOpaque(value: string): boolean {
         joined += chunks[end];
         if (randomLookingChunk(chunks[end])) strong += 1;
         if (chunks[end].length <= 2) short += 1;
+        if (/^[A-Za-z]{3,5}$/.test(chunks[end])
+          && !randomLookingChunk(chunks[end])) alphaMid += 1;
+        if (!/^[A-Za-z]{1,5}$/.test(chunks[end])) allAlphaShort = false;
         if (/[0-9A-Z]/.test(chunks[end])) digitOrUpper += 1;
         if (!/^[0-9a-fA-F]+$/.test(chunks[end])) allHex = false;
         if (joined.length > 256) break;
         if (end === start || joined.length < 24) continue;
         let alphaShort = false;
-        if (short > 0) {
+        if (alphaMid > 0 || short > 0) {
           const count = end - start + 1;
-          const splitShape = count >= 10 || (strong >= 1 && count >= 4);
-          if (!splitShape) continue;
-          if (!allHex && digitOrUpper / count < 0.3) {
-            // Narrow exception: a purely alphabetic short-chunk split
-            // (e.g. 2-char lowercase pieces) still escalates when the
-            // joined value is long, high-entropy, near-distinct and
-            // vowel-poor; short-word phrases fail those gates.
-            const lowerJoined = joined.toLowerCase();
-            const distinctShare = new Set(lowerJoined).size / joined.length;
-            const vowelShare = [...lowerJoined]
-              .filter((c) => 'aeiou'.includes(c)).length / joined.length;
-            alphaShort = count >= 10 && joined.length >= 24
-              && /^[A-Za-z]+$/.test(joined)
-              && shannonEntropy(joined) >= 4.05
-              && distinctShare >= 0.8 && vowelShare <= 0.3;
+          // Narrow exception: a purely alphabetic short-chunk split
+          // (1-5 char pieces) still escalates when the joined value
+          // is long, high-entropy, near-distinct and vowel-poor;
+          // short-word phrases fail those aggregate gates. The vowel
+          // cap is tighter once 3-5 char pieces are involved, since
+          // natural word sequences can otherwise reach the other
+          // gates (e.g. a pangram's word window).
+          const lowerJoined = joined.toLowerCase();
+          const distinctShare = new Set(lowerJoined).size / joined.length;
+          const vowelShare = [...lowerJoined]
+            .filter((c) => 'aeiou'.includes(c)).length / joined.length;
+          alphaShort = allAlphaShort
+            && count >= (alphaMid > 0 ? 5 : 10)
+            && shannonEntropy(joined) >= 4.05
+            && distinctShare >= 0.8
+            && vowelShare <= (alphaMid > 0 ? 0.25 : 0.3);
+          if (alphaMid > 0) {
+            // 3-5 char plain pieces qualify only via the aggregate
+            // gates; they never piggyback on neighbouring chunks.
             if (!alphaShort) continue;
+          } else {
+            const splitShape = count >= 10 || (strong >= 1 && count >= 4);
+            if (!splitShape) continue;
+            if (!allHex && digitOrUpper / count < 0.3 && !alphaShort) continue;
           }
         }
         windows += 1;
