@@ -179,7 +179,8 @@ snake/camel/kebab/quoted/escaped forms, while `tokenizer`,
 high-entropy escalation: a value that cannot be proven clean requires
 approval on every surface (never denial on entropy alone), including
 the same value split by internal dots, colons or spaces (down to 1-2
-character chunks, and across subdomain labels of the full hostname),
+character chunks, purely alphabetic lowercase/uppercase chunk forms, and
+across subdomain labels of the full hostname),
 while UUIDs,
 versions, IPs, dates and ordinary separated phrases stay automatic and
 publishable keys and encodings that decode to clean public text stay

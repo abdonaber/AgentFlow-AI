@@ -1991,6 +1991,37 @@ describe('egress classification, taint and redirect enforcement (PR4)', () => {
     ]) {
       expect(classifyWebSearchEgress(query).kind, query).toBe('allow_auto');
     }
+    // Regression: purely alphabetic separated forms escalate too —
+    // 2-char lowercase chunks and uppercase chunks — on search and
+    // hostname surfaces, approval only, value withheld.
+    const lowerShort = 'xk.qw.mz.pl.rt.vb.nh.sd.fg.jk.qw.er.ty.ui.op';
+    const upperChunks = 'XKQWMZPLRT.VBNHSDFGJK.QWERTYUIOP';
+    for (const value of [lowerShort, upperChunks,
+      lowerShort.replaceAll('.', ' '), lowerShort.replaceAll('.', ':'),
+      upperChunks.replaceAll('.', ' '), upperChunks.replaceAll('.', ':')]) {
+      const decision = classifyWebSearchEgress(value);
+      expect(decision.kind, value).toBe('require_approval');
+      expect(decision.reasons, value).toContain('opaque_high_entropy_data');
+      expect(JSON.stringify(decision), value).not.toContain('xk.qw');
+      expect(JSON.stringify(decision), value).not.toContain('QWERTYUIOP');
+    }
+    const shortHost = classifyHttpEgress(
+      { url: `https://${lowerShort}.example.com/docs`, method: 'GET' },
+      { allowedHosts: ['*.example.com'] });
+    expect(shortHost.kind).toBe('require_approval');
+    expect(JSON.stringify(shortHost)).not.toContain('xk.qw');
+    // Negatives: ordinary sentences, acronyms, uppercase words,
+    // CamelCase, initials and natural domains stay automatic.
+    for (const query of [
+      'NASA ESA JAXA space agencies overview',
+      'the API and SDK for HTTP clients guide',
+      'HELLO WORLD FROM TOKYO CITY GUIDE',
+      'useEffect useState useMemo react hooks',
+      'J. R. R. Tolkien books and biography',
+      'docs at developer.mozilla.org web reference',
+    ]) {
+      expect(classifyWebSearchEgress(query).kind, query).toBe('allow_auto');
+    }
     // Encoded random bytes escalate (not deny); a confirmed secret inside
     // an encoding still denies and is never softened to approval.
     const randomBytes = Buffer.from(

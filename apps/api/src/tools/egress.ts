@@ -776,7 +776,14 @@ function randomLookingChunk(chunk: string): boolean {
     return vowels / chunk.length <= 0.5
       && transitions >= Math.ceil(chunk.length / 3);
   }
-  if (upper && !lower) return vowels / chunk.length <= 0.34;
+  if (upper && !lower) {
+    // Align with plain-case: a long, near-all-distinct uppercase chunk
+    // is random-looking even at a word-like vowel share.
+    const distinctUpper = new Set(chunk).size;
+    return vowels / chunk.length <= 0.34
+      || (chunk.length >= 8 && distinctUpper / chunk.length >= 0.9
+        && vowels / chunk.length <= 0.5);
+  }
   // Plain-case chunk: word-like vowel share is only random-looking
   // when almost every letter is distinct (a hostname label is forced
   // lowercase, so case cannot carry the signal there).
@@ -812,11 +819,26 @@ function containsSeparatedOpaque(value: string): boolean {
         if (!/^[0-9a-fA-F]+$/.test(chunks[end])) allHex = false;
         if (joined.length > 256) break;
         if (end === start || joined.length < 24) continue;
+        let alphaShort = false;
         if (short > 0) {
           const count = end - start + 1;
           const splitShape = count >= 10 || (strong >= 1 && count >= 4);
           if (!splitShape) continue;
-          if (!allHex && digitOrUpper / count < 0.3) continue;
+          if (!allHex && digitOrUpper / count < 0.3) {
+            // Narrow exception: a purely alphabetic short-chunk split
+            // (e.g. 2-char lowercase pieces) still escalates when the
+            // joined value is long, high-entropy, near-distinct and
+            // vowel-poor; short-word phrases fail those gates.
+            const lowerJoined = joined.toLowerCase();
+            const distinctShare = new Set(lowerJoined).size / joined.length;
+            const vowelShare = [...lowerJoined]
+              .filter((c) => 'aeiou'.includes(c)).length / joined.length;
+            alphaShort = count >= 10 && joined.length >= 24
+              && /^[A-Za-z]+$/.test(joined)
+              && shannonEntropy(joined) >= 4.05
+              && distinctShare >= 0.8 && vowelShare <= 0.3;
+            if (!alphaShort) continue;
+          }
         }
         windows += 1;
         if (windows > 512) return false;
@@ -833,7 +855,7 @@ function containsSeparatedOpaque(value: string): boolean {
         const opaque = hexLike
           ? joined.length >= 32 && entropy >= 3.2
           : joined.length >= 24 && entropy >= 4.05
-            && (classes >= 2 || allStrong);
+            && (classes >= 2 || allStrong || alphaShort);
         if (opaque && !decodesToCleanText(joined)) return true;
       }
     }
