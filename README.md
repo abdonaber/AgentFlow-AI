@@ -142,9 +142,82 @@ every address required to be public unicast (private/loopback/link-local
 incl. cloud metadata/CGNAT/reserved blocked for IPv4 and IPv6 incl.
 mapped forms), TCP connected to the validated IP with Host/TLS SNI and
 certificate verification against the hostname (DNS-rebinding resistant),
-redirects re-validated per hop (max 3), response size capped, and the
-model may only set `accept`/`content-type` headers (no Authorization or
-Cookie). Non-GET requests are sensitive: the run pauses, an
+redirects handled manually and re-validated per hop (max 3; cross-host
+and HTTPS-downgrade hops are blocked before sending, and every redirect
+target is reclassified by the egress policy on its decoded form, so an
+encoded secret or sensitive query on the same host is blocked before
+transport and no hop may escalate beyond the approved/auto envelope), response size
+capped, and the model may only set `accept`/`content-type` headers (no
+Authorization or Cookie). Egress classification (Hardening PR4): only a
+clean allowlisted HTTPS GET/HEAD (and a clean short web-search query)
+runs automatically; non-GET/HEAD, plain HTTP, long/encoded queries,
+taint-linked destinations/payloads and any request without an explicit
+allowlist require human approval bound to the exact envelope, while
+internal/metadata destinations, URL credentials and secret-shaped data
+are permanently denied before approval. A bounded representation engine
+(policy v3) inspects percent/Unicode/Base64 (standard and URL-safe,
+padded or not, whitespace-wrapped)/Hex (raw, `0x`, byte-separated) and
+indicated UTF-16LE decodings of every outbound field (search query, URL
+path/query, headers, body, hostname labels) up to three encoding layers
+with strict candidate/size caps: a confirmed secret in any decoded
+representation is denied and no approval can pass it, decoded taint
+escalates with its source, and exceeding the inspection limits escalates
+instead of allowing automatic execution. `+` is a space only in URL
+query keys/values and data on every other surface, Unicode surrogate-pair
+escapes decode to their astral characters (lone surrogates are rejected),
+and approval summaries withhold the whole web-search query or HTTP URL
+when encoded taint is found or inspection limits are hit. Stage 2 adds
+confirmed-secret families (Stripe secret/restricted/webhook keys, GitHub
+fine-grained and OAuth/app tokens, Google `ya29.`, Tavily, Slack app
+tokens and webhook URLs, and structural JWTs including `alg:none`;
+publishable `pk_` keys stay public), one semantic sensitive-field model
+shared by classification and redaction (`secret_key`, `authToken`,
+`signing-key`, `credentials`, `jwt`, `session_id`, `secret_value`,
+`client_secret_id`, `tokens` and friends across
+snake/camel/kebab/quoted/escaped forms, while `tokenizer`,
+`passwordless`, "secret recipe", `token_type` and placeholders pass), and opaque
+high-entropy escalation: a value that cannot be proven clean requires
+approval on every surface (never denial on entropy alone), including
+the same value split by internal dots, colons or spaces (down to 1-2
+character chunks, purely alphabetic lowercase/uppercase chunk forms
+including 3-5 character pieces judged on the joined value's
+entropy/distinctness/vowel share, and across subdomain labels of the
+full hostname),
+while UUIDs,
+versions, IPs, dates and ordinary separated phrases stay automatic and
+publishable keys and encodings that decode to clean public text stay
+automatic. Measured corpus false positives: Git SHAs, ETag/MD5 hex and
+ULIDs escalate to approval by design; Mongo ObjectIds, nanoids, slugs
+and long identifiers stay automatic. Decoded values never appear in
+logs, errors, summaries or classification reasons, and approvals minted
+under earlier policy versions do not authorize v3 envelopes. Secret-shaped fields in tool
+results and HTTP response bodies — including quoted JSON keys such as
+`"password":"..."`, compound names like `access_token`, and
+Unicode-escaped JSON keys such as `"pass\u0077ord":"..."` (decoded
+before redaction) — are redacted
+before reaching the model context or persisted logs. Retrieved memory/knowledge (including knowledge filenames, whose
+frame delimiters are escaped and which are taint sources themselves, so
+an identifier that appears only in a filename still escalates when
+copied outbound), web content and tool outputs are
+untrusted data framed outside the system role, with granular taint tracking across tool batches, workflow
+steps, the current user message and conversation turns (history replayed
+into a later turn's context carries its taint with it; including multiline `{{input}}`
+templates; taint overlap checks
+are Unicode-preserving across scripts — including Japanese, Cyrillic and
+Hebrew names/phrases, with CJK character-fragment matching (including
+two-character names embedded in longer unspaced runs on both the source
+and outbound sides, and exact two-character non-CJK names such as
+Cyrillic `Ян`) where word
+spaces are absent — and run on the payload percent-decoded until stable,
+so exact short-name copies such as `John%20Doe` and `Li%20Wei` (whose
+two-character part falls below the general token floor; exact generic
+phrases alone do not escalate), short single-token Latin names such as
+`Alice` or `Bob` copied into a search query or an allowlisted URL value
+(generic words and one part of a multi-token name alone do not
+escalate), and deeply encoded secrets still escalate
+or are denied, residual excessive encoding is denied outright, and a
+taint source truncated beyond the inspected bound escalates outbound
+requests instead of assuming the unseen remainder is unrelated). Escalated requests pause the run, an
 `approval_required` SSE event carries the exact call, and only the
 conversation owner can approve/reject (single-use, 15-minute expiry,
 policy re-checked on approval) before execution resumes. There is no
@@ -600,7 +673,7 @@ once-shown encrypted secrets, an organization-scoped event dispatcher
 (internal workflow.* events + external ingestion), and a durable
 MongoDB job queue with atomic claims, idempotency, backoff retry and
 dead-letter handling, plus the Triggers console UI.
-310 tests pass locally (vitest, 21 files).
+352 tests pass locally (vitest, 21 files).
 Automated tests use TEST ONLY fakes; live Gemini workflow execution was
 verified separately — see "Live verification status" above.
 

@@ -692,6 +692,8 @@ export interface ToolApprovalRecord {
   /** Sibling calls after the sensitive one in the same model round. */
   pendingToolCalls: Array<{ id: string; name: string; args: Record<string, unknown> }>;
   status: ToolApprovalStatus; expiresAt: Date;
+  egressEnvelopeHash?: string;
+  taintSources?: Array<{ id: string; kind: string; content: string }>;
   createdAt: Date; updatedAt: Date;
 }
 export interface ToolApprovalRepository {
@@ -722,6 +724,7 @@ const toToolApproval = (t: ToolApprovalDoc): ToolApprovalRecord => ({
   priorToolCalls: t.priorToolCalls ?? [],
   pendingToolCalls: t.pendingToolCalls ?? [],
   status: t.status, expiresAt: t.expiresAt,
+  egressEnvelopeHash: t.egressEnvelopeHash, taintSources: t.taintSources,
   createdAt: t.createdAt, updatedAt: t.updatedAt,
 });
 

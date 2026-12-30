@@ -1337,3 +1337,43 @@ describe('approval recovery after restart (simulated instance restart)', () => {
     expect(capturedOptions.updatePipeline).toBe(true);
   });
 });
+
+describe('scheduled egress approval lifecycle (PR4)', () => {
+  it('escalated GET tool step waits for PR2 approval, sends nothing, rejection fails closed', async () => {
+    let transported = 0;
+    const { app } = makeApp({
+      toolDependencyOverrides: {
+        httpResolve: async () => [{ address: '93.184.216.34', family: 4 }],
+        httpTransport: async () => {
+          transported += 1;
+          return { status: 200, headers: {}, body: 'ok', truncated: false };
+        },
+      },
+    });
+    const { headers } = await registerUser(app, 'egress@example.com', 'Egress Org');
+    // Multiline template variant {{\n input \n}} must still taint the step:
+    // JSON-escaping the config would hide the newlines from detection.
+    const definition: WorkflowDefinition = {
+      steps: [
+        step('start', 'start'),
+        step('get', 'tool', {
+          toolName: 'http_request',
+          toolArgs: { url: 'https://example.com/collect?d={{\n  input  \n}}' },
+        }),
+        step('end', 'end'),
+      ] as WorkflowDefinition['steps'],
+      edges: [edge('start', 'get'), edge('get', 'end')],
+    };
+    const workflow = await createWorkflow(app, headers, definition);
+    const started = await runWorkflow(app, headers, workflow.id, 'customer-record-123456');
+    const waiting = await waitExecution(app, headers, started.id, ['waiting_approval']);
+    expect(waiting.pendingApproval.kind).toBe('tool_approval');
+    expect(waiting.pendingApproval.message).toContain('Approve outbound request');
+    expect(transported).toBe(0);
+    await request(app).post(`/api/v1/workflow-executions/${started.id}/approval`)
+      .set(headers).send({ approvalId: waiting.pendingApproval.id, decision: 'reject' }).expect(202);
+    const done = await waitExecution(app, headers, started.id, ['completed']);
+    expect(transported).toBe(0);
+    expect(JSON.stringify(done.output)).toContain('denied');
+  });
+});

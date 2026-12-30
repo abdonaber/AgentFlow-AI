@@ -268,7 +268,7 @@ describe('runtime (non-streaming)', () => {
       usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
     });
     expect(fake.calls[0]?.messages).toEqual([
-      { role: 'system', content: 'Be concise.' },
+      { role: 'system', content: expect.stringContaining('Be concise.') },
       { role: 'user', content: 'first question' },
     ]);
     expect(fake.calls[0]?.options).toMatchObject({ temperature: 0.7, maxTokens: 1024, timeoutMs: 60000 });
@@ -276,7 +276,7 @@ describe('runtime (non-streaming)', () => {
     await request(app).post(`/api/v1/conversations/${conv.id}/messages`)
       .set(a.headers).send({ content: 'second question' }).expect(200);
     expect(fake.calls[1]?.messages).toEqual([
-      { role: 'system', content: 'Be concise.' },
+      { role: 'system', content: expect.stringContaining('Be concise.') },
       { role: 'user', content: 'first question' },
       { role: 'assistant', content: 'Hello from fake' },
       { role: 'user', content: 'second question' },
@@ -356,10 +356,11 @@ describe('buildContext bounds', () => {
 
     const big = [msg('user', 'a'.repeat(MAX_CONTEXT_CHARS)), msg('assistant', 'b'.repeat(100)), msg('user', 'recent')];
     const ctx2 = buildContext(agent, big, 'new');
-    expect(ctx2.map((m) => m.content)).toEqual(['sys', 'b'.repeat(100), 'recent', 'new']);
+    expect(ctx2[0]!.content).toContain('sys');
+    expect(ctx2.slice(1).map((m) => m.content)).toEqual(['b'.repeat(100), 'recent', 'new']);
 
     const mixed = [msg('assistant', 'failed reply', 'failed'), msg('assistant', 'partial', 'incomplete'), msg('user', 'ok')];
-    expect(buildContext(agent, mixed, 'new').map((m) => m.content)).toEqual(['sys', 'ok', 'new']);
+    expect(buildContext(agent, mixed, 'new').slice(1).map((m) => m.content)).toEqual(['ok', 'new']);
   });
 });
 
